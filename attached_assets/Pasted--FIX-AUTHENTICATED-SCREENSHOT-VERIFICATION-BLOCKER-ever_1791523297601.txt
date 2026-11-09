@@ -1,0 +1,32 @@
+🎯 **FIX — AUTHENTICATED SCREENSHOT/VERIFICATION BLOCKER (every live-UI check has failed at 401, every session, no exceptions)**
+
+**Meta-rule:** No implicit knowledge assumed. No external research. This is purely internal — find why authenticated browser verification has never once succeeded across every session in this project's history, despite the app clearly having a working login flow (real users, real sessions, hundreds of prior live tests DID succeed via direct API calls with auth cookies).
+
+**Context:** Every attempt in recent sessions to capture an authenticated SCREENSHOT (browser-based visual verification, not API calls) has failed at the sign-in wall / returned 401. Meanwhile, direct authenticated API test scripts (creating a test account, getting a session cookie, hitting endpoints directly) HAVE worked repeatedly throughout this project's history. This means the gap is specifically in the **screenshot/browser-automation tool's session handling**, not the app's auth system itself.
+
+---
+
+**STEP 1 — DIAGNOSE THE EXACT GAP**
+- Find the project's existing pattern for authenticated API test scripts (the ones that DID work — register/login a test account, capture the session cookie, make authenticated requests) — this pattern is proven and already exists in this codebase
+- Find whatever tool/method is used for taking a SCREENSHOT of the running app (likely a headless browser tool) — determine exactly why it doesn't carry an authenticated session: does it open a fresh browser context with no cookies? Does it not know how to log in first? Is there no documented way to pass an authenticated session into the screenshot tool at all?
+
+**STEP 2 — FIX: CREATE A REPEATABLE AUTHENTICATED-SCREENSHOT PROCEDURE**
+- Build (or fix) a procedure that: (a) registers/logs in a test account via the existing proven API pattern, (b) extracts the resulting session cookie/token, (c) injects that into the headless browser context BEFORE navigating to the app, (d) navigates to the actual authenticated view, (e) takes the screenshot
+- This should become a standard, reusable script/helper in this codebase — not something re-invented and re-failing every single session
+- Verify it actually works: take one real authenticated screenshot right now of any simple existing authenticated page (e.g. the Control Center) as proof the procedure itself works, before using it for anything else
+
+**STEP 3 — DOCUMENT IT CLEARLY**
+- Save this as a clear, named, reusable procedure (e.g. in project memory/notes) so every future session can just use it immediately instead of re-discovering/re-failing on this exact 401 problem again
+- Include the exact steps/commands so a future session doesn't waste time rediscovering this
+
+**RULES:** No git commit/push. No backend/auth changes — the app's login system already works correctly; this is purely about the testing/screenshot tool's ability to use it. Real evidence required — an actual successful authenticated screenshot, not a claim.
+
+**FINAL RESPONSE FORMAT:**
+```
+🔍 ROOT CAUSE: <exact reason screenshot tool never carries an authenticated session>
+🔧 FIX APPLIED: <the repeatable procedure built>
+🧪 PROOF: <one real authenticated screenshot taken successfully, described>
+📝 DOCUMENTED: <saved as reusable procedure, where>
+🎯 STATUS: <FIXED / PARTIAL + reason>
+```
+Only verified facts — this must end with a genuinely working, provably successful authenticated screenshot, not another attempt that reports 401.

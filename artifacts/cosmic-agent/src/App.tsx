@@ -1,0 +1,1786 @@
+import { lazy, Suspense, type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  createChangeProposal,
+  createAgentSession,
+  type AiModel,
+  type AgentSession,
+  type ChangeExecutionResult,
+  type ChangeProposal,
+  type CommitResult,
+  type PushResult,
+  useListAiModels,
+  useListAiProviderStatuses,
+  useRefreshAiModels,
+} from '@workspace/api-client-react';
+import { ErrorBoundary } from '@/components/error-boundary';
+import { reportBrowserError } from '@/components/browser-error-overlay';
+import { captureSessionFromResponse, withSessionInit } from '@/lib/session-token';
+import { RepositoryPanel, type RepositoryRef } from '@/components/repository-panel';
+import { ResourceStatusPanel } from '@/components/resource-status-panel';
+import { Toaster } from '@/components/ui/toaster';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import NotFound from '@/pages/not-found';
+import { ChangeProposalReview } from '@/components/change-proposal-review';
+import { ControlCenter } from '@/components/control-center';
+import { CopyButton } from '@/components/motion-primitives';
+import AntigravityPanel from '@/components/antigravity-panel';
+import { ErenPanel, type ErenChangedFile } from '@/components/eren-panel';
+import type { Stage, ToolCall } from '@/components/agent-ui-foundation';
+import type { NarrativeItem, NarrativeRunData } from '@/components/narrative-run';
+import { acceptRufloLiveEvent, parseRufloSseBlock } from './ruflo-live-client';
+import { RufloActivityPanel } from './ruflo-activity-panel';
+import { ProviderIcon, CosmicBrandMark } from '@/components/ai-brand-icons';
+import { MarkdownRenderer } from '@/components/markdown-renderer';
+import {
+  Aperture, Bot, Check, ChevronDown, CircleAlert, CircleCheck, Code2, Gauge, LockKeyhole, Menu, MoreHorizontal,
+  FileCode2, Layers,
+  Activity, Eye, GitBranch, Pencil, Plus, RefreshCw, Search, Send, ShieldCheck, Sparkles, Terminal, Trash2, Wrench, X, Square, Compass,
+  ArrowLeft, Github, KeyRound, LoaderCircle, LogIn, LogOut, Settings as SettingsIcon, Sun, Moon,
+} from 'lucide-react';
+import { Link, Route, Switch, useLocation, useParams, Router as WouterRouter } from 'wouter';
+
+import { PromptSkillsLibrary, type PromptItem, type SkillItem } from '@/components/prompt-skills-library';
+
+const PreviewPanel = lazy(() => import('@/components/preview-panel').then((module) => ({ default: module.PreviewPanel })));
+const AgentUiFoundationPreview = lazy(() => import('@/components/agent-ui-foundation').then((module) => ({ default: module.AgentUiFoundationPreview })));
+const FileExplorerPage = lazy(() => import('@/pages/file-explorer'));
+const NarrativeRun = lazy(() => import('@/components/narrative-run').then((module) => ({ default: module.NarrativeRun })));
+const IndependentAgentWorkspace = lazy(() => import('@/components/independent-agent-workspace'));
+
+const queryClient = new QueryClient();
+type Role = 'user' | 'assistant';
+type UsedSource = { path: string; startLine?: number; endLine?: number };
+type ContextUsage = { paths: string[]; sources: UsedSource[]; warnings?: string[]; approximateChars?: number; chunked?: boolean };
+type ChatMessage = { id: string; role: Role; content: string; createdAt: number; error?: boolean; streaming?: boolean; repositoryContext?: ContextUsage; attachedSkills?: string[]; attachedPromptTitle?: string };
+type Conversation = { id: string; title: string; modelId: string; messages: ChatMessage[]; updatedAt: number; projectId?: string };
+type WorkspaceProject = { projectId: string; name: string; role: 'owner' | 'collaborator' | 'viewer' };
+type RuntimeRole = 'frontend' | 'backend' | 'reviewer' | 'validator' | 'manager';
+type RuntimeSession = AgentSession & {
+  proposalData?: ChangeProposal;
+  informationalResult?: { summary: string; files: string[]; context: string };
+  orchestration: {
+    selectedWorkers: RuntimeRole[];
+    completedSubtasks: string[];
+    reviewStatus: 'pending' | 'completed' | 'blocked' | 'failed';
+  };
+  workerState: { completedToolIds: Record<string, string[]> };
+};
+type ComposerMode = 'chat' | 'agent' | 'ruflo' | 'antigravity' | 'eren' | 'independent-agent';
+type RufloActivity = { label: string; status: 'active' | 'complete' | 'failed'; timestamp: string };
+type RufloClientSession = {
+  id: string;
+  mode: 'ruflo';
+  task: string;
+  status: 'running' | 'waiting' | 'completed' | 'failed';
+  phase: 'inspecting' | 'reviewing' | 'validating' | 'fixing' | 'waiting_approval' | 'completed' | 'failed';
+  currentLabel: RufloActivity['label'];
+  currentAgent: 'Ruflo Manager' | 'Planner' | 'Coder' | 'Reviewer' | 'Validator' | 'Fixer' | 'Human approval';
+  activity: RufloActivity[];
+  plan: string[];
+  affectedFiles: string[];
+  proposalStatus: 'not-created' | 'ready' | 'applied' | 'completed';
+  validationStatus: 'not-run' | 'pass' | 'fail' | 'not-verified';
+  git: { status: 'not-available' | 'not-requested' | 'ready' | 'committed' | 'pushed' | 'unavailable'; branch?: string };
+  memoryFactCount: number;
+  proposal?: ChangeProposal;
+  error?: { code: string; message: string };
+  recoveryAttempts: number;
+  maxRecoveryAttempts: number;
+  validation?: { status: 'pass' | 'fail' | 'not-verified'; summary: string };
+  workflowMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+  capability: string;
+  routing: {
+    primary: { provider: string; model: string };
+    fallbacks: { provider: string; model: string }[];
+    reason: string;
+  };
+  usage: {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    costStatus: string;
+    estimatedCostUsd?: number;
+    providerModels: { provider: string; model: string; requests: number; inputTokens: number; outputTokens: number; totalTokens: number; estimatedCostUsd?: number; costStatus: string }[];
+  };
+  tasks: {
+    id: string;
+    title: string;
+    status: 'pending' | 'active' | 'complete' | 'failed' | 'blocked';
+    dependencies: string[];
+    wave: number;
+    retryCount: number;
+  }[];
+  agents: {
+    id: string;
+    role: string;
+    status: 'idle' | 'active' | 'complete' | 'failed';
+    executionId?: string;
+    attempts?: number;
+  }[];
+  executionWaves: {
+    id: string;
+    label: string;
+    taskIds: string[];
+    status: string;
+  }[];
+  memory: { factCount: number; bounded: boolean; status: string };
+};
+type RufloConnectionState = 'connecting' | 'live' | 'reconnecting' | 'closed' | 'unauthorized';
+type SessionUser = { id: string; email: string };
+type GitHubStatus = { connected: boolean; status: 'connected' | 'invalid' | 'rate_limited' | 'unavailable' | 'not_connected'; lastValidatedAt?: string | null };
+
+const fallbackModels: AiModel[] = [
+  { id: 'gemini-3.5-flash', displayName: 'Gemini 3.5 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: true },
+  { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3.7-flash', displayName: 'Gemini 3.7 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3.6-flash', displayName: 'Gemini 3.6 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3.1-flash-lite', displayName: 'Gemini 3.1 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3.1-pro-preview', displayName: 'Gemini 3.1 Pro Preview', provider: 'gemini', releaseStage: 'preview', capabilities: ['coding', 'reasoning'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3-flash-preview', displayName: 'Gemini 3 Flash Preview', provider: 'gemini', releaseStage: 'preview', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'openai/gpt-oss-120b', displayName: 'GPT OSS 120B', provider: 'groq', releaseStage: 'stable', capabilities: ['coding', 'reasoning'], contextWindow: 131072, enabled: true, recommended: true },
+  { id: 'openai/gpt-oss-20b', displayName: 'GPT OSS 20B', provider: 'groq', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 131072, enabled: true, recommended: false },
+];
+const promptSuggestions = [
+  ['Explain this code', 'Walk me through a piece of code and highlight the most important decisions.'],
+  ['Help me build a React component', 'Help me build a polished, accessible React component from scratch.'],
+  ['Debug this error', 'Help me understand this error and create a focused fix.'],
+  ['Design an architecture', 'Help me compare architecture options for a new software project.'],
+];
+const starterConversation = (): Conversation => ({ id: `conversation-${Date.now()}`, title: 'New conversation', modelId: fallbackModels[0].id, messages: [], updatedAt: Date.now() });
+
+function titleFromMessage(text: string) {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  return clean.length > 42 ? `${clean.slice(0, 42)}…` : clean || 'New conversation';
+}
+function userStorageKey(userId: string, key: string) {
+  return `cosmic:${userId}:${key}`;
+}
+function readConversations(storageKey: string): Conversation[] {
+  try { return JSON.parse(localStorage.getItem(storageKey) ?? '[]') as Conversation[]; } catch { return []; }
+}
+type ThemeMode = 'dark' | 'light';
+function ThemeToggle({ theme, onToggle }: { theme: ThemeMode; onToggle: () => void }) {
+  const light = theme === 'light';
+  return <button type="button" className="theme-toggle" onClick={onToggle} aria-label={light ? 'Switch to dark mode' : 'Switch to light mode'} aria-pressed={light} title={light ? 'Switch to dark mode' : 'Switch to light mode'}>
+    <span className="theme-toggle-icon">{light ? <Sun size={14} /> : <Moon size={14} />}</span>
+    <span>{light ? 'Sky Glass' : 'Dark mode'}</span>
+  </button>;
+}
+
+function ProductBrand({ expanded = false, iconSize = 16 }: { expanded?: boolean; iconSize?: number }) {
+  return <span className="product-brand">
+    <span className="brand-mark"><CosmicBrandMark size={iconSize} /></span>
+    <span className="product-brand-copy"><strong>Pix</strong>{expanded && <small>Cosmic Agent</small>}</span>
+  </span>;
+}
+
+function Markdown({ content }: { content: string }) {
+  return <MarkdownRenderer content={content} />;
+}
+
+
+class ApiHttpError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+async function apiJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const method = options?.method ?? 'GET';
+  let response: Response;
+  try {
+    response = await fetch(url, withSessionInit(options));
+  } catch (error) {
+    reportBrowserError(error, { source: 'apiJson fetch', http: { method, url } });
+    throw error;
+  }
+  const responseBody = await response.text();
+  let body: { error?: string } | T | null = null;
+  try {
+    body = responseBody ? JSON.parse(responseBody) as { error?: string } | T : null;
+  } catch {
+    body = null;
+  }
+  captureSessionFromResponse(url, response, body);
+  if (!response.ok) {
+    const error = new ApiHttpError(body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' ? body.error : responseBody || 'Request failed.', response.status);
+    if (!(url === '/api/auth/me' && response.status === 401)) {
+      reportBrowserError(error, {
+        source: 'apiJson HTTP response',
+        http: {
+          method,
+          url,
+          status: response.status,
+          statusText: response.statusText,
+          responseHeaders: [...response.headers.entries()].map(([key, value]) => `${key}: ${value}`).join('\n'),
+          responseBody,
+        },
+      });
+    }
+    throw error;
+  }
+  return body as T;
+}
+
+function AuthScreen({ onAuthenticated, theme, onToggleTheme }: { onAuthenticated: (user: SessionUser) => void; theme: ThemeMode; onToggleTheme: () => void }) {
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault(); setError(''); setBusy(true);
+    try {
+      const result = await apiJson<{ user: SessionUser }>(`/api/auth/${mode}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+      onAuthenticated(result.user);
+      } catch (cause) { setError(friendlyAuthError(cause)); }
+    finally { setBusy(false); }
+  };
+  return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={onToggleTheme} /><section className="auth-card">
+     <div className="auth-brand"><ProductBrand expanded iconSize={17} /></div><AnonymousPrompt />
+    <div className="auth-heading"><span className="repo-kicker"><LogIn size={12} /> Private workspace</span><h1>{mode === 'login' ? 'Welcome back' : 'Create your workspace'}</h1><p>{mode === 'login' ? 'Sign in to continue your private, reviewable coding sessions.' : 'Create an account to keep your sessions and integrations private.'}</p></div>
+     <form className="auth-form" onSubmit={submit}><label>Email<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required /></label><label>Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={8} required /></label>{error && <div className="auth-error" role="alert" aria-live="polite">{error}</div>}<button className="auth-submit" disabled={busy} aria-busy={busy}>{busy ? <LoaderCircle className="spin" size={15} /> : <LogIn size={15} />}{mode === 'login' ? 'Sign in' : 'Register'}</button></form>
+    <button className="auth-switch" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setError(''); }}>{mode === 'login' ? 'Need an account? Register' : 'Already have an account? Sign in'}</button>
+  </section></main>;
+}
+function AnonymousPrompt() {
+  const [prompt, setPrompt] = useState('');
+  const [answer, setAnswer] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!prompt.trim() || busy) return;
+    setBusy(true); setAnswer(''); setError('');
+    try {
+      const response = await fetch('/api/ai/chat/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: prompt.trim() }] }) });
+      if (!response.ok || !response.body) {
+        const body = await response.json().catch(() => null) as { error?: string } | null;
+        throw new Error(body?.error ?? 'Sign in to continue.');
+      }
+      const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; let text = '';
+      while (true) {
+        const chunk = await reader.read(); if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const events = buffer.split('\n\n'); buffer = events.pop() ?? '';
+        for (const event of events) {
+          const line = event.split('\n').find((entry) => entry.startsWith('data: ')); if (!line) continue;
+          const data = line.slice(6); if (data === '[DONE]') continue;
+          const parsed = JSON.parse(data) as { token?: string; error?: string };
+          if (parsed.error) throw new Error(parsed.error);
+          if (parsed.token) { text += parsed.token; setAnswer(text); }
+        }
+      }
+      setPrompt('');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Sign in to continue.'); }
+    finally { setBusy(false); }
+  };
+  return <div className="anonymous-prompt"><form onSubmit={submit}><label>Try one informational question<input value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask a general question…" disabled={busy} /></label><button className="auth-submit" disabled={busy || !prompt.trim()}>{busy ? <LoaderCircle className="spin" size={15} /> : <Send size={15} />} Ask without signing in</button></form>{answer && <div className="anonymous-answer" role="status"><strong>Answer</strong><p>{answer}</p><small>Sign in to ask another question or use your private workspace.</small></div>}{error && <div className="auth-error" role="alert">{error}</div>}</div>;
+}
+
+function ComposerModePicker({ mode, open, onToggle, onChange }: { mode: ComposerMode; open: boolean; onToggle: () => void; onChange: (mode: ComposerMode) => void }) {
+  const label = mode === 'ruflo' ? 'Ruflo Mode' : mode === 'agent' ? 'Normal Agent' : mode === 'antigravity' ? 'Antigravity' : mode === 'eren' ? 'Eren' : mode === 'independent-agent' ? 'Agent Mode' : 'Chat';
+  const options: Array<{ value: ComposerMode; label: string; description: string; icon: ReactNode }> = [
+    { value: 'chat', label: 'Chat', description: 'Conversation and technical reasoning', icon: <Bot size={13} /> },
+    { value: 'agent', label: 'Normal Agent', description: 'Approval-gated repository changes', icon: <Terminal size={13} /> },
+    { value: 'ruflo', label: 'Ruflo Mode', description: 'Bounded inspection, approval-gated changes', icon: <Activity size={13} /> },
+    { value: 'antigravity', label: 'Antigravity', description: 'Read your project and propose approval-gated changes', icon: <Compass size={13} /> },
+    { value: 'eren', label: 'Eren', description: 'Eren: fast single agent, edits files directly, undo available', icon: <Sparkles size={13} /> },
+    { value: 'independent-agent', label: 'Agent Mode', description: 'Autonomous coding with real workspace tools', icon: <Code2 size={13} /> },
+  ];
+  const activeOption = options.find((opt) => opt.value === mode);
+  return <div className="composer-mode-picker">
+    <button type="button" className="composer-plus" onClick={onToggle} aria-label="Choose agent mode" aria-haspopup="listbox" aria-expanded={open}><Plus size={15} /></button>
+    <button type="button" className={`mode-trigger ${mode}`} onClick={onToggle} aria-haspopup="listbox" aria-expanded={open} data-testid="button-mode-switcher">
+      <span className="mode-trigger-icon">{activeOption?.icon}</span>
+      <span>{label}</span>
+      <ChevronDown size={13} />
+    </button>
+    {open && <div className="composer-mode-menu" role="listbox" aria-label="Agent mode">{options.map((option) => (
+      <button
+        type="button"
+        role="option"
+        aria-selected={mode === option.value}
+        className={`composer-mode-option ${mode === option.value ? 'selected' : ''}`}
+        key={option.value}
+        data-testid={`option-mode-${option.value}`}
+        onClick={() => onChange(option.value)}
+      >
+        <span className="mode-option-icon">{option.icon}</span>
+        <span className="mode-option-content">
+          <strong>{option.label}</strong>
+          <small>{option.description}</small>
+        </span>
+        {mode === option.value && <Check size={14} className="mode-option-check" />}
+      </button>
+    ))}</div>}
+  </div>;
+}
+
+function GitHubSettings({ onClose, onBack, notify, embedded = false }: { onClose: () => void; onBack?: () => void; notify: (message: string) => void; embedded?: boolean }) {
+  const [status, setStatus] = useState<GitHubStatus | null>(null);
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const refresh = async () => { try { setStatus(await apiJson<GitHubStatus>('/api/settings/github')); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load GitHub status.'); } };
+  useEffect(() => { void refresh(); }, []);
+  const save = async (event: FormEvent) => {
+    event.preventDefault(); setBusy(true); setError('');
+    try { const next = await apiJson<GitHubStatus>('/api/settings/github', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) }); setStatus(next); setToken(''); notify('GitHub connected securely.'); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not save GitHub token.'); }
+    finally { setBusy(false); }
+  };
+  const validate = async () => { setBusy(true); setError(''); try { const next = await apiJson<GitHubStatus>('/api/settings/github/validate', { method: 'POST' }); setStatus(next); notify(next.status === 'connected' ? 'GitHub token is valid.' : `GitHub status: ${next.status.replace('_', ' ')}`); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not validate GitHub token.'); } finally { setBusy(false); } };
+  const remove = async () => { setBusy(true); setError(''); try { setStatus(await apiJson<GitHubStatus>('/api/settings/github', { method: 'DELETE' })); notify('GitHub disconnected.'); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not remove GitHub token.'); } finally { setBusy(false); } };
+  const label = status?.status === 'not_connected' || !status ? 'Not Connected' : status.status === 'rate_limited' ? 'Rate Limited' : status.status === 'invalid' ? 'Invalid' : status.status === 'unavailable' ? 'Unavailable' : 'Connected';
+  return <aside className={`settings-panel ${embedded ? 'control-center-embedded-settings' : ''}`}><div className="settings-head"><div><span className="repo-kicker"><SettingsIcon size={12} /> {embedded ? 'Control Center / Integrations' : 'Settings'}</span><strong>Integrations</strong></div><div className="settings-head-actions">{onBack && <button className="icon-button" onClick={onBack} aria-label="Back to integrations overview"><ArrowLeft size={16} /></button>}<button className="icon-button" onClick={onClose} aria-label="Close settings"><X size={17} /></button></div></div><div className="settings-content"><div className="integration-title"><Github size={22} /><div><strong>GitHub</strong><small>Repository access for private projects</small></div><span className={`integration-status ${status?.status ?? 'not_connected'}`}>{label}</span></div><form className="github-form" onSubmit={save}><label>GitHub Personal Access Token<input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder="ghp_••••••••••••" autoComplete="off" required /></label><small className="settings-note"><KeyRound size={13} /> Encrypted on the server. It never appears in responses, logs, or agent context.</small><div className="settings-actions"><button className="settings-primary" disabled={busy || !token.trim()}>{busy ? <LoaderCircle className="spin" size={14} /> : null}Save</button>{status?.status !== 'not_connected' && <><button type="button" className="settings-button" onClick={() => void validate()} disabled={busy}>Validate</button><button type="button" className="settings-danger" onClick={() => void remove()} disabled={busy}>Remove</button></>}</div></form>{error && <div className="auth-error" role="alert">{error}</div>}</div></aside>;
+}
+
+function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview, onBrowseFiles, onConnectRepository, onOpenLibrary }: {
+  open: boolean;
+  repository: RepositoryRef | null;
+  previewProposalId: string;
+  onClose: () => void;
+  onPreview: () => void;
+  onBrowseFiles: () => void;
+  onConnectRepository: () => void;
+  onOpenLibrary: () => void;
+}) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+  const localPreviewAvailable = Boolean(previewProposalId);
+  return <div className="explore-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}>
+    <section className="explore-dialog" role="dialog" aria-modal="true" aria-labelledby="explore-dialog-title">
+      <div className="explore-dialog-head">
+        <div className="explore-dialog-title"><div className="explore-dialog-icon"><Compass size={17} /></div><div><span className="repo-kicker">Workspace explorer</span><h2 id="explore-dialog-title">Explore your project</h2></div></div>
+        <button className="icon-button" type="button" onClick={onClose} aria-label="Close Explore"><X size={17} /></button>
+      </div>
+      <p className="explore-dialog-intro">Choose how you want to inspect the project. Live previews use the existing approved runtime; GitHub browsing stays read-only.</p>
+      <div className="explore-source-grid">
+        <article className="explore-source-card local">
+          <div className="explore-source-heading"><div className="explore-source-mark"><Eye size={15} /></div><div><strong>Local workspace</strong><span>{localPreviewAvailable ? 'Approved runtime available' : 'Approval required for live preview'}</span></div></div>
+          <p>{localPreviewAvailable ? 'Open the current approved workspace build in the dedicated preview runtime.' : 'A live workspace preview becomes available after a change is approved and validated. No unapproved code is executed.'}</p>
+          <div className="explore-source-actions">
+            <button type="button" className="explore-primary" onClick={onPreview} disabled={!localPreviewAvailable}><Eye size={14} /> {localPreviewAvailable ? 'Open live preview' : 'Preview not ready'}</button>
+            <button type="button" className="explore-secondary" onClick={onBrowseFiles}><FileCode2 size={14} /> Browse workspace</button>
+          </div>
+        </article>
+        <article className="explore-source-card github">
+          <div className="explore-source-heading"><div className="explore-source-mark"><Github size={15} /></div><div><strong>{repository ? `${repository.owner}/${repository.name}` : 'GitHub repository'}</strong><span>{repository ? 'Read-only source view' : 'Not connected'}</span></div></div>
+          <p>{repository ? 'Arbitrary GitHub repositories are not executed here. Browse their tree and source safely in the read-only file explorer.' : 'Connect GitHub to browse a repository without granting this workspace permission to run arbitrary remote code.'}</p>
+          <div className="explore-source-actions">
+            {repository ? <button type="button" className="explore-secondary" onClick={onBrowseFiles}><FileCode2 size={14} /> Browse GitHub files</button> : <button type="button" className="explore-secondary" onClick={onConnectRepository}><Github size={14} /> Connect GitHub</button>}
+          </div>
+        </article>
+        <article className="explore-source-card library">
+          <div className="explore-source-heading"><div className="explore-source-mark"><Sparkles size={15} /></div><div><strong>Prompt &amp; Skills</strong><span>Curated AI library · 270+ Prompts · 450+ Skills</span></div></div>
+          <p>Discover high-quality prompts and reusable Agent Skills. Attach them with one click to guide any AI agent mode in your workspace.</p>
+          <div className="explore-source-actions">
+            <button type="button" className="explore-primary" onClick={onOpenLibrary}><Sparkles size={14} /> Open Prompt &amp; Skills</button>
+          </div>
+        </article>
+      </div>
+      <div className="explore-dialog-note"><ShieldCheck size={14} /><span>Preview access remains tied to the existing approval and validation checks.</span></div>
+    </section>
+  </div>;
+}
+
+function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onLogout: () => void; theme: ThemeMode; onToggleTheme: () => void }) {
+  const [, setLocation] = useLocation();
+  const { data: providerModels, refetch: refetchModels } = useListAiModels();
+  const {
+    data: gatewayStatuses,
+    refetch: refetchGatewayStatuses,
+    isLoading: gatewayStatusesLoading,
+    isError: gatewayStatusesError,
+  } = useListAiProviderStatuses();
+  const refreshGatewayModelsMutation = useRefreshAiModels();
+  const models = providerModels?.filter((model) => model.enabled) ?? fallbackModels;
+  const conversationsKey = userStorageKey(user.id, 'conversations');
+  const repositoryKey = userStorageKey(user.id, 'repository');
+  const previewProposalKey = userStorageKey(user.id, 'preview-proposal-id');
+  const composerModeKey = userStorageKey(user.id, 'composer-mode');
+  const [conversations, setConversations] = useState<Conversation[]>(() => readConversations(conversationsKey));
+  const [activeId, setActiveId] = useState('');
+  const [projects, setProjects] = useState<WorkspaceProject[]>([]);
+  const [projectId, setProjectId] = useState(() => localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default');
+  const erenStorageKey = userStorageKey(user.id, `eren-session:${projectId}`);
+  const [historyReady, setHistoryReady] = useState(false);
+  const [selectedModelId, setSelectedModelId] = useState(fallbackModels[0].id);
+  const [draft, setDraft] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [search, setSearch] = useState('');
+  const [toast, setToast] = useState('');
+  const [modelOpen, setModelOpen] = useState(false);
+  const [composerMode, setComposerMode] = useState<ComposerMode>(() => {
+    try {
+      const saved = localStorage.getItem(composerModeKey);
+      if (saved === 'eren' || saved === 'chat' || saved === 'agent' || saved === 'ruflo' || saved === 'antigravity' || saved === 'independent-agent') {
+        return saved;
+      }
+    } catch { /* ignore */ }
+    return 'chat';
+  });
+  const [composerMenuOpen, setComposerMenuOpen] = useState(false);
+  const [proposal, setProposal] = useState<ChangeProposal | null>(null);
+  const [proposalRequest, setProposalRequest] = useState('');
+  const [isProposing, setIsProposing] = useState(false);
+  const [agentSession, setAgentSession] = useState<RuntimeSession | null>(null);
+  const [rufloSession, setRufloSession] = useState<RufloClientSession | null>(null);
+  const [rufloProposal, setRufloProposal] = useState<ChangeProposal | null>(null);
+  const [isStartingRuflo, setIsStartingRuflo] = useState(false);
+  const [antigravitySessionId, setAntigravitySessionId] = useState('');
+  const [antigravityTask, setAntigravityTask] = useState('');
+  const [antigravityProposal, setAntigravityProposal] = useState<ChangeProposal | null>(null);
+  const [isStartingAntigravity, setIsStartingAntigravity] = useState(false);
+  const [erenSessionId, setErenSessionId] = useState<string>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(userStorageKey(user.id, `eren-session:${localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { sessionId?: string } | null;
+      return saved?.sessionId ?? '';
+    } catch { return ''; }
+  });
+  const [erenTask, setErenTask] = useState<string>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(userStorageKey(user.id, `eren-session:${localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { task?: string } | null;
+      return saved?.task ?? '';
+    } catch { return ''; }
+  });
+  const [erenStatus, setErenStatus] = useState<'running' | 'completed' | 'failed' | 'cancelled' | null>(null);
+  const [isStartingEren, setIsStartingEren] = useState(false);
+  const [editingId, setEditingId] = useState('');
+  const [repository, setRepository] = useState<RepositoryRef | null>(() => {
+    try { return JSON.parse(localStorage.getItem(repositoryKey) ?? 'null') as RepositoryRef | null; } catch { return null; }
+  });
+  const [contextPaths, setContextPaths] = useState<string[]>([]);
+  const [repositoryOpen, setRepositoryOpen] = useState(false);
+  const [resourceOpen, setResourceOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [exploreOpen, setExploreOpen] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [attachedPrompt, setAttachedPrompt] = useState<PromptItem | null>(null);
+  const [selectedSkills, setSelectedSkills] = useState<SkillItem[]>([]);
+  const [editingPrompt, setEditingPrompt] = useState<PromptItem | null>(null);
+  const [previewProposalId, setPreviewProposalId] = useState(() => localStorage.getItem(previewProposalKey) ?? '');
+
+  useEffect(() => {
+    const handleGlobalKbd = (e: globalThis.KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        const activeTag = document.activeElement?.tagName?.toLowerCase();
+        if (activeTag !== 'input' && activeTag !== 'textarea') {
+          e.preventDefault();
+          setLibraryOpen((prev) => !prev);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKbd);
+    return () => window.removeEventListener('keydown', handleGlobalKbd);
+  }, []);
+  const abortRef = useRef<AbortController | null>(null);
+  const serverConversationIdsRef = useRef<Set<string>>(new Set());
+  const pendingConversationWritesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const executionEpochRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
+  const active = conversations.find((conversation) => conversation.id === activeId) ?? null;
+  const selectedModel = models.find((model) => model.id === selectedModelId) ?? models[0] ?? fallbackModels[0];
+  const projectQuery = `?projectId=${encodeURIComponent(projectId)}`;
+  const activeProject = projects.find((item) => item.projectId === projectId);
+
+  useEffect(() => {
+    try { localStorage.setItem(composerModeKey, composerMode); } catch { /* ignore */ }
+  }, [composerMode, composerModeKey]);
+  useEffect(() => {
+    try {
+      if (erenSessionId) {
+        localStorage.setItem(erenStorageKey, JSON.stringify({ sessionId: erenSessionId, task: erenTask }));
+      } else {
+        localStorage.removeItem(erenStorageKey);
+      }
+    } catch { /* ignore */ }
+  }, [erenSessionId, erenTask, erenStorageKey]);
+
+  useEffect(() => {
+    if (!modelOpen && !composerMenuOpen) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModelOpen(false);
+        setComposerMenuOpen(false);
+      }
+    };
+    const onClickOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (modelOpen && !target.closest('.model-picker')) {
+        setModelOpen(false);
+      }
+      if (composerMenuOpen && !target.closest('.composer-mode-picker')) {
+        setComposerMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onClickOutside);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onClickOutside);
+    };
+  }, [modelOpen, composerMenuOpen]);
+
+  useEffect(() => {
+    void apiJson<{ projects: WorkspaceProject[] }>('/api/workspace-projects')
+      .then((result) => {
+        setProjects(result.projects);
+        if (!result.projects.some((item) => item.projectId === projectId)) setProjectId(result.projects[0]?.projectId ?? 'default');
+      })
+      .catch((error) => notify(error instanceof Error ? error.message : 'Projects could not be loaded.'));
+  }, [user.id]);
+  useEffect(() => { localStorage.setItem(userStorageKey(user.id, 'project'), projectId); }, [projectId, user.id]);
+  const createProject = async () => {
+    const name = window.prompt('New project name');
+    if (!name?.trim()) return;
+    try {
+      const result = await apiJson<{ project: WorkspaceProject }>('/api/workspace-projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      clearTransientExecutionState();
+      setActiveId('');
+      setProjects((current) => [result.project, ...current]);
+      setProjectId(result.project.projectId);
+    } catch (error) { notify(error instanceof Error ? error.message : 'Project could not be created.'); }
+  };
+  const renameProject = async () => {
+    if (!activeProject || activeProject.projectId === 'default' || activeProject.role !== 'owner') return;
+    const name = window.prompt('Rename project', activeProject.name);
+    if (!name?.trim()) return;
+    try {
+      const result = await apiJson<{ project: WorkspaceProject }>(`/api/workspace-projects/${encodeURIComponent(projectId)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      if (result.project) setProjects((current) => current.map((item) => item.projectId === projectId ? result.project : item));
+    } catch (error) { notify(error instanceof Error ? error.message : 'Project could not be renamed.'); }
+  };
+
+  const hasLocalWorkspaceContext = async (request: string): Promise<boolean> => {
+    const params = new URLSearchParams({ request });
+    if (contextPaths.length) params.set('paths', contextPaths.join(','));
+     const response = await fetch(`/api/workspace/${encodeURIComponent(projectId)}/inspect?${params.toString()}`, withSessionInit());
+    if (response.status === 404) return false;
+    const body = await response.text();
+    let parsed: { error?: string; structure?: unknown[]; filesRead?: unknown[] } = {};
+    try { parsed = body ? JSON.parse(body) as typeof parsed : {}; } catch { /* apiJson reports malformed responses elsewhere */ }
+    if (!response.ok) throw new ApiHttpError((parsed.error ?? body) || 'Workspace inspection failed.', response.status);
+    return (parsed.structure?.length ?? 0) > 0 || (parsed.filesRead?.length ?? 0) > 0;
+  };
+
+  const startNormalAgent = async (request: string) => {
+    if (!selectedModel) return;
+    const executionEpoch = executionEpochRef.current;
+    setProposalRequest(request);
+    setDraft('');
+    setProposal(null);
+    setAgentSession(null);
+    setIsProposing(true);
+    try {
+      const localFirst = await hasLocalWorkspaceContext(request);
+      if (executionEpoch !== executionEpochRef.current) return;
+      if (localFirst) {
+        const result = await apiJson<{ proposal?: ChangeProposal; informational?: { summary: string; files: string[]; context: string }; session: RuntimeSession }>(
+          `/api/workspace/${encodeURIComponent(projectId)}/proposal`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request, model: selectedModel.id, paths: contextPaths }) },
+        );
+        if (executionEpoch !== executionEpochRef.current) return;
+        if (result.proposal) setProposal(result.proposal);
+        setAgentSession(result.session);
+      } else if (repository) {
+        const nextSession = await createAgentSession({ model: selectedModel.id, task: request, repository, paths: contextPaths, projectId }) as RuntimeSession;
+        if (executionEpoch !== executionEpochRef.current) return;
+        setAgentSession(nextSession);
+        if (nextSession.proposalData) setProposal(nextSession.proposalData);
+      } else {
+        throw new Error('No local workspace or connected repository is available for this request.');
+      }
+    } catch (error) {
+      if (executionEpoch === executionEpochRef.current) throw error;
+    } finally {
+      if (executionEpoch === executionEpochRef.current) setIsProposing(false);
+    }
+  };
+
+   useEffect(() => {
+     if (!agentSession?.id) return;
+     let activePoll = true;
+     const poll = async () => {
+       try {
+          if (agentSession.status === 'completed' || agentSession.status === 'failed') return;
+          const local = agentSession.id.startsWith('local-');
+          const proposalId = local ? agentSession.id.slice('local-'.length) : '';
+          const endpoint = local
+             ? `/api/workspace/${encodeURIComponent(projectId)}/activity/${encodeURIComponent(proposalId)}`
+            : `/api/ai/agent/sessions/${encodeURIComponent(agentSession.id)}`;
+          const latest = await apiJson<RuntimeSession>(endpoint);
+         if (activePoll) setAgentSession(latest);
+       } catch {
+         // The existing session remains visible if a transient poll fails.
+       }
+     };
+     const timer = window.setInterval(() => void poll(), 700);
+     return () => { activePoll = false; window.clearInterval(timer); };
+   }, [agentSession?.id]);
+
+   const [rufloConnection, setRufloConnection] = useState<RufloConnectionState>('closed');
+   useEffect(() => {
+     const sessionId = rufloSession?.id;
+     if (!sessionId) {
+       setRufloConnection('closed');
+       return;
+     }
+     let cancelled = false;
+     let attempt = 0;
+     let lastEventId = '';
+     let reconnectTimer: number | undefined;
+     let controller: AbortController | undefined;
+     let terminal = false;
+     const refreshSession = async () => {
+       try {
+         const latest = await apiJson<RufloClientSession>(`/api/ruflo/sessions/${encodeURIComponent(sessionId)}`);
+         if (!cancelled) {
+           setRufloSession((current) => current?.id === sessionId ? { ...current, ...latest } : latest);
+           if (latest.proposal) setRufloProposal(latest.proposal);
+         }
+       } catch {
+         // The last server snapshot remains visible until the stream recovers.
+       }
+     };
+     const applyEvent = (event: { id?: string; type?: string; payload?: { session?: Partial<RufloClientSession> } }) => {
+       const snapshot = event.payload?.session;
+       if (snapshot && !cancelled) {
+         setRufloSession((current) => current?.id === sessionId ? { ...current, ...snapshot, proposal: snapshot.proposal ?? current.proposal } as RufloClientSession : current);
+       }
+       if (event.type === 'proposal_created' || event.type === 'approval_requested') void refreshSession();
+       if (event.type === 'session_completed' || event.type === 'session_failed') {
+         terminal = true;
+         controller?.abort();
+         setRufloConnection('closed');
+       }
+     };
+     const parseBlock = (block: string) => {
+       const event = parseRufloSseBlock(block);
+       if (!event || !acceptRufloLiveEvent(lastEventId, event.id)) return;
+       if (event.id) lastEventId = event.id;
+       applyEvent(event);
+     };
+     const connect = async () => {
+       if (cancelled) return;
+       setRufloConnection(attempt ? 'reconnecting' : 'connecting');
+       controller = new AbortController();
+       try {
+         const response = await fetch(`/api/ruflo/sessions/${encodeURIComponent(sessionId)}/events`, {
+           credentials: 'include',
+           headers: lastEventId ? { 'Last-Event-ID': lastEventId } : undefined,
+           signal: controller.signal,
+         });
+         if (response.status === 401 || response.status === 403 || response.status === 404) {
+           setRufloConnection('unauthorized');
+           return;
+         }
+         if (!response.ok || !response.body) throw new Error('The Ruflo live stream is unavailable.');
+         attempt = 0;
+         setRufloConnection('live');
+         const reader = response.body.getReader();
+         const decoder = new TextDecoder();
+         let buffer = '';
+         while (!cancelled) {
+           const chunk = await reader.read();
+           if (chunk.done) break;
+           buffer += decoder.decode(chunk.value, { stream: true });
+           const blocks = buffer.split(/\r?\n\r?\n/);
+           buffer = blocks.pop() ?? '';
+           blocks.forEach(parseBlock);
+         }
+         if (buffer.trim()) parseBlock(buffer);
+       } catch (error) {
+         if (cancelled || (error instanceof DOMException && error.name === 'AbortError')) return;
+          reportBrowserError(error, {
+            source: 'Ruflo SSE connection',
+            http: {
+              method: 'GET',
+              url: `/api/ruflo/sessions/${encodeURIComponent(sessionId)}/events`,
+            },
+          });
+       }
+       if (!cancelled && !terminal) {
+         const delay = Math.min(10_000, 1_000 * (2 ** Math.min(attempt, 3)));
+         attempt += 1;
+         reconnectTimer = window.setTimeout(() => void connect(), delay);
+       }
+     };
+     void connect();
+     return () => {
+       cancelled = true;
+       controller?.abort();
+       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+     };
+   }, [rufloSession?.id]);
+
+  useEffect(() => { if (repository) localStorage.setItem(repositoryKey, JSON.stringify(repository)); else localStorage.removeItem(repositoryKey); }, [repository, repositoryKey]);
+  useEffect(() => { if (previewProposalId) localStorage.setItem(previewProposalKey, previewProposalId); else localStorage.removeItem(previewProposalKey); }, [previewProposalId, previewProposalKey]);
+   useEffect(() => {
+     let cancelled = false;
+     const loadHistory = async () => {
+       try {
+         let loaded = (await apiJson<{ conversations: Conversation[] }>(`/api/chat/conversations${projectQuery}`)).conversations;
+         const local = readConversations(conversationsKey);
+         const known = new Set(loaded.map((conversation) => conversation.id));
+         const localOnly = local.filter((conversation) => !known.has(conversation.id));
+         for (const conversation of localOnly) {
+           await apiJson('/api/chat/conversations', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: conversation.id, title: conversation.title, modelId: conversation.modelId, projectId }),
+           });
+           for (const message of conversation.messages) {
+              await apiJson(`/api/chat/conversations/${encodeURIComponent(conversation.id)}/messages${projectQuery}`, {
+               method: 'POST',
+               headers: { 'Content-Type': 'application/json' },
+               body: JSON.stringify({
+                 id: message.id,
+                 role: message.role,
+                 content: message.content,
+                 error: message.error,
+                  repositoryContext: message.repositoryContext,
+                  projectId,
+               }),
+             });
+           }
+         }
+         if (localOnly.length) {
+            loaded = (await apiJson<{ conversations: Conversation[] }>(`/api/chat/conversations${projectQuery}`)).conversations;
+         }
+         if (cancelled) return;
+         serverConversationIdsRef.current = new Set(loaded.map((conversation) => conversation.id));
+         setConversations(loaded);
+         setActiveId(loaded[0]?.id ?? '');
+          try {
+            localStorage.setItem(conversationsKey, JSON.stringify(loaded));
+          } catch {
+            // The server response remains authoritative when storage is unavailable.
+          }
+       } catch (error) {
+         if (!cancelled) {
+           setToast(error instanceof Error ? `Conversation history could not be loaded: ${error.message}` : 'Conversation history could not be loaded.');
+           const local = readConversations(conversationsKey);
+           setConversations(local);
+           setActiveId(local[0]?.id ?? '');
+         }
+       } finally {
+         if (!cancelled) setHistoryReady(true);
+       }
+     };
+     void loadHistory();
+     return () => { cancelled = true; };
+    }, [conversationsKey, projectId]);
+   useEffect(() => {
+     if (!historyReady) return;
+     try {
+       localStorage.setItem(conversationsKey, JSON.stringify(conversations));
+     } catch {
+       // Local storage is only a recovery cache; server persistence is required.
+     }
+   }, [conversations, conversationsKey, historyReady]);
+  useEffect(() => {
+    if (!active) return;
+    setSelectedModelId(active.modelId);
+    requestAnimationFrame(() => { if (stickToBottom.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; });
+  }, [activeId]);
+  const filteredConversations = useMemo(() => conversations.filter((item) => item.title.toLowerCase().includes(search.toLowerCase())), [conversations, search]);
+  const notify = (message: string) => { setToast(message); window.setTimeout(() => setToast(''), 2600); };
+   const ensureConversationPersisted = (conversation: Conversation): Promise<void> => {
+     if (serverConversationIdsRef.current.has(conversation.id)) return Promise.resolve();
+     const existing = pendingConversationWritesRef.current.get(conversation.id);
+     if (existing) return existing;
+     const pending = apiJson('/api/chat/conversations', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: conversation.id, title: conversation.title, modelId: conversation.modelId, projectId }),
+     }).then(() => {
+       serverConversationIdsRef.current.add(conversation.id);
+     }).finally(() => {
+       pendingConversationWritesRef.current.delete(conversation.id);
+     });
+     pendingConversationWritesRef.current.set(conversation.id, pending);
+     return pending;
+   };
+   const persistMessage = async (conversationId: string, message: ChatMessage) => {
+      await apiJson(`/api/chat/conversations/${encodeURIComponent(conversationId)}/messages${projectQuery}`, {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+         id: message.id,
+         role: message.role,
+         content: message.content,
+         error: message.error,
+          repositoryContext: message.repositoryContext,
+          projectId,
+       }),
+     });
+   };
+  const updateActive = (fn: (conversation: Conversation) => Conversation) => setConversations((current) => current.map((item) => item.id === activeId ? fn(item) : item));
+  const recordAppliedEvent = (result: ChangeExecutionResult) => {
+    updateActive((item) => ({
+      ...item,
+      updatedAt: Date.now(),
+      messages: [...item.messages, {
+        id: `execution-${Date.now()}`,
+        role: 'assistant',
+        content: `Applied approved changes to ${result.files.length} ${result.files.length === 1 ? 'file' : 'files'}.\n\nChanges applied locally. Nothing has been committed or pushed.`,
+        createdAt: Date.now(),
+      }],
+    }));
+  };
+  const recordCommittedEvent = (result: CommitResult) => {
+    updateActive((item) => ({
+      ...item,
+      updatedAt: Date.now(),
+      messages: [...item.messages, { id: `commit-${Date.now()}`, role: 'assistant', content: `Committed approved changes to ${result.repository.owner}/${result.repository.name}.`, createdAt: Date.now() }],
+    }));
+  };
+  const recordPushedEvent = (result: PushResult) => {
+    updateActive((item) => ({
+      ...item,
+      updatedAt: Date.now(),
+      messages: [...item.messages, { id: `push-${Date.now()}`, role: 'assistant', content: `Pushed commit "${result.shortSha}" to "${result.branch}".`, createdAt: Date.now() }],
+    }));
+  };
+   const newChat = () => {
+    const next = starterConversation();
+    setConversations((current) => [next, ...current]); setActiveId(next.id); setSelectedModelId(next.modelId); setDraft(''); setSidebarOpen(false);
+     void ensureConversationPersisted(next).catch((error) => notify(error instanceof Error ? error.message : 'Could not save the new conversation.'));
+  };
+  const selectConversation = (id: string) => { setActiveId(id); setSidebarOpen(false); };
+  const rename = (conversation: Conversation) => {
+    const next = window.prompt('Rename conversation', conversation.title);
+    if (next?.trim()) setConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, title: next.trim() } : item));
+  };
+   const deleteConversation = (id: string) => {
+     setConversations((current) => { const next = current.filter((item) => item.id !== id); if (id === activeId) { setActiveId(next[0]?.id ?? ''); if (!next.length) setSelectedModelId(fallbackModels[0].id); } return next; });
+      void apiJson(`/api/chat/conversations/${encodeURIComponent(id)}${projectQuery}`, { method: 'DELETE' }).catch((error) => notify(error instanceof Error ? error.message : 'Conversation could not be deleted.'));
+  };
+  const changeModel = (modelId: string) => {
+    setSelectedModelId(modelId);
+    if (active) updateActive((item) => ({ ...item, modelId }));
+    setModelOpen(false);
+  };
+  const refreshGatewayCatalogs = async () => {
+    try {
+      await refreshGatewayModelsMutation.mutateAsync();
+      await Promise.all([refetchModels(), refetchGatewayStatuses()]);
+      notify('Gateway model catalogs refreshed.');
+    } catch {
+      notify('Could not refresh the gateway model catalogs. Check the server-side configuration and gateway status.');
+    }
+  };
+  const clearTransientExecutionState = () => {
+    executionEpochRef.current += 1;
+    setProposal(null);
+    setAgentSession(null);
+    setRufloSession(null);
+    setRufloProposal(null);
+    setAntigravitySessionId('');
+    setAntigravityTask('');
+    setAntigravityProposal(null);
+    setErenSessionId('');
+    setErenTask('');
+    setErenStatus(null);
+    setIsProposing(false);
+    setIsStartingRuflo(false);
+    setIsStartingAntigravity(false);
+    setIsStartingEren(false);
+  };
+  const selectProject = (nextProjectId: string) => {
+    setProjectId(nextProjectId);
+    setActiveId('');
+    clearTransientExecutionState();
+  };
+  const selectComposerMode = (nextMode: ComposerMode) => {
+    setComposerMode(nextMode);
+    setComposerMenuOpen(false);
+    if (nextMode !== composerMode) clearTransientExecutionState();
+  };
+  const modeDescription = composerMode === 'ruflo'
+    ? 'Bounded inspection · proposal boundary only'
+    : composerMode === 'agent'
+      ? 'Approval-gated repository changes'
+      : composerMode === 'antigravity'
+        ? 'Project-aware read and proposal mode'
+        : composerMode === 'eren'
+          ? 'Eren: fast single agent, edits files directly, undo available'
+        : composerMode === 'independent-agent'
+          ? 'Autonomous coding · real workspace tools'
+      : 'Conversation and technical reasoning';
+   const handleSend = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const rawDraft = draft.trim();
+    if ((!rawDraft && !attachedPrompt) || !historyReady || isStreaming || isProposing || isStartingRuflo || isStartingAntigravity || isStartingEren || !selectedModel) return;
+
+    const promptItem = attachedPrompt;
+    const skillsToInject = [...selectedSkills];
+
+    let baseTask = rawDraft;
+    if (promptItem) {
+      baseTask = rawDraft ? `${promptItem.content}\n\n[User Additional Instructions]:\n${rawDraft}` : promptItem.content;
+    }
+
+    let effectiveTask = baseTask;
+    let injectedSkillNames: string[] = [];
+
+    if (skillsToInject.length > 0) {
+      try {
+        const resolution = await apiJson<{ contextBlock: string; injectedSkills: string[]; missingDependencies: string[] }>(
+          '/api/library/skills/resolve-context',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              skillIds: skillsToInject.map((s) => s.id),
+              task: baseTask,
+            }),
+          }
+        );
+        if (resolution.contextBlock) {
+          effectiveTask = `${resolution.contextBlock}\n\n${baseTask}`;
+          injectedSkillNames = resolution.injectedSkills;
+        }
+      } catch (err) {
+        console.warn('Could not resolve skills context:', err);
+      }
+    }
+
+    if (promptItem) {
+      void apiJson('/api/library/saved/recent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemType: 'prompt', itemId: promptItem.id }),
+      }).catch(() => {});
+    }
+    for (const skill of skillsToInject) {
+      void apiJson('/api/library/saved/recent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemType: 'skill', itemId: skill.id }),
+      }).catch(() => {});
+    }
+
+    setAttachedPrompt(null);
+    const text = effectiveTask;
+    if (composerMode === 'eren') {
+      const executionEpoch = executionEpochRef.current;
+      setProposalRequest(text);
+      setDraft('');
+      setErenTask(text);
+      setErenSessionId('');
+      setErenStatus('running');
+      setIsStartingEren(true);
+      try {
+        const next = await apiJson<{ sessionId: string; status: string }>('/api/eren/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task: text, projectId, model: selectedModel.id }),
+        });
+        if (!next.sessionId) throw new Error('Eren did not return a session.');
+        if (executionEpoch !== executionEpochRef.current) return;
+        setErenSessionId(next.sessionId);
+      } catch (error) {
+        if (executionEpoch === executionEpochRef.current) {
+          notify(error instanceof Error ? error.message : 'Could not start Eren.');
+          setErenTask('');
+          setErenStatus(null);
+        }
+      } finally {
+        if (executionEpoch === executionEpochRef.current) setIsStartingEren(false);
+      }
+      return;
+    }
+    if (composerMode === 'antigravity') {
+      const executionEpoch = executionEpochRef.current;
+      setProposalRequest(text);
+      setDraft('');
+      setAntigravityTask(text);
+      setAntigravitySessionId('');
+      setAntigravityProposal(null);
+      setIsStartingAntigravity(true);
+      try {
+        const next = await apiJson<{ sessionId: string; status: string }>('/api/ai/antigravity/interactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task: text, projectId }),
+        });
+        if (!next.sessionId) throw new Error('Antigravity did not return a session.');
+        if (executionEpoch !== executionEpochRef.current) return;
+        setAntigravitySessionId(next.sessionId);
+      } catch (error) {
+        if (executionEpoch === executionEpochRef.current) {
+          notify(error instanceof Error ? error.message : 'Could not start Antigravity.');
+          setAntigravityTask('');
+        }
+      } finally {
+        if (executionEpoch === executionEpochRef.current) setIsStartingAntigravity(false);
+      }
+      return;
+    }
+    if (composerMode === 'ruflo') {
+      const executionEpoch = executionEpochRef.current;
+      setProposalRequest(text);
+      setDraft('');
+      setRufloProposal(null);
+      setIsStartingRuflo(true);
+      try {
+        const next = await apiJson<RufloClientSession>('/api/ruflo/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            task: text,
+            model: selectedModel.id,
+            repository: repository ?? undefined,
+            projectId,
+            selectedFiles: contextPaths,
+          }),
+        });
+        if (executionEpoch !== executionEpochRef.current) return;
+         setRufloSession(next);
+      } catch (error) {
+        if (executionEpoch === executionEpochRef.current) notify(error instanceof Error ? error.message : 'Could not start Ruflo Mode.');
+      } finally {
+        if (executionEpoch === executionEpochRef.current) setIsStartingRuflo(false);
+      }
+      return;
+    }
+    const useNormalAgent = composerMode === 'agent' || isCodingRequest(text);
+    if (useNormalAgent) {
+      try {
+        await startNormalAgent(text);
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'Could not generate a change proposal.');
+      }
+      return;
+    }
+    let conversation = active;
+    if (!conversation) { conversation = starterConversation(); conversation.modelId = selectedModel.id; setConversations((current) => [conversation!, ...current]); setActiveId(conversation.id); }
+    const displayContent = rawDraft ? (promptItem ? `[Prompt: ${promptItem.title}]\n\n${rawDraft}` : rawDraft) : (promptItem ? `[Prompt: ${promptItem.title}]\n\n${promptItem.content}` : text);
+    const userMessage: ChatMessage = {
+      id: `user-${Date.now()}`,
+      role: 'user',
+      content: displayContent,
+      createdAt: Date.now(),
+      attachedSkills: injectedSkillNames.length > 0 ? injectedSkillNames : undefined,
+      attachedPromptTitle: promptItem?.title,
+    };
+    const assistantId = `assistant-${Date.now()}`;
+    const assistantMessage: ChatMessage = { id: assistantId, role: 'assistant', content: '', createdAt: Date.now(), streaming: true };
+    const conversationId = conversation.id;
+     try {
+       await ensureConversationPersisted(conversation);
+       await persistMessage(conversationId, userMessage);
+     } catch (error) {
+       notify(error instanceof Error ? `Message could not be saved: ${error.message}` : 'Message could not be saved.');
+       return;
+     }
+    setConversations((current) => current.map((item) => item.id === conversationId ? { ...item, title: item.title === 'New conversation' ? titleFromMessage(displayContent) : item.title, modelId: selectedModel.id, messages: [...item.messages, userMessage, assistantMessage], updatedAt: Date.now() } : item));
+     if (conversation.title === 'New conversation') {
+       void apiJson(`/api/chat/conversations/${encodeURIComponent(conversationId)}`, {
+         method: 'PATCH',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({ title: titleFromMessage(displayContent), modelId: selectedModel.id }),
+       }).catch((error) => notify(error instanceof Error ? error.message : 'Conversation title could not be saved.'));
+     }
+    setDraft(''); setIsStreaming(true); stickToBottom.current = true;
+    const controller = new AbortController(); abortRef.current = controller;
+     let assistantContent = '';
+     let assistantUsage: ContextUsage | undefined;
+     let assistantPersisted = false;
+    try {
+       const response = await fetch('/api/ai/chat/stream', withSessionInit({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: selectedModel.id, projectId, messages: [...conversation.messages, userMessage].map((message) => ({ role: message.role, content: message.id === userMessage.id ? effectiveTask : message.content })), repositoryContext: repository ? { repository, paths: contextPaths } : undefined }), signal: controller.signal }));
+      if (!response.ok || !response.body) { const body = await response.json().catch(() => null) as { error?: string } | null; throw new Error(body?.error ?? 'The provider is unavailable right now.'); }
+      const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
+      while (true) {
+        const chunk = await reader.read(); if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const events = buffer.split('\n\n'); buffer = events.pop() ?? '';
+        for (const event of events) {
+          const line = event.split('\n').find((entry) => entry.startsWith('data: ')); if (!line) continue;
+          const data = line.slice(6); if (data === '[DONE]') continue;
+           const parsed = JSON.parse(data) as { token?: string; error?: string; repositoryContext?: ContextUsage; repositoryContextUsed?: ContextUsage }; if (parsed.error) throw new Error(parsed.error);
+            const usage = parsed.repositoryContext ?? parsed.repositoryContextUsed;
+            if (usage) {
+              assistantUsage = usage;
+              setConversations((current) => current.map((item) => item.id === conversationId ? { ...item, messages: item.messages.map((message) => message.id === assistantId ? { ...message, repositoryContext: usage } : message) } : item));
+            }
+           if (parsed.token) {
+             assistantContent += parsed.token;
+             setConversations((current) => current.map((item) => item.id === conversationId ? { ...item, messages: item.messages.map((message) => message.id === assistantId ? { ...message, content: message.content + parsed.token } : message) } : item));
+           }
+          if (stickToBottom.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      }
+       const completedContent = assistantContent || 'The provider returned an empty response.';
+       const completedAssistant: ChatMessage = { ...assistantMessage, content: completedContent, streaming: false, repositoryContext: assistantUsage };
+       setConversations((current) => current.map((item) => item.id === conversationId ? { ...item, messages: item.messages.map((message) => message.id === assistantId ? completedAssistant : message) } : item));
+       await persistMessage(conversationId, completedAssistant);
+       assistantPersisted = true;
+    } catch (error) {
+       const message = error instanceof DOMException && error.name === 'AbortError' ? 'Generation stopped.' : friendlyError(error instanceof Error ? error.message : 'The network connection failed.');
+       const failedAssistant: ChatMessage = { ...assistantMessage, content: message, error: true, streaming: false, repositoryContext: assistantUsage };
+       setConversations((current) => current.map((item) => item.id === conversationId ? { ...item, messages: item.messages.map((entry) => entry.id === assistantId ? failedAssistant : entry) } : item));
+       if (!assistantPersisted) {
+         try { await persistMessage(conversationId, failedAssistant); }
+         catch (persistError) { notify(persistError instanceof Error ? `Response could not be saved: ${persistError.message}` : 'Response could not be saved.'); }
+       }
+    } finally { setIsStreaming(false); abortRef.current = null; }
+  };
+  const retry = (message: ChatMessage) => {
+    const previous = active?.messages[active.messages.findIndex((item) => item.id === message.id) - 1];
+    if (previous?.role === 'user') { setDraft(previous.content); window.setTimeout(() => void handleSend(), 0); }
+  };
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void handleSend(); } };
+  const onScroll = () => { if (!scrollRef.current) return; const distance = scrollRef.current.scrollHeight - scrollRef.current.scrollTop - scrollRef.current.clientHeight; stickToBottom.current = distance < 120; };
+  const chatNarrative: NarrativeRunData | undefined = active?.messages.length ? {
+    id: active.id,
+    project: activeProject?.name ?? 'Default project',
+    mode: 'Chat',
+    title: active.title,
+    status: active.messages.some((message) => message.streaming) ? 'running' : active.messages.at(-1)?.error ? 'failed' : 'completed',
+    started: selectedModel.displayName,
+    items: active.messages.flatMap((message): NarrativeItem[] => {
+      const bubble: NarrativeItem = {
+        kind: 'custom',
+        id: message.id,
+        content: <MessageBubble key={message.id} message={message} onRetry={() => retry(message)} onEdit={(text) => setDraft(text)} userEmail={user.email} />,
+      };
+      const usage = message.role === 'assistant' ? message.repositoryContext : undefined;
+      if (!usage) return [bubble];
+      const sourcePaths = usage.sources.length ? usage.sources.map((source) => source.path) : usage.paths;
+      if (!sourcePaths.length) return [bubble];
+      const sourceSummary = `${sourcePaths.length} bounded source${sourcePaths.length === 1 ? '' : 's'} attached to this answer.`;
+      return [bubble, {
+        kind: 'actions',
+        id: `${message.id}-repository-evidence`,
+        label: 'Read-only repository evidence',
+        note: sourceSummary,
+        calls: [{
+          id: `${message.id}-repository-context`,
+          tool: 'repository_context',
+          label: 'Repository context lookup',
+          status: 'success',
+          summary: sourceSummary,
+          args: { paths: sourcePaths },
+          result: sourcePaths.join('\n'),
+        }],
+      }];
+    }),
+    stages: [],
+  } : undefined;
+  const agentProposalReview = proposal && <ChangeProposalReview
+    proposal={proposal}
+    onCancel={() => { setProposal(null); setAgentSession(null); }}
+    onRegenerate={() => { setProposal(null); setAgentSession(null); setDraft(proposalRequest); }}
+    onApplied={(result) => { recordAppliedEvent(result); setPreviewProposalId(result.proposalId); }}
+    onValidationFailed={(result) => {
+      const validation = (result as ChangeExecutionResult & { validation?: { checks?: Array<{ details: string }>; summary?: string } }).validation;
+      const details = validation?.checks?.map((check) => check.details).join(' ') || validation?.summary || result.message;
+      setProposal(null);
+      setAgentSession(null);
+      setIsProposing(true);
+      void apiJson<{ proposal: ChangeProposal; session: RuntimeSession }>(
+        `/api/workspace/${encodeURIComponent(projectId)}/proposal`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request: proposalRequest, model: selectedModel.id, paths: contextPaths, previousErrors: [details], projectId }) },
+      ).then((next) => { setProposal(next.proposal); setAgentSession(next.session); notify('Validation failed. A new fix proposal is ready for approval.'); }).catch((error) => notify(error instanceof Error ? error.message : 'The fix proposal could not be generated.')).finally(() => setIsProposing(false));
+    }}
+    onCommitted={(result) => recordCommittedEvent(result)}
+    onPushed={(result) => recordPushedEvent(result)}
+  />;
+  const rufloProposalReview = rufloProposal && <ChangeProposalReview
+    key={rufloProposal.proposalId}
+    proposal={rufloProposal}
+    executeEndpoint={rufloSession ? `/api/ruflo/sessions/${encodeURIComponent(rufloSession.id)}/execute` : undefined}
+    gitEndpoints={rufloSession ? {
+      commitReview: `/api/ruflo/sessions/${encodeURIComponent(rufloSession.id)}/git/commit-review`,
+      commit: `/api/ruflo/sessions/${encodeURIComponent(rufloSession.id)}/git/commit`,
+      pushReview: `/api/ruflo/sessions/${encodeURIComponent(rufloSession.id)}/git/push-review`,
+      push: `/api/ruflo/sessions/${encodeURIComponent(rufloSession.id)}/git/push`,
+    } : undefined}
+    codeApprovalLabel="Approve code changes"
+    onCancel={() => { setRufloProposal(null); setRufloSession(null); }}
+    onRegenerate={() => { const task = rufloSession?.task ?? ''; setRufloProposal(null); setRufloSession(null); if (task) setDraft(task); }}
+    onWorkflowStart={() => setRufloSession((current) => current ? { ...current, status: 'running', phase: 'reviewing', workflowMessage: 'Reviewer is checking the approved change.' } : current)}
+    onWorkflowResult={(result) => {
+      const workflow = result.workflow;
+      setRufloSession((current) => current ? {
+        ...current,
+        status: workflow.phase === 'completed' ? 'completed' : workflow.phase === 'failed' ? 'failed' : 'waiting',
+        phase: workflow.phase,
+        recoveryAttempts: workflow.recoveryAttempts,
+        maxRecoveryAttempts: workflow.maxRecoveryAttempts,
+        validation: workflow.validation,
+        workflowMessage: workflow.message,
+        proposal: workflow.proposal ?? current.proposal,
+        error: workflow.phase === 'failed' ? { code: 'workflow_failed', message: workflow.message } : undefined,
+      } : current);
+      if (workflow.proposal) setRufloProposal(workflow.proposal);
+      if (workflow.phase === 'completed') {
+        setPreviewProposalId(result.proposalId);
+        notify('Ruflo completed after reviewer and validator approval.');
+      } else if (workflow.phase === 'waiting_approval') notify('Validation failed safely. A bounded fix proposal is waiting for approval.');
+      else notify(workflow.message);
+    }}
+  />;
+  const antigravityProposalReview = antigravityProposal && <ChangeProposalReview
+    key={antigravityProposal.proposalId}
+    proposal={antigravityProposal}
+    codeApprovalLabel="Approve & Apply"
+    onCancel={() => setAntigravityProposal(null)}
+    onRegenerate={() => { setAntigravityProposal(null); setDraft(antigravityTask); }}
+    onApplied={(result) => { recordAppliedEvent(result); notify(`Antigravity applied ${result.files.length} approved ${result.files.length === 1 ? 'file' : 'files'}.`); }}
+  />;
+
+  if (composerMode === 'independent-agent') {
+    return <Suspense fallback={<div className="ia-loading-screen" role="status">Loading Agent Mode…</div>}>
+      <IndependentAgentWorkspace
+        projectId={projectId}
+        projectName={activeProject?.name ?? 'Default project'}
+        onExit={() => selectComposerMode('chat')}
+      />
+    </Suspense>;
+  }
+
+  return <div className="chat-app">
+    <aside className={`conversation-sidebar ${sidebarOpen ? 'is-open' : ''}`}>
+       <div className="sidebar-brand"><ProductBrand expanded /><button className="icon-button mobile-close" onClick={() => setSidebarOpen(false)} aria-label="Close conversation history"><X size={17} /></button></div>
+       <div className="project-switcher"><select aria-label="Switch project" value={projectId} onChange={(event) => selectProject(event.target.value)}><option value="default">Default project</option>{projects.filter((item) => item.projectId !== 'default').map((item) => <option value={item.projectId} key={item.projectId}>{item.name}</option>)}</select><button type="button" onClick={() => void createProject()} aria-label="Create project"><Plus size={14} /></button>{activeProject?.role === 'owner' && activeProject.projectId !== 'default' && <button type="button" onClick={() => void renameProject()} aria-label="Rename project"><Pencil size={14} /></button>}</div>
+      <button className="new-chat-button" onClick={newChat}><Plus size={17} /> New chat <span>⌘ K</span></button>
+      <label className="conversation-search"><Search size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search conversations" aria-label="Search conversations" /></label>
+      <div className="history-label">Recent conversations</div>
+      <div className="history-list">{filteredConversations.length ? filteredConversations.map((conversation) => <div className={`history-item ${conversation.id === activeId ? 'active' : ''}`} key={conversation.id}>
+        {editingId === conversation.id ? <input autoFocus defaultValue={conversation.title} onBlur={(event) => { const value = event.target.value.trim(); if (value) setConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, title: value } : item)); setEditingId(''); }} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} /> : <button className="history-main" onClick={() => selectConversation(conversation.id)}><span>{conversation.title}</span><small>{conversation.messages.length ? `${conversation.messages.length} messages` : 'Empty chat'}</small></button>}
+        <div className="history-actions"><button onClick={() => { setEditingId(conversation.id); }} aria-label={`Rename ${conversation.title}`}><Pencil size={13} /></button><button onClick={() => deleteConversation(conversation.id)} aria-label={`Delete ${conversation.title}`}><Trash2 size={13} /></button></div>
+      </div>) : <div className="history-empty">{search ? 'No matching chats' : 'Your conversations will appear here.'}</div>}</div>
+       <div className="sidebar-bottom">
+        <div className="sidebar-workspace-tools">
+          {repository && <button className="context-indicator" onClick={() => setRepositoryOpen(true)}><span className="status-dot" /> {repository.owner}/{repository.name}{contextPaths.length ? ` · ${contextPaths.length} files` : ''}</button>}
+          {previewProposalId && <Link className="preview-toggle" href={`/preview/${encodeURIComponent(previewProposalId)}`}><Eye size={14} /> Preview</Link>}
+          <button className="resource-toggle" onClick={() => setResourceOpen((open) => !open)} aria-label="Toggle resource status"><Activity size={15} /> Resources</button>
+          <button className="repo-toggle" onClick={() => setRepositoryOpen((open) => !open)} aria-label="Toggle repository explorer"><GitBranch size={15} /> Repository</button>
+        </div>
+        <button className="clear-history" onClick={() => { if (window.confirm('Clear all conversation history?')) { setConversations([]); setActiveId(''); notify('Conversation history cleared'); } }}><Trash2 size={15} /> Clear history</button>
+        <div className="sidebar-account"><div className="account-avatar">{user.email.slice(0, 2).toUpperCase()}</div><div><strong>{user.email}</strong><small>Private workspace</small></div><button className="account-menu-button" onClick={() => setSettingsOpen(true)} aria-label="Open settings"><SettingsIcon size={15} /></button><button className="account-menu-button" onClick={() => void apiJson('/api/auth/logout', { method: 'POST' }).then(onLogout)} aria-label="Sign out"><LogOut size={15} /></button></div>
+       </div>
+    </aside>
+    {sidebarOpen && <button className="drawer-overlay" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar" />}
+     <main className="chat-main">
+          <header className="chat-header">
+            <div className="header-title">
+              <button className="icon-button menu-button" onClick={() => setSidebarOpen(true)} aria-label="Back to conversations"><ArrowLeft size={18} /></button>
+              <strong className="header-mode-name">{composerMode === 'ruflo' ? 'Ruflo Mode' : composerMode === 'agent' ? 'Normal Agent' : composerMode === 'antigravity' ? 'Antigravity' : composerMode === 'eren' ? 'Eren' : 'Chat'}</strong>
+              {composerMode === 'eren' && erenStatus && (
+                <span className={`eren-header-status status-${erenStatus}`} data-testid="status-eren-header">
+                  {erenStatus === 'running' ? 'Running' : erenStatus === 'completed' ? 'Ready' : erenStatus === 'failed' ? 'Stopped' : 'Cancelled'}
+                </span>
+              )}
+            </div>
+            <div className="header-actions"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>
+          </header>
+        <div className="message-scroll" ref={scrollRef} onScroll={onScroll}>
+       <div className="message-column">
+         {!chatNarrative && !proposal && !rufloProposal && !antigravityProposal && !isProposing && !isStartingRuflo && !agentSession && !rufloSession && !antigravitySessionId && !isStartingAntigravity && !erenSessionId && !isStartingEren
+           ? <EmptyState onPrompt={(prompt) => setDraft(prompt)} />
+           : <>
+             {composerMode === 'chat' && !isProposing && chatNarrative && <NarrativeRun run={chatNarrative} />}
+             {(isProposing || isStartingRuflo || isStartingAntigravity) && <NarrativeRun run={{
+               id: `pending-${composerMode}`,
+               project: activeProject?.name ?? 'Default project',
+               mode: composerMode === 'ruflo' ? 'Ruflo' : composerMode === 'antigravity' ? 'Antigravity' : 'Normal Agent',
+               title: proposalRequest || antigravityTask,
+               started: selectedModel.displayName,
+               status: 'running',
+               items: [{ kind: 'user', id: `pending-${composerMode}-request`, text: proposalRequest || antigravityTask }],
+               stages: [],
+             }} />}
+             {(erenSessionId || isStartingEren) && (
+               <ErenPanel
+                 sessionId={erenSessionId || null}
+                 projectId={projectId}
+                 activeTask={erenTask || proposalRequest}
+                 onStatusChange={(nextStatus) => setErenStatus(nextStatus)}
+                 onOpenPreview={(_files: ErenChangedFile[]) => {
+                   if (erenSessionId && !previewProposalId) {
+                     setPreviewProposalId(`eren-${erenSessionId}`);
+                   }
+                   setExploreOpen(true);
+                 }}
+               />
+             )}
+              {agentSession && <NormalAgentNarrative session={agentSession} model={selectedModel} onRetry={() => { void startNormalAgent(agentSession.task).catch((error) => notify(error instanceof Error ? error.message : 'Could not retry the Agent session.')); }}>{agentProposalReview}</NormalAgentNarrative>}
+             {rufloSession && <RufloActivityPanel session={rufloSession} connection={rufloConnection} projectName={activeProject?.name ?? 'Default project'}>{rufloProposalReview}</RufloActivityPanel>}
+             {antigravitySessionId && <AntigravityPanel sessionId={antigravitySessionId} task={antigravityTask} projectName={activeProject?.name ?? 'Default project'} onProposal={(next) => { setAntigravityProposal(next); notify(`Antigravity prepared proposal ${next.proposalId} for approval.`); }}>{antigravityProposalReview}</AntigravityPanel>}
+             {proposal && !agentSession && agentProposalReview}
+             {rufloProposal && !rufloSession && rufloProposalReview}
+             {antigravityProposal && !antigravitySessionId && antigravityProposalReview}
+           </>}
+       </div>
+       </div>
+       <div className="composer-wrap">
+         {contextPaths.length > 0 && <div className="context-chips" aria-label="Selected repository context">{contextPaths.map((path) => <button key={path} onClick={() => setContextPaths((current) => current.filter((item) => item !== path))}>@{path} <X size={11} /></button>)}</div>}
+         {(attachedPrompt || selectedSkills.length > 0) && (
+            <div className="composer-attachments-row" aria-label="Active prompt and skills">
+              {attachedPrompt && (
+                <div className="composer-attachment-pill prompt-pill">
+                  <Sparkles size={12} />
+                  <span className="attachment-title">Prompt: <strong>{attachedPrompt.title}</strong></span>
+                  <button
+                    type="button"
+                    className="attachment-action-btn"
+                    onClick={() => setEditingPrompt(attachedPrompt)}
+                    title="Preview or edit prompt"
+                  >
+                    Preview / Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="attachment-remove-btn"
+                    onClick={() => setAttachedPrompt(null)}
+                    aria-label="Remove prompt"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+              {selectedSkills.map((skill) => (
+                <div key={skill.id} className="composer-attachment-pill skill-pill">
+                  <Layers size={12} />
+                  <span className="attachment-title">Skill: <strong>{skill.name}</strong></span>
+                  <button
+                    type="button"
+                    className="attachment-remove-btn"
+                    onClick={() => setSelectedSkills((current) => current.filter((s) => s.id !== skill.id))}
+                    aria-label={`Remove ${skill.name}`}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+         <form className="composer" onSubmit={handleSend}>
+           <div className="composer-input-row">
+             <button type="button" className="explore-trigger" onClick={() => setExploreOpen(true)} aria-haspopup="dialog" aria-expanded={exploreOpen}><Compass size={15} /><span>Explore</span></button>
+             <button type="button" className="library-quick-trigger" onClick={() => setLibraryOpen(true)} title="Open Prompt &amp; Skills Library (Ctrl/Cmd+K)" aria-label="Open Prompt &amp; Skills Library"><Sparkles size={14} /><span>Skills</span></button>
+              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKeyDown} placeholder={composerMode === 'ruflo' ? 'Describe what Ruflo should inspect…' : composerMode === 'antigravity' ? 'Give Antigravity a research or sandbox task…' : composerMode === 'eren' ? 'Tell Eren what to edit or build…' : repository ? 'Ask about this repository…' : 'Ask Cosmic Agent anything…'} rows={1} aria-label="Message Cosmic Agent" />
+           </div>
+           <div className="composer-bottom">
+             <div className="composer-meta">
+               <ComposerModePicker mode={composerMode} open={composerMenuOpen} onToggle={() => setComposerMenuOpen((open) => !open)} onChange={selectComposerMode} />
+               <div className="model-picker">
+                 <button type="button" className="model-trigger" onClick={() => setModelOpen((open) => !open)} aria-haspopup="listbox" aria-expanded={modelOpen}><ProviderIcon provider={selectedModel.provider} modelId={selectedModel.id} size={14} colored /><span>{selectedModel.displayName}</span><ChevronDown size={14} /></button>
+                 {modelOpen && <div className="model-menu">
+                   <section className="model-gateway-status" aria-label="Gateway status">
+                     <div className="model-gateway-status-heading">
+                       <strong>Gateway status</strong>
+                       <button
+                         type="button"
+                         aria-label="Refresh gateway model catalogs"
+                         title="Refresh gateway model catalogs"
+                         disabled={refreshGatewayModelsMutation.isPending}
+                         onClick={() => void refreshGatewayCatalogs()}
+                       >
+                         <RefreshCw size={13} className={refreshGatewayModelsMutation.isPending ? 'gateway-refresh-spinning' : ''} />
+                       </button>
+                     </div>
+                     {gatewayStatuses?.map((status) => <div className="model-gateway-row" key={status.provider}>
+                       <span className="model-gateway-row-title">
+                         <strong>{status.displayName}</strong>
+                         <em className={status.available ? 'ready' : 'unavailable'}>
+                           {status.available ? 'Ready' : status.configured ? 'Limited' : 'Not configured'}
+                         </em>
+                       </span>
+                       <small>{status.message} · {status.modelCount} {status.modelCount === 1 ? 'model' : 'models'}</small>
+                     </div>)}
+                     {gatewayStatusesLoading && <small>Checking gateway configuration…</small>}
+                     {gatewayStatusesError && <small>Gateway status is unavailable.</small>}
+                   </section>
+                   <div className="model-choice-list" role="listbox" aria-label="AI models">
+                     {models.map((model) => {
+                       const isSelected = model.id === selectedModel.id;
+                       const ctx = model.contextWindow ?? 0;
+                       const contextStr = ctx >= 1_000_000
+                         ? `${Math.round(ctx / 1000) / 1000}M ctx`
+                         : ctx > 0
+                         ? `${Math.round(ctx / 1024)}k ctx`
+                         : '';
+                       return (
+                         <button
+                           type="button"
+                           role="option"
+                           aria-selected={isSelected}
+                           className={`model-option-btn ${isSelected ? 'selected' : ''}`}
+                           key={model.id}
+                           onClick={() => changeModel(model.id)}
+                         >
+                           <span className="model-option-icon">
+                             <ProviderIcon provider={model.provider} modelId={model.id} size={15} colored />
+                           </span>
+                           <span className="model-option-info">
+                             <strong>{model.displayName}</strong>
+                             <small>{model.provider} · {contextStr} · {model.capabilities.join(', ')}</small>
+                           </span>
+                           <span className="model-option-meta">
+                             {model.releaseStage === 'preview' && <em>Preview</em>}
+                             {isSelected && <Check size={14} />}
+                           </span>
+                         </button>
+                       );
+                     })}
+                   </div>
+                 </div>}
+               </div>
+               <span className="composer-hint">Enter to send · Shift + Enter for newline</span>
+             </div>
+             {isStreaming || isProposing
+               ? <button type="button" className="stop-button" onClick={() => { abortRef.current?.abort(); setIsProposing(false); }}><Square size={13} fill="currentColor" /> Stop</button>
+                : isStartingRuflo || isStartingAntigravity || isStartingEren
+                  ? <button type="button" className={`send-button ${composerMode === 'antigravity' ? 'antigravity-send-button' : ''}`} disabled aria-label={composerMode === 'antigravity' ? 'Starting Antigravity' : composerMode === 'eren' ? 'Starting Eren' : 'Starting Ruflo'}><LoaderCircle className="spin" size={16} /></button>
+                 : <button type="submit" className="send-button" disabled={!draft.trim() && !attachedPrompt} aria-label="Send message"><Send size={16} /></button>}
+           </div>
+         </form>
+          <p className="composer-disclaimer">{composerMode === 'eren' ? modeDescription : `${modeDescription} · ${composerMode === 'ruflo' ? 'Changes require explicit approval.' : composerMode === 'antigravity' ? 'Antigravity can read your project and propose changes — nothing is applied without your explicit approval' : 'Approval never writes without your confirmation.'}`}</p>
+       </div>
+    </main>
+    <RepositoryPanel open={repositoryOpen} repository={repository} onRepositoryChange={(next) => { setRepository(next); if (!next) setContextPaths([]); }} contextPaths={contextPaths} onAddContext={(path) => setContextPaths((current) => current.includes(path) ? current : [...current, path])} onRemoveContext={(path) => setContextPaths((current) => current.filter((item) => item !== path))} onClose={() => setRepositoryOpen(false)} />
+     {resourceOpen && <button className="drawer-overlay resource-overlay" onClick={() => setResourceOpen(false)} aria-label="Close resource status" />}
+     <ResourceStatusPanel open={resourceOpen} onClose={() => setResourceOpen(false)} />
+       {settingsOpen && <><button className="drawer-overlay settings-overlay" onClick={() => setSettingsOpen(false)} aria-label="Close settings" /><ControlCenter projectId={projectId} onClose={() => setSettingsOpen(false)} onOpenFiles={() => { setSettingsOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} notify={notify} integrationDetail={(onBack) => <GitHubSettings embedded onBack={onBack} onClose={() => setSettingsOpen(false)} notify={notify} />} /></>}
+      <ExploreDialog open={exploreOpen} repository={repository} previewProposalId={previewProposalId} onClose={() => setExploreOpen(false)} onPreview={() => { setExploreOpen(false); setLocation(`/preview/${encodeURIComponent(previewProposalId)}`); }} onBrowseFiles={() => { setExploreOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onConnectRepository={() => { setExploreOpen(false); setRepositoryOpen(true); }} onOpenLibrary={() => { setExploreOpen(false); setLibraryOpen(true); }} />
+      <PromptSkillsLibrary
+        open={libraryOpen}
+        onClose={() => setLibraryOpen(false)}
+        onAttachPrompt={(prompt) => {
+          setAttachedPrompt(prompt);
+          setLibraryOpen(false);
+          notify(`Attached prompt: ${prompt.title}`);
+        }}
+        onToggleSkill={(skill) => {
+          setSelectedSkills((current) => {
+            const exists = current.some((item) => item.id === skill.id);
+            if (exists) {
+              notify(`Detached skill: ${skill.name}`);
+              return current.filter((item) => item.id !== skill.id);
+            } else {
+              notify(`Attached skill: ${skill.name}`);
+              return [...current, skill];
+            }
+          });
+        }}
+        attachedPromptId={attachedPrompt?.id}
+        selectedSkillIds={selectedSkills.map((s) => s.id)}
+      />
+      {editingPrompt && (
+        <div className="prompt-edit-modal-backdrop" role="presentation" onMouseDown={(e) => { if (e.currentTarget === e.target) setEditingPrompt(null); }}>
+          <div className="prompt-edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-prompt-title">
+            <div className="prompt-edit-header">
+              <div>
+                <span className="repo-kicker">Prompt Attachment</span>
+                <h3 id="edit-prompt-title">{editingPrompt.title}</h3>
+              </div>
+              <button type="button" className="icon-button" onClick={() => setEditingPrompt(null)} aria-label="Close edit"><X size={16} /></button>
+            </div>
+            <div className="prompt-edit-body">
+              <textarea
+                className="prompt-edit-textarea"
+                value={editingPrompt.content}
+                onChange={(e) => setEditingPrompt({ ...editingPrompt, content: e.target.value })}
+                rows={12}
+              />
+            </div>
+            <div className="prompt-edit-footer">
+              <button type="button" className="prompt-edit-cancel" onClick={() => setEditingPrompt(null)}>Cancel</button>
+              <button type="button" className="prompt-edit-save" onClick={() => {
+                setAttachedPrompt(editingPrompt);
+                setEditingPrompt(null);
+                notify('Updated attached prompt content.');
+              }}>Save &amp; Attach</button>
+            </div>
+          </div>
+        </div>
+      )}
+    {toast && <div className="toast-note" role="status">{toast}</div>}
+  </div>;
+}
+
+function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void }) {
+  const suggestions: Array<{ label: string; prompt: string; icon: ReactNode }> = [
+    { label: 'Explain this code', prompt: 'Walk me through a piece of code and highlight the most important decisions.', icon: <Code2 size={15} /> },
+    { label: 'Help me build a React component', prompt: 'Help me build a polished, accessible React component from scratch.', icon: <Sparkles size={15} /> },
+    { label: 'Debug this error', prompt: 'Help me understand this error and create a focused fix.', icon: <Wrench size={15} /> },
+    { label: 'Design an architecture', prompt: 'Help me compare architecture options for a new software project.', icon: <Compass size={15} /> },
+  ];
+  return <div className="empty-state">
+    <div className="empty-orb"><CosmicBrandMark size={38} /></div>
+    <h1>How can I help you today?</h1>
+    <p>Reason through software changes, understand code, and shape better technical decisions with a clear, reviewable conversation.</p>
+    <div className="prompt-grid">
+      {suggestions.map(({ label, prompt, icon }) => (
+        <button key={label} onClick={() => onPrompt(prompt)} className="prompt-card">
+          <span className="prompt-card-icon">{icon}</span>
+          <span className="prompt-card-body">
+            <strong>{label}</strong>
+            <small>{prompt}</small>
+          </span>
+          <Send size={13} className="prompt-card-arrow" />
+        </button>
+      ))}
+    </div>
+  </div>;
+}
+const activityLabelForTool = (tool: string) => ({
+  repository_search: 'Searching files',
+  read_file: 'Reading file',
+  file_context: 'Reading file context',
+  analyze_repository: 'Reviewing repository',
+  repository_status: 'Reviewing repository status',
+  create_proposal: 'Creating proposal',
+  run_typecheck: 'Validating',
+  run_build: 'Building',
+  inspect_validation_result: 'Reviewing validation',
+  git_status: 'Reviewing Git status',
+  git_diff: 'Reviewing changes',
+  git_stage_proposed_changes: 'Staging approved files',
+  git_commit: 'Creating approved commit',
+  git_push: 'Pushing approved commit',
+} as Record<string, string>)[tool] ?? tool.replaceAll('_', ' ');
+
+function NormalAgentNarrative({ session, model, onRetry, children }: {
+  session: RuntimeSession;
+  model: AiModel;
+  onRetry: () => void;
+  children?: ReactNode;
+}) {
+  const stages: Stage[] = session.plan.map((step) => ({ id: step.id, label: step.title, status: step.status }));
+  const toolCalls: ToolCall[] = (session.toolTraces ?? []).map((trace) => ({
+    id: trace.toolCallId,
+    tool: trace.tool,
+    label: activityLabelForTool(trace.tool),
+    status: trace.status === 'completed' ? 'success' : trace.status === 'requested' || trace.status === 'running' ? 'running' : 'failed',
+    summary: trace.outputSummary ?? trace.inputSummary ?? (trace.status === 'completed' ? 'Completed successfully.' : 'In progress.'),
+    args: trace.inputSummary,
+    result: trace.outputSummary,
+    error: trace.errorCode,
+    durationMs: trace.completedAt ? Math.max(0, Date.parse(trace.completedAt) - Date.parse(trace.startedAt)) : undefined,
+    timestamp: trace.startedAt,
+  }));
+  const modelNarrative = session.proposalData?.narrative ?? [];
+  const status = session.status === 'waiting_approval' ? 'waiting' : session.status;
+  const items: NarrativeItem[] = [{ kind: 'user', id: `${session.id}-request`, text: session.task, timestamp: session.createdAt }];
+  let contextNarrationShown = false;
+  let proposalNarrationShown = false;
+  const pushNarration = (stage: 'context_inspection' | 'proposal_preparation') => {
+    const beats = modelNarrative.filter((beat) => beat.stage === stage);
+    beats.forEach((beat, index) => items.push({
+      kind: 'beat',
+      id: `${session.id}-${stage}-${index}`,
+      text: beat.text,
+    }));
+  };
+  for (const call of toolCalls) {
+    items.push({
+      kind: 'actions',
+      id: `${session.id}-tool-${call.id}`,
+      label: call.label ?? call.tool,
+      note: 'Server-recorded agent action.',
+      calls: [call],
+    });
+    if (!contextNarrationShown && call.tool === 'file_context') {
+      pushNarration('context_inspection');
+      contextNarrationShown = true;
+    }
+    if (!proposalNarrationShown && call.tool === 'create_proposal') {
+      if (!contextNarrationShown) pushNarration('context_inspection');
+      pushNarration('proposal_preparation');
+      contextNarrationShown = true;
+      proposalNarrationShown = true;
+    }
+  }
+  if (!contextNarrationShown) pushNarration('context_inspection');
+  if (!proposalNarrationShown) pushNarration('proposal_preparation');
+  session.proposalData?.files.forEach((file, index) => items.push({
+    kind: 'edit',
+    id: `${session.id}-edit-${index}`,
+    file,
+  }));
+  items.push({
+    kind: 'custom',
+    id: `${session.id}-run-notes`,
+    content: <details className="narrative-inline-details" data-testid="details-agent-events">
+      <summary>Run notes and updates <span>{session.events.length} updates · {session.context.warnings.length} context notes</span></summary>
+      <div>
+        {session.events.slice(-8).map((event) => <p key={event.id}><strong>{event.label}</strong>{event.detail ? ` — ${event.detail}` : ''}</p>)}
+        {session.context.warnings.map((warning, index) => <p key={`${warning}-${index}`}>{warning}</p>)}
+        {!session.events.length && !session.context.warnings.length && <p>No additional run notes were returned.</p>}
+      </div>
+    </details>,
+  });
+  if (session.status === 'failed') {
+    items.push({
+      kind: 'custom',
+      id: `${session.id}-retry`,
+      content: <p className="narrative-beat">The server stopped this run safely. No unapproved repository changes were made. <button type="button" className="narrative-inline-action" onClick={onRetry}>Retry request</button></p>,
+    });
+  }
+  return <div data-testid="panel-agent-execution">
+    <NarrativeRun
+      run={{
+        id: session.id,
+        project: session.repository ? `${session.repository.owner}/${session.repository.name}` : 'Current project',
+        mode: 'Normal Agent',
+        title: session.task,
+        started: model.displayName,
+        status,
+        items,
+        stages,
+        summary: session.proposalData
+          ? (session.proposalData.finalSummary?.length
+            ? session.proposalData.finalSummary.map((point, index) => `${index + 1}. ${point}`).join('\n')
+            : session.proposalData.explanation || session.proposalData.summary)
+          : session.status === 'failed' ? 'The request stopped safely; no unapproved changes were made.' : undefined,
+        summaryTitle: session.status === 'failed' ? 'Agent run stopped safely' : 'Agent proposal summary',
+      }}
+      handoff={children}
+    />
+  </div>;
+}
+function MessageBubble({ message, onRetry, onEdit, userEmail }: { message: ChatMessage; onRetry: () => void; onEdit: (text: string) => void; userEmail?: string }) {
+  const userInitials = (userEmail?.slice(0, 2) || 'AR').toUpperCase();
+  return <article className={`message ${message.role} ${message.error ? 'error' : ''}`}>
+    <div className="message-avatar">
+      {message.role === 'assistant' ? <span className="brand-mark brand-mark-sm"><CosmicBrandMark size={18} /></span> : userInitials}
+    </div>
+    <div className="message-content">
+      <div className="message-label">
+        <strong>{message.role === 'assistant' ? 'Cosmic Agent' : 'You'}</strong>
+        <span className="message-timestamp">{new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+      </div>
+      {message.error ? (
+        <div className="error-panel">
+          <p>{message.content}</p>
+          <button onClick={onRetry}><RefreshCw size={14} /> Retry</button>
+        </div>
+      ) : message.role === 'assistant' ? (
+        <MarkdownRenderer content={message.content} />
+      ) : (
+        <div className="user-message-card">
+          {(message.attachedPromptTitle || (message.attachedSkills && message.attachedSkills.length > 0)) && (
+            <div className="message-applied-meta" aria-label="Attached prompt and skills">
+              {message.attachedPromptTitle && (
+                <span className="message-applied-pill prompt">
+                  <Sparkles size={11} /> {message.attachedPromptTitle}
+                </span>
+              )}
+              {message.attachedSkills?.map((skillName) => (
+                <span key={skillName} className="message-applied-pill skill">
+                  <Layers size={11} /> {skillName}
+                </span>
+              ))}
+            </div>
+          )}
+          <p className="user-text">{message.content}</p>
+        </div>
+      )}
+      {message.streaming && <span className="generation-cursor" aria-label="Generating response" />}
+      {!message.streaming && (
+        <div className="message-actions">
+          <CopyButton text={message.content} />
+          {message.role === 'assistant' ? (
+            <button onClick={onRetry} title="Regenerate response"><RefreshCw size={13} /> Regenerate</button>
+          ) : (
+            <button onClick={() => onEdit(message.content)} title="Edit prompt"><Pencil size={13} /> Edit</button>
+          )}
+        </div>
+      )}
+    </div>
+  </article>;
+}
+function friendlyAuthError(cause: unknown) {
+  const message = cause instanceof Error ? cause.message.toLowerCase() : '';
+  if (message.includes('already') || message.includes('exists')) return 'An account with that email already exists. Try signing in instead.';
+  if (message.includes('invalid') || message.includes('credential') || message.includes('password') || message.includes('401')) return 'Those sign-in details were not accepted. Check your email and password and try again.';
+  if (message.includes('network') || message.includes('fetch') || message.includes('connect')) return 'We could not connect to the workspace. Check your connection and try again.';
+  return 'We could not complete that sign-in. Please try again.';
+}
+function friendlyError(message: string) { const lower = message.toLowerCase(); if (lower.includes('rate') || lower.includes('limit')) return 'The provider is temporarily busy. Please wait a moment and try again.'; if (lower.includes('unavailable') || lower.includes('configured')) return 'This model is unavailable right now. Try another model from the selector.'; return 'We could not reach the provider. Check your connection and try again.'; }
+function isCodingRequest(text: string) {
+  const normalized = text.trim();
+  if (!normalized) return false;
+  if (/^(can|could|would|will|do|does|is|are|what|which|where|how|why|show|tell|explain|describe|inspect|understand|analy[sz]e|review|audit|read|see|list|find|locate)\b/i.test(normalized)
+    && !/\b(add|edit|fix|change|update|remove|delete|rename|refactor|implement|modify|replace|improve|debug|configure|set\s+up|setup)\b/i.test(normalized)) return false;
+  return /\b(create|add|build|edit|fix|change|update|remove|delete|rename|refactor|implement|modify|replace|improve|debug|configure|set up|setup)\b/i.test(normalized);
+}
+function PreviewPage() {
+  const { proposalId = '' } = useParams<{ proposalId: string }>();
+  const [, setLocation] = useLocation();
+  return <main className="preview-page"><header className="preview-page-header"><Link className="preview-back" href="/"><CosmicBrandMark size={16} /> Cosmic Agent</Link><div><span className="repo-kicker"><Eye size={12} /> Dedicated application preview</span><strong>Approved project runtime</strong></div><span className="preview-page-id">{proposalId}</span></header><div className="preview-page-content"><PreviewPanel proposalId={proposalId} onClose={() => setLocation('/')} /></div></main>;
+}
+function RouteLoading() {
+  return <main className="route-loading" role="status" aria-live="polite"><LoaderCircle className="spin" size={18} /><span>Opening workspace…</span></main>;
+}
+function Router({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onLogout: () => void; theme: ThemeMode; onToggleTheme: () => void }) {
+  const projectId = new URLSearchParams(window.location.search).get('projectId') ?? 'default';
+  const [location] = useLocation();
+  return <ErrorBoundary><Suspense fallback={<RouteLoading />}><Switch><Route path="/" component={() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />} /><Route path="/files" component={() => <FileExplorerPage user={user} projectId={projectId} />} /><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run" component={() => <NarrativeRun />} /><Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
+}
+function App() {
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try { return localStorage.getItem('cosmic:theme') === 'light' ? 'light' : 'dark'; } catch { return 'dark'; }
+  });
+  const [checking, setChecking] = useState(true);
+  const [authCheckError, setAuthCheckError] = useState('');
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#ffffff' : '#09090b');
+    try { localStorage.setItem('cosmic:theme', theme); } catch { /* private preference may be unavailable */ }
+  }, [theme]);
+  const checkAuthentication = () => {
+    setChecking(true);
+    setAuthCheckError('');
+    void apiJson<{ user: SessionUser }>('/api/auth/me')
+      .then((result) => setUser(result.user))
+      .catch((cause) => {
+        if (cause instanceof ApiHttpError && cause.status === 401) {
+          setUser(null);
+          return;
+        }
+        setUser(null);
+        setAuthCheckError('We could not verify your session. Check your connection and try again.');
+      })
+      .finally(() => setChecking(false));
+  };
+  useEffect(() => { checkAuthentication(); }, []);
+  const logout = () => { setUser(null); queryClient.clear(); };
+  if (checking) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><LoaderCircle className="spin" size={22} /></main>;
+  if (authCheckError) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><section className="auth-card"><div className="auth-brand"><ProductBrand expanded iconSize={17} /></div><div className="auth-heading"><span className="repo-kicker"><CircleAlert size={12} /> Session check</span><h1>We hit a connection problem</h1><p>{authCheckError}</p></div><button className="auth-submit" onClick={checkAuthentication}><RefreshCw size={15} /> Try again</button></section></main>;
+  const toggleTheme = () => {
+    document.documentElement.classList.add('theme-switching');
+    window.setTimeout(() => document.documentElement.classList.remove('theme-switching'), 360);
+    setTheme((current) => current === 'dark' ? 'light' : 'dark');
+  };
+  return <QueryClientProvider client={queryClient}><TooltipProvider>{user ? <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}><Router key={user.id} user={user} onLogout={logout} theme={theme} onToggleTheme={toggleTheme} /></WouterRouter> : <AuthScreen onAuthenticated={setUser} theme={theme} onToggleTheme={toggleTheme} />}<Toaster /></TooltipProvider></QueryClientProvider>;
+}
+export default App;

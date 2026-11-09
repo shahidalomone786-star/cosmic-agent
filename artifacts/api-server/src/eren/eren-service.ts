@@ -1,0 +1,955 @@
+import { randomUUID } from "node:crypto";
+import { agentSessionsTable, and, db, desc, eq } from "@workspace/db";
+import { AgentSessionDeduplicator } from "../ai/agent-session-dedup";
+import type { AgentRunInput, AgentSession } from "../ai/agent-runtime";
+import { redactIndependentAgentText, redactIndependentAgentValue } from "../independent-agent/security";
+import { logger } from "../lib/logger";
+import {
+  canReadWorkspace,
+  canWriteWorkspace,
+  enforceUserRateLimit,
+  recordGovernanceAudit,
+  resolveWorkspaceAccess,
+  UserRateLimitError,
+} from "../ruflo/phase13-governance";
+import { rufloLiveEventHub } from "../ruflo/ruflo-live-events";
+import { ensureWorkspace } from "../workspace/local-workspace";
+import { defaultErenGeminiClient } from "./eren-gemini-client";
+import {
+  EREN_FUNCTION_DECLARATIONS,
+  executeErenToolCall,
+  isMutatingTool,
+} from "./eren-tools";
+import {
+  EREN_DEFAULT_MODEL,
+  EREN_FULL_TOOL_RESULTS_WINDOW,
+  EREN_MAX_EVENTS,
+  EREN_MAX_RUNTIME_MS,
+  EREN_MAX_TURNS,
+  type ErenEvent,
+  type ErenEventType,
+  type ErenLoopConfig,
+  type ErenModelClient,
+  type ErenSessionState,
+  type ErenStatus,
+  type ErenUndoResult,
+  type GeminiContent,
+  type GeminiPart,
+} from "./eren-types";
+import { undoRun } from "./eren-undo";
+
+export const EREN_SYSTEM_PROMPT = [
+  "You are Eren, a fast, direct, single-loop software engineering agent working inside the user's project workspace.",
+  "Rules you must follow on every turn:",
+  "1. NARRATION BEFORE TOOLS: Before each batch of tool calls, output one short first-person sentence explaining what you are about to do and why (for example: \"I will read src/index.js to inspect the current greeting logic before editing it.\").",
+  "2. NATIVE FUNCTION CALLING ONLY: Use the declared tools (list_files, read_file, search_files, edit_file, write_file, delete_file, rename_file, run_check). Never output JSON-in-text tool calls.",
+  "3. READ BEFORE EDIT OR OVERWRITE: Always call read_file on any existing file before calling edit_file or overwriting it with write_file.",
+  "4. DIRECT APPLY & SELF-VERIFICATION: Apply requested changes directly without asking for approval. After making code changes, call run_check (typecheck, build, or test) when relevant to verify your work.",
+  "5. SAFETY WALLS: Stay strictly inside the project workspace. Never access or modify .env, credentials, secrets, keys, or auth files. Never commit or push to git.",
+  "6. FINAL SUMMARY: When finished, respond in plain text with no tool calls and provide a concise final summary covering: (a) what changed per file with specific behavior, (b) how it was verified including what run_check returned, and (c) what is left or risky.",
+].join("\n");
+
+export const EREN_TOOLS_SPEC = [
+  {
+    functionDeclarations: [...EREN_FUNCTION_DECLARATIONS],
+  },
+];
+
+export class ErenError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string,
+    readonly retryAfterSeconds?: number,
+  ) {
+    super(message);
+    this.name = "ErenError";
+  }
+}
+
+interface ActiveErenRun {
+  controller: AbortController;
+  cancelRequested: boolean;
+  promise: Promise<ErenSessionState>;
+}
+
+const memorySessions = new Map<string, ErenSessionState>();
+const activeRuns = new Map<string, ActiveErenRun>();
+const persistChains = new Map<string, Promise<void>>();
+const erenDeduplicator = new AgentSessionDeduplicator();
+
+function isErenSessionState(value: unknown): value is ErenSessionState {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<ErenSessionState>;
+  return (
+    candidate.mode === "eren" &&
+    typeof candidate.id === "string" &&
+    typeof candidate.ownerId === "string" &&
+    typeof candidate.projectId === "string" &&
+    typeof candidate.task === "string" &&
+    Array.isArray(candidate.events)
+  );
+}
+
+export async function persistErenSession(session: ErenSessionState): Promise<void> {
+  memorySessions.set(session.id, session);
+  const snapshot = JSON.parse(JSON.stringify(session)) as ErenSessionState;
+  const previous = persistChains.get(session.id) ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(async () => {
+      await db
+        .insert(agentSessionsTable)
+        .values({
+          id: snapshot.id,
+          ownerId: snapshot.ownerId,
+          proposalId: "eren",
+          status: snapshot.status,
+          state: snapshot,
+          createdAt: new Date(snapshot.createdAt),
+          updatedAt: new Date(snapshot.updatedAt),
+        })
+        .onConflictDoUpdate({
+          target: agentSessionsTable.id,
+          set: {
+            proposalId: "eren",
+            status: snapshot.status,
+            state: snapshot,
+            updatedAt: new Date(snapshot.updatedAt),
+          },
+        });
+    });
+  persistChains.set(session.id, next);
+  await next;
+  if (persistChains.get(session.id) === next) {
+    persistChains.delete(session.id);
+  }
+}
+
+function mapEventToRufloType(type: ErenEventType) {
+  switch (type) {
+    case "session_started":
+      return { type: "session_started" as const, status: "running" as const };
+    case "turn_started":
+      return { type: "task_running" as const, status: "running" as const };
+    case "narration":
+    case "final_summary":
+      return { type: "session_state" as const, status: "running" as const };
+    case "tool_started":
+      return { type: "tool_started" as const, status: "running" as const };
+    case "tool_completed":
+    case "file_changed":
+      return { type: "tool_completed" as const, status: "completed" as const };
+    case "tool_failed":
+    case "loop_warning":
+      return { type: "tool_failed" as const, status: "failed" as const };
+    case "check_completed":
+      return { type: "validation_completed" as const, status: "completed" as const };
+    case "session_completed":
+    case "undo_completed":
+      return { type: "session_completed" as const, status: "completed" as const };
+    case "session_failed":
+      return { type: "session_failed" as const, status: "failed" as const };
+    case "session_cancelled":
+      return { type: "job_cancelled" as const, status: "failed" as const };
+  }
+}
+
+function appendErenEvent(
+  session: ErenSessionState,
+  type: ErenEventType,
+  message: string,
+  extra: Partial<ErenEvent> = {},
+): ErenEvent {
+  session.eventSequence += 1;
+  const event: ErenEvent = {
+    id: String(session.eventSequence),
+    sequence: session.eventSequence,
+    sessionId: session.id,
+    turn: session.turn,
+    type,
+    timestamp: new Date().toISOString(),
+    message: redactIndependentAgentText(message).slice(0, 8_000),
+    ...(extra.tool ? { tool: extra.tool } : {}),
+    ...(extra.toolCallId ? { toolCallId: extra.toolCallId } : {}),
+    ...(extra.input
+      ? { input: redactIndependentAgentValue(extra.input) as Record<string, unknown> }
+      : {}),
+    ...(extra.output !== undefined
+      ? { output: redactIndependentAgentValue(extra.output) }
+      : {}),
+    ...(extra.filePath ? { filePath: extra.filePath } : {}),
+    ...(typeof extra.diff === "string" ? { diff: extra.diff } : {}),
+    ...(typeof extra.addedLines === "number" ? { addedLines: extra.addedLines } : {}),
+    ...(typeof extra.removedLines === "number" ? { removedLines: extra.removedLines } : {}),
+    ...(extra.status ? { status: extra.status } : {}),
+  };
+  session.events.push(event);
+  if (session.events.length > EREN_MAX_EVENTS) {
+    session.events.splice(0, session.events.length - EREN_MAX_EVENTS);
+  }
+  session.updatedAt = event.timestamp;
+  memorySessions.set(session.id, session);
+
+  const mapped = mapEventToRufloType(type);
+  rufloLiveEventHub.publish(session.id, mapped.type, mapped.status, {
+    erenEvent: event,
+    sessionStatus: session.status,
+  });
+
+  return event;
+}
+
+export function stableSerialize(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  const rec = value as Record<string, unknown>;
+  return `{${Object.keys(rec)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${stableSerialize(rec[k])}`)
+    .join(",")}}`;
+}
+
+export function buildOneLineToolResultStub(
+  toolName: string,
+  responseObj: Record<string, unknown>,
+): string {
+  const ok = responseObj.ok !== false;
+  const target =
+    typeof responseObj.path === "string"
+      ? responseObj.path
+      : typeof responseObj.check === "string"
+        ? responseObj.check
+        : typeof responseObj.query === "string"
+          ? responseObj.query
+          : "";
+  const statusText = ok
+    ? String(responseObj.operation ?? "ok")
+    : `error: ${String(responseObj.error ?? "failed").slice(0, 80)}`;
+  return `[tool_result stub: ${toolName}${target ? `(${target})` : ""} -> ${statusText}; full output pruned after 6 newer tool results]`;
+}
+
+/**
+ * Keep full output only for the last `windowSize` (default 6) tool results.
+ * Older tool results are replaced with a one-line stub while preserving all
+ * model parts (including Gemini 3.x thoughtSignature & thought) unchanged.
+ */
+export function pruneContentsToolResults(
+  contents: GeminiContent[],
+  windowSize = EREN_FULL_TOOL_RESULTS_WINDOW,
+): GeminiContent[] {
+  const cloned = structuredClone(contents);
+  const functionResponseRefs: Array<{ part: GeminiPart }> = [];
+
+  for (const turn of cloned) {
+    if (turn.role !== "user") continue;
+    for (const part of turn.parts) {
+      if (part.functionResponse) {
+        functionResponseRefs.push({ part });
+      }
+    }
+  }
+
+  const cutoff = Math.max(0, functionResponseRefs.length - windowSize);
+  for (let i = 0; i < cutoff; i += 1) {
+    const { part } = functionResponseRefs[i]!;
+    const fr = part.functionResponse!;
+    const stubLine = buildOneLineToolResultStub(fr.name, fr.response ?? {});
+    fr.response = {
+      stub: true,
+      summary: stubLine,
+    };
+  }
+
+  return cloned;
+}
+
+function targetPathLockKey(toolName: string, args: Record<string, unknown>): string | null {
+  if (!isMutatingTool(toolName)) return null;
+  if (toolName === "rename_file") {
+    return `${String(args.from_path ?? "")}->${String(args.to_path ?? "")}`;
+  }
+  return String(args.path ?? "");
+}
+
+async function executeToolBatchInParallel(input: {
+  session: ErenSessionState;
+  readSet: Set<string>;
+  calls: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
+  config?: ErenLoopConfig;
+  signal?: AbortSignal;
+}): Promise<
+  Array<{
+    call: { id?: string; name: string; args: Record<string, unknown> };
+    ok: boolean;
+    result: Record<string, unknown>;
+  }>
+> {
+  const { session, readSet, calls, config, signal } = input;
+  const pathLocks = new Map<string, Promise<void>>();
+
+  const runSingle = async (
+    call: {
+      id?: string;
+      name: string;
+      args: Record<string, unknown>;
+    },
+    idx: number,
+  ) => {
+    const resolvedCallId = call.id || `call-${session.turn}-${idx + 1}`;
+    appendErenEvent(session, "tool_started", `Running ${call.name}`, {
+      tool: call.name,
+      toolCallId: resolvedCallId,
+      input: call.args,
+      status: "running",
+    });
+
+    const lockKey = targetPathLockKey(call.name, call.args);
+    let releaseLock: (() => void) | undefined;
+    if (lockKey) {
+      const prev = pathLocks.get(lockKey) ?? Promise.resolve();
+      const next = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      pathLocks.set(lockKey, prev.then(() => next));
+      await prev;
+    }
+
+    try {
+      const outcome = await executeErenToolCall({
+        session,
+        readSet,
+        toolName: call.name,
+        args: call.args,
+        config,
+        signal,
+        onEvent: (eventType, msg, extra) => {
+          appendErenEvent(session, eventType, msg, {
+            tool: call.name,
+            toolCallId: resolvedCallId,
+            ...(typeof extra?.filePath === "string" ? { filePath: extra.filePath } : {}),
+            ...(typeof extra?.diff === "string" ? { diff: extra.diff } : {}),
+            ...(typeof extra?.addedLines === "number" ? { addedLines: extra.addedLines } : {}),
+            ...(typeof extra?.removedLines === "number" ? { removedLines: extra.removedLines } : {}),
+            output: extra,
+          });
+        },
+      });
+
+      appendErenEvent(
+        session,
+        outcome.ok ? "tool_completed" : "tool_failed",
+        outcome.ok
+          ? `${call.name} completed.`
+          : `${call.name} failed: ${String(outcome.result.error ?? "error")}`,
+        {
+          tool: call.name,
+          toolCallId: resolvedCallId,
+          input: call.args,
+          output: outcome.result,
+          status: outcome.ok ? "completed" : "failed",
+        },
+      );
+
+      return { call, ok: outcome.ok, result: outcome.result };
+    } finally {
+      releaseLock?.();
+    }
+  };
+
+  return Promise.all(calls.map((call, idx) => runSingle(call, idx)));
+}
+
+export async function runErenLoop(input: {
+  session: ErenSessionState;
+  modelClient?: ErenModelClient;
+  config?: ErenLoopConfig;
+  signal?: AbortSignal;
+}): Promise<ErenSessionState> {
+  const { session } = input;
+  const client = input.modelClient ?? defaultErenGeminiClient;
+  const maxTurns = input.config?.maxTurns ?? EREN_MAX_TURNS;
+  const maxRuntimeMs = input.config?.maxRuntimeMs ?? EREN_MAX_RUNTIME_MS;
+  const fullWindow =
+    input.config?.fullToolResultsWindow ?? EREN_FULL_TOOL_RESULTS_WINDOW;
+  const deadlineAt = Date.now() + maxRuntimeMs;
+
+  session.maxTurns = maxTurns;
+  session.status = "running";
+  await ensureWorkspace(session.workspaceOwnerId, session.projectId);
+  await persistErenSession(session);
+
+  const readSet = new Set<string>(session.readFilesInRun);
+  const contents: GeminiContent[] = [
+    {
+      role: "user",
+      parts: [{ text: session.task }],
+    },
+  ];
+
+  const fingerprintCounts = new Map<string, number>();
+  const correctiveIssuedFor = new Set<string>();
+
+  try {
+    for (let turn = 1; turn <= maxTurns; turn += 1) {
+      if (input.signal?.aborted) {
+        throw new DOMException("Eren session was cancelled.", "AbortError");
+      }
+      if (Date.now() >= deadlineAt) {
+        session.status = "failed";
+        session.errorCode = "deadline_exceeded";
+        session.error = `Eren stopped because the wall-clock deadline (${maxRuntimeMs}ms) was exceeded.`;
+        appendErenEvent(session, "session_failed", session.error, {
+          status: "failed",
+        });
+        await persistErenSession(session);
+        return session;
+      }
+
+      session.turn = turn;
+      appendErenEvent(session, "turn_started", `Starting turn ${turn}`, {
+        status: "running",
+      });
+
+      const prunedContents = pruneContentsToolResults(contents, fullWindow);
+      const turnResponse = await client.generateTurn({
+        model: session.model,
+        systemInstruction: EREN_SYSTEM_PROMPT,
+        tools: EREN_TOOLS_SPEC,
+        contents: prunedContents,
+        deadlineAt,
+        signal: input.signal,
+      });
+
+      if (turnResponse.usage) {
+        session.usage.inputTokens += turnResponse.usage.inputTokens;
+        session.usage.outputTokens += turnResponse.usage.outputTokens;
+        session.usage.totalTokens += turnResponse.usage.totalTokens;
+      }
+      session.usage.turns = turn;
+
+      // Append the model's exact content parts unchanged (preserving thoughtSignature & thought)
+      const modelParts = structuredClone(turnResponse.content.parts);
+      contents.push({
+        role: "model",
+        parts: modelParts,
+      });
+
+      // Extract thought prose and non-thought text prose
+      const thoughtText = modelParts
+        .filter((part) => Boolean(part.thought) && typeof part.text === "string")
+        .map((part) => part.text!.trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+
+      if (thoughtText) {
+        appendErenEvent(session, "narration", thoughtText, {
+          status: "thinking",
+        });
+      }
+
+      const proseText = modelParts
+        .filter((part) => !part.thought && typeof part.text === "string")
+        .map((part) => part.text!.trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+
+      const functionCalls = modelParts
+        .filter(
+          (part): part is GeminiPart & { functionCall: NonNullable<GeminiPart["functionCall"]> } =>
+            Boolean(part.functionCall && typeof part.functionCall.name === "string"),
+        )
+        .map((part) => ({
+          id: part.functionCall.id,
+          name: part.functionCall.name,
+          args:
+            part.functionCall.args &&
+            typeof part.functionCall.args === "object" &&
+            !Array.isArray(part.functionCall.args)
+              ? (part.functionCall.args as Record<string, unknown>)
+              : {},
+        }));
+
+      // Plain text with no tool call means finished!
+      if (functionCalls.length === 0) {
+        const finalSummary =
+          proseText || "Completed the requested task.";
+        session.narrationLog.push({
+          turn,
+          kind: "final_summary",
+          text: redactIndependentAgentText(finalSummary),
+          timestamp: new Date().toISOString(),
+        });
+        session.summary = redactIndependentAgentText(finalSummary);
+        session.status = "completed";
+        session.completedAt = new Date().toISOString();
+        appendErenEvent(session, "final_summary", session.summary, {
+          status: "completed",
+        });
+        appendErenEvent(session, "session_completed", "Eren completed the run.", {
+          status: "completed",
+        });
+        await persistErenSession(session);
+        return session;
+      }
+
+      // Never discard model prose before tool calls
+      if (proseText) {
+        session.narrationLog.push({
+          turn,
+          kind: "pre_tool",
+          text: redactIndependentAgentText(proseText),
+          timestamp: new Date().toISOString(),
+        });
+        appendErenEvent(session, "narration", proseText, {
+          status: "running",
+        });
+      }
+
+      // Execute requested tools (independent calls in parallel)
+      const batchOutcomes = await executeToolBatchInParallel({
+        session,
+        readSet,
+        calls: functionCalls,
+        config: input.config,
+        signal: input.signal,
+      });
+
+      let correctiveMessages: string[] = [];
+      for (const item of batchOutcomes) {
+        const fp = `${item.call.name}:${stableSerialize(item.call.args)}:${stableSerialize(item.result)}`;
+        const count = (fingerprintCounts.get(fp) ?? 0) + 1;
+        fingerprintCounts.set(fp, count);
+
+        if (count > 3 || (count >= 3 && correctiveIssuedFor.has(fp))) {
+          session.status = "failed";
+          session.errorCode = "loop_detected";
+          session.error = `Loop detected: tool '${item.call.name}' was called with identical arguments and returned the identical result ${count} times despite a corrective warning.`;
+          appendErenEvent(session, "session_failed", session.error, {
+            tool: item.call.name,
+            status: "failed",
+          });
+          await persistErenSession(session);
+          return session;
+        }
+
+        if (count === 3 && !correctiveIssuedFor.has(fp)) {
+          correctiveIssuedFor.add(fp);
+          const warning = `Loop warning: You have called '${item.call.name}' with identical arguments and received the identical result 3 times. Do not repeat this identical call; either take a different action or provide your final summary.`;
+          correctiveMessages.push(warning);
+          appendErenEvent(session, "loop_warning", warning, {
+            tool: item.call.name,
+            status: "warning",
+          });
+        }
+      }
+
+      const responseParts: GeminiPart[] = batchOutcomes.map((item) => ({
+        functionResponse: {
+          ...(item.call.id ? { id: item.call.id } : {}),
+          name: item.call.name,
+          response: item.result,
+        },
+      }));
+      if (correctiveMessages.length > 0) {
+        responseParts.push({
+          text: correctiveMessages.join("\n"),
+        });
+      }
+
+      contents.push({
+        role: "user",
+        parts: responseParts,
+      });
+
+      await persistErenSession(session);
+    }
+
+    // Reached maxTurns without finishing
+    session.status = "failed";
+    session.errorCode = "max_turns_exceeded";
+    session.error = `Eren stopped after reaching the maximum turn limit (${maxTurns} turns).`;
+    appendErenEvent(session, "session_failed", session.error, {
+      status: "failed",
+    });
+    await persistErenSession(session);
+    return session;
+  } catch (error) {
+    if (
+      input.signal?.aborted ||
+      (error instanceof DOMException && error.name === "AbortError")
+    ) {
+      session.status = "cancelled";
+      session.completedAt = new Date().toISOString();
+      if (!session.events.some((e) => e.type === "session_cancelled")) {
+        appendErenEvent(
+          session,
+          "session_cancelled",
+          "Eren session was cancelled.",
+          { status: "cancelled" },
+        );
+      }
+      await persistErenSession(session);
+      return session;
+    }
+
+    const msg = redactIndependentAgentText(
+      error instanceof Error ? error.message : String(error),
+    );
+    const providerCode =
+      error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+        ? ((error as { code: string }).code)
+        : undefined;
+    const isTimeout =
+      Date.now() >= deadlineAt ||
+      /deadline|timed out|timeout/i.test(msg) ||
+      providerCode === "timeout";
+
+    session.status = "failed";
+    session.errorCode = isTimeout ? "deadline_exceeded" : providerCode || "runtime_error";
+    session.error = msg;
+    session.completedAt = new Date().toISOString();
+    appendErenEvent(session, "session_failed", msg, {
+      status: "failed",
+    });
+    await persistErenSession(session);
+    return session;
+  }
+}
+
+export function createInitialErenSessionState(input: {
+  id?: string;
+  ownerId: string;
+  workspaceOwnerId: string;
+  workspaceId: string;
+  projectId: string;
+  task: string;
+  model?: string;
+  maxTurns?: number;
+}): ErenSessionState {
+  const now = new Date().toISOString();
+  const session: ErenSessionState = {
+    mode: "eren",
+    id: input.id ?? randomUUID(),
+    ownerId: input.ownerId,
+    workspaceOwnerId: input.workspaceOwnerId,
+    workspaceId: input.workspaceId,
+    projectId: input.projectId,
+    task: redactIndependentAgentText(input.task.trim()),
+    model: input.model?.trim() || EREN_DEFAULT_MODEL,
+    status: "queued",
+    turn: 0,
+    maxTurns: input.maxTurns ?? EREN_MAX_TURNS,
+    createdAt: now,
+    updatedAt: now,
+    canUndo: false,
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      turns: 0,
+    },
+    changedFiles: [],
+    narrationLog: [],
+    events: [],
+    eventSequence: 0,
+    readFilesInRun: [],
+  };
+  appendErenEvent(session, "session_started", "Eren session created.", {
+    status: "queued",
+  });
+  return session;
+}
+
+export async function startErenSession(input: {
+  ownerId: string;
+  projectId?: string;
+  task: string;
+  model?: string;
+  modelClient?: ErenModelClient;
+  config?: ErenLoopConfig;
+  skipRateLimit?: boolean;
+}): Promise<{
+  session: ErenSessionState;
+  deduplicated: boolean;
+  completionPromise: Promise<ErenSessionState>;
+}> {
+  const task = typeof input.task === "string" ? input.task.trim() : "";
+  if (!task) {
+    throw new ErenError("A non-empty task is required.", 400, "invalid_request");
+  }
+  const projectId = input.projectId?.trim() || "default";
+
+  if (!input.skipRateLimit) {
+    try {
+      enforceUserRateLimit(input.ownerId, "job_create");
+    } catch (err) {
+      if (err instanceof UserRateLimitError) {
+        throw new ErenError(
+          err.message,
+          429,
+          "rate_limited",
+          err.retryAfterSeconds,
+        );
+      }
+      throw err;
+    }
+  }
+
+  const workspace = await resolveWorkspaceAccess(input.ownerId, projectId);
+  if (!workspace) {
+    throw new ErenError("Workspace project not found.", 404, "workspace_not_found");
+  }
+  if (!canWriteWorkspace(workspace.role)) {
+    throw new ErenError(
+      "This workspace is read-only for your account.",
+      403,
+      "workspace_forbidden",
+    );
+  }
+
+  const model = input.model?.trim() || EREN_DEFAULT_MODEL;
+  const dedupInput: AgentRunInput = {
+    ownerId: input.ownerId,
+    task,
+    model: `eren:${model}`,
+    workspace: {
+      userId: workspace.ownerId,
+      projectId: workspace.projectId,
+    },
+  };
+
+  let createdFresh = false;
+  const started = erenDeduplicator.start(dedupInput, async (onSessionReady) => {
+    createdFresh = true;
+    const session = createInitialErenSessionState({
+      ownerId: input.ownerId,
+      workspaceOwnerId: workspace.ownerId,
+      workspaceId: workspace.workspaceId,
+      projectId: workspace.projectId,
+      task,
+      model,
+      maxTurns: input.config?.maxTurns,
+    });
+    const controller = new AbortController();
+    onSessionReady(session as unknown as AgentSession);
+
+    const runPromise = runErenLoop({
+      session,
+      modelClient: input.modelClient,
+      config: input.config,
+      signal: controller.signal,
+    }).finally(() => {
+      activeRuns.delete(session.id);
+    });
+
+    activeRuns.set(session.id, {
+      controller,
+      cancelRequested: false,
+      promise: runPromise,
+    });
+
+    await persistErenSession(session);
+    return (await runPromise) as unknown as AgentSession;
+  });
+
+  const session = started.session as unknown as ErenSessionState;
+  const completionPromise = started.promise as unknown as Promise<ErenSessionState>;
+  void completionPromise.catch((err) => {
+    logger.error({ err, sessionId: session?.id }, "Eren background session failed");
+  });
+
+  return {
+    session,
+    deduplicated: !createdFresh,
+    completionPromise,
+  };
+}
+
+export function clearMemoryErenSessionForTest(sessionId: string): void {
+  memorySessions.delete(sessionId);
+}
+
+export async function getErenSession(
+  ownerId: string,
+  sessionId: string,
+): Promise<ErenSessionState | undefined> {
+  const cached = memorySessions.get(sessionId);
+  if (cached) {
+    if (cached.ownerId !== ownerId) return undefined;
+    const access = await resolveWorkspaceAccess(ownerId, cached.projectId);
+    if (!access || !canReadWorkspace(access.role)) return undefined;
+    return cached;
+  }
+
+  const [row] = await db
+    .select()
+    .from(agentSessionsTable)
+    .where(
+      and(
+        eq(agentSessionsTable.id, sessionId),
+        eq(agentSessionsTable.ownerId, ownerId),
+      ),
+    )
+    .limit(1);
+
+  if (!row || !isErenSessionState(row.state)) {
+    return undefined;
+  }
+
+  const restored: ErenSessionState = {
+    ...row.state,
+    ownerId: row.ownerId,
+  };
+  const access = await resolveWorkspaceAccess(ownerId, restored.projectId);
+  if (!access || !canReadWorkspace(access.role)) return undefined;
+
+  if (
+    (restored.status === "running" || restored.status === "queued") &&
+    !activeRuns.has(sessionId)
+  ) {
+    restored.status = "interrupted";
+    restored.error = "Server restarted while this Eren session was running.";
+    await persistErenSession(restored);
+  } else {
+    memorySessions.set(sessionId, restored);
+  }
+
+  return restored;
+}
+
+export async function listErenSessions(
+  ownerId: string,
+  projectId?: string,
+): Promise<ErenSessionState[]> {
+  const rows = await db
+    .select()
+    .from(agentSessionsTable)
+    .where(eq(agentSessionsTable.ownerId, ownerId))
+    .orderBy(desc(agentSessionsTable.updatedAt))
+    .limit(50);
+
+  const out: ErenSessionState[] = [];
+  for (const row of rows) {
+    if (!isErenSessionState(row.state)) continue;
+    if (projectId && row.state.projectId !== projectId) continue;
+    const session = await getErenSession(ownerId, row.id);
+    if (session) out.push(session);
+  }
+  return out;
+}
+
+export async function cancelErenSession(
+  ownerId: string,
+  sessionId: string,
+): Promise<ErenSessionState | undefined> {
+  const session = await getErenSession(ownerId, sessionId);
+  if (!session) return undefined;
+
+  const active = activeRuns.get(sessionId);
+  if (active) {
+    active.cancelRequested = true;
+    active.controller.abort();
+  }
+
+  if (session.status === "running" || session.status === "queued") {
+    session.status = "cancelled";
+    session.completedAt = new Date().toISOString();
+    appendErenEvent(
+      session,
+      "session_cancelled",
+      "Eren session cancelled by user.",
+      { status: "cancelled" },
+    );
+    await recordGovernanceAudit({
+      userId: ownerId,
+      workspaceId: session.workspaceId,
+      action: "eren_session:cancel",
+      resourceType: "eren_session",
+      resourceId: session.id,
+      status: "completed",
+      metadata: { projectId: session.projectId },
+    });
+    await persistErenSession(session);
+  }
+
+  return session;
+}
+
+export async function undoErenSession(
+  ownerId: string,
+  sessionId: string,
+): Promise<{ undo: ErenUndoResult; session: ErenSessionState } | undefined> {
+  const session = await getErenSession(ownerId, sessionId);
+  if (!session) return undefined;
+
+  const active = activeRuns.get(sessionId);
+  if (active) {
+    active.cancelRequested = true;
+    active.controller.abort();
+    await active.promise.catch(() => undefined);
+  }
+
+  const undo = await undoRun(sessionId, ownerId);
+  session.undoneAt = undo.undoneAt;
+  session.canUndo = false;
+  appendErenEvent(
+    session,
+    "undo_completed",
+    `Restored ${undo.restoredFiles.length} file(s) and removed ${undo.deletedCreatedFiles.length} created file(s).`,
+    {
+      output: undo,
+      status: "completed",
+    },
+  );
+  await recordGovernanceAudit({
+    userId: ownerId,
+    workspaceId: session.workspaceId,
+    action: "eren_session:undo",
+    resourceType: "eren_session",
+    resourceId: session.id,
+    status: "completed",
+    metadata: {
+      restoredFiles: undo.restoredFiles,
+      deletedCreatedFiles: undo.deletedCreatedFiles,
+      hashesVerified: undo.hashesVerified,
+    },
+  });
+  await persistErenSession(session);
+  return { undo, session };
+}
+
+export async function subscribeErenSessionEvents(
+  ownerId: string,
+  sessionId: string,
+  lastEventId: string | undefined,
+  onEvent: (event: ErenEvent) => void,
+): Promise<{ replay: ErenEvent[]; unsubscribe: () => void } | undefined> {
+  const session = await getErenSession(ownerId, sessionId);
+  if (!session) return undefined;
+
+  const parsedLast =
+    lastEventId && /^\d+$/.test(lastEventId) ? Number(lastEventId) : undefined;
+  const replay = session.events.filter(
+    (ev) => parsedLast === undefined || ev.sequence > parsedLast,
+  );
+
+  const sub = rufloLiveEventHub.subscribe(
+    sessionId,
+    undefined,
+    { sessionId, status: session.status },
+    (rufloEvent) => {
+      const candidate = (rufloEvent.payload as { erenEvent?: ErenEvent })?.erenEvent;
+      if (candidate && typeof candidate.sequence === "number") {
+        onEvent(candidate);
+      }
+    },
+  );
+
+  return {
+    replay,
+    unsubscribe: sub.unsubscribe,
+  };
+}

@@ -1,0 +1,645 @@
+RUFLO QUALITY + REQUEST-EFFICIENCY MASTER UPGRADE
+
+Work ONLY on Ruflo. Do not redesign or modify unrelated systems.
+
+The two problems we need to solve are:
+
+PROBLEM 1:
+Ruflo currently produces very shallow, low-quality website/app implementations. It often makes tiny 2–4 line changes for tasks that clearly require a complete implementation. I want Ruflo to reach a genuinely high, production-grade coding quality comparable in workflow discipline and outcome quality to Claude Code.
+
+PROBLEM 2:
+Ruflo makes too many LLM/API requests, causing Gemini API limits to be reached very quickly. We need substantially more efficient orchestration without sacrificing implementation quality.
+
+Your job is to act as a senior production engineer: AUDIT → PLAN → IMPLEMENT → TEST → LIVE VERIFY → MEASURE → FIX → RE-VERIFY.
+
+Do not merely describe a solution. Actually implement it and provide real evidence.
+
+==================================================
+PHASE 0 — SAFETY + CURRENT-STATE AUDIT
+==================================================
+
+First inspect the existing Ruflo architecture and current git diff.
+
+Identify:
+
+- Ruflo planner
+- context/inspection flow
+- implementation flow
+- reviewer
+- refinement flow
+- proposal generation
+- validation
+- provider/model invocation
+- request/retry logic
+- existing caching/deduplication if any
+- existing tests
+- existing governance/security boundaries
+
+Do NOT rewrite working systems.
+
+Do NOT weaken:
+
+- reviewer
+- approval requirements
+- bounded inspection
+- unread-file protection
+- authorization
+- audit logging
+- fail-closed behavior
+- proposal/apply safety
+
+Do NOT modify:
+
+- Antigravity
+- Chat
+- Normal Agent
+- Pix Agent Mode
+- unrelated provider architecture
+- unrelated UI
+
+Do not add unnecessary dependencies.
+
+==================================================
+PROBLEM 1 — QUALITY-FIRST RUFLO
+==================================================
+
+Implement a real quality-oriented orchestration pipeline:
+
+UNDERSTAND
+→ INSPECT
+→ PLAN
+→ IMPLEMENT
+→ SELF-REVIEW
+→ VALIDATE
+→ REFINE IF NECESSARY
+→ QUALITY GATE
+→ PROPOSAL
+
+The goal is NOT to artificially make diffs larger.
+
+A genuinely tiny task must remain tiny.
+
+A large task must not be incorrectly completed with a trivial patch.
+
+--------------------------------------------------
+1. TASK UNDERSTANDING
+--------------------------------------------------
+
+Before implementation, derive structured internal task information:
+
+- actual user goal
+- functional requirements
+- affected areas
+- acceptance criteria
+- constraints
+- validation requirements
+- likely edge cases
+
+Do not confuse the literal sentence with the complete requested outcome.
+
+--------------------------------------------------
+2. RELEVANT CONTEXT INSPECTION
+--------------------------------------------------
+
+Before editing any file:
+
+- every intended-to-modify file MUST be successfully read
+- inspect relevant callers/dependencies/consumers when required
+- understand existing architecture and patterns
+- avoid unnecessary repository-wide reads
+
+Never bypass unread-file protection.
+
+Never automatically whitelist a problematic file.
+
+If an intended file cannot be inspected, fail closed with an accurate reason.
+
+--------------------------------------------------
+3. REAL IMPLEMENTATION PLAN
+--------------------------------------------------
+
+Before implementation, create a concrete internal plan containing:
+
+- files to inspect
+- files to modify
+- functionality to implement
+- dependencies/integration points
+- edge cases
+- validation strategy
+
+The plan must be proportional to the task.
+
+Do NOT inflate the plan or diff merely to appear sophisticated.
+
+--------------------------------------------------
+4. COMPLETE IMPLEMENTATION
+--------------------------------------------------
+
+Implement the actual requested outcome.
+
+For meaningful website/app requests, consider where applicable:
+
+- responsive behavior
+- UI states
+- loading states
+- empty states
+- error states
+- interactions
+- accessibility
+- existing component patterns
+- integration behavior
+- persistence
+- API contracts
+- runtime behavior
+- mobile behavior
+- browser compatibility
+
+Do not stop after creating a superficial visual shell.
+
+--------------------------------------------------
+5. SELF-REVIEW
+--------------------------------------------------
+
+After implementation, Ruflo must evaluate the result against the original acceptance criteria.
+
+The review must detect:
+
+- missing functionality
+- incomplete UI
+- shallow implementation
+- broken imports
+- type/runtime problems
+- inconsistent integration
+- missing states
+- incorrect assumptions
+- regressions
+- validation gaps
+
+Do not accept:
+
+"some files changed"
+
+as evidence that:
+
+"the task is complete."
+
+--------------------------------------------------
+6. QUALITY GATE
+--------------------------------------------------
+
+Before proposal generation:
+
+PASS:
+Implementation satisfies the requested outcome.
+
+REFINE:
+Concrete gaps exist and can be corrected.
+
+FAIL:
+Fundamental context/architecture/implementation problem exists.
+
+Only PASS may proceed to proposal.
+
+REFINE must perform targeted refinement and review again.
+
+Do NOT regenerate the entire project when only a specific gap needs correction.
+
+Keep refinement bounded and fail closed if the bound is reached.
+
+==================================================
+PROBLEM 2 — REDUCE UNNECESSARY GEMINI REQUESTS
+==================================================
+
+Do NOT solve request pressure by simply removing quality checks.
+
+Quality must remain.
+
+The goal is to eliminate waste.
+
+--------------------------------------------------
+1. CONTEXT REUSE
+--------------------------------------------------
+
+Within one Ruflo task:
+
+If a file/context snapshot has already been successfully inspected and has not changed, do not repeatedly request/read/analyze the same content unnecessarily.
+
+Introduce safe task-scoped context reuse where appropriate.
+
+Invalidate cached context when the underlying file changes.
+
+Do not reuse stale content.
+
+--------------------------------------------------
+2. REQUEST DEDUPLICATION
+--------------------------------------------------
+
+Detect duplicate or materially identical LLM requests within the same workflow.
+
+Do not send the same reasoning request repeatedly when:
+
+- task state is unchanged
+- relevant context is unchanged
+- stage is unchanged
+- previous result is still valid
+
+Do not deduplicate requests when doing so could alter correctness.
+
+--------------------------------------------------
+3. SEPARATE DETERMINISTIC VALIDATION FROM LLM REASONING
+--------------------------------------------------
+
+Use deterministic mechanisms whenever possible:
+
+- typecheck
+- syntax checks
+- build
+- tests
+- import validation
+- file existence
+- diff validation
+- git diff --check
+- runtime checks
+
+Do not spend an LLM request interpreting something that a deterministic check can establish.
+
+LLM reasoning should be used where semantic judgment is actually required.
+
+--------------------------------------------------
+4. TARGETED REVIEW
+--------------------------------------------------
+
+Do not repeatedly send the entire task/context for a tiny refinement.
+
+If review identifies:
+
+"mobile navigation is missing"
+
+then refinement should focus on that concrete gap.
+
+Do not regenerate unrelated sections.
+
+--------------------------------------------------
+5. SMART RETRIES
+--------------------------------------------------
+
+Separate failure categories:
+
+PROVIDER/NETWORK FAILURE:
+bounded retry.
+
+VALIDATION FAILURE:
+fix the concrete implementation problem.
+
+REVIEW FAILURE:
+targeted refinement.
+
+SECURITY/GOVERNANCE FAILURE:
+fail closed.
+
+Never use:
+
+"anything failed → call Gemini again"
+
+as the retry strategy.
+
+--------------------------------------------------
+6. REQUEST ACCOUNTING
+--------------------------------------------------
+
+Add internal observability for Ruflo workflow efficiency.
+
+Track per task:
+
+- total LLM requests
+- planning requests
+- implementation requests
+- review requests
+- refinement requests
+- retry requests
+- deduplicated requests
+- reused context
+- deterministic validations
+
+Do not expose sensitive prompts, API keys, or private model content in logs.
+
+==================================================
+QUALITY + EFFICIENCY MUST WORK TOGETHER
+==================================================
+
+Do NOT make this optimization:
+
+remove planning
+remove review
+remove validation
+reduce everything to one model call
+
+Instead:
+
+BETTER CONTEXT
++ BETTER PLANNING
++ COMPLETE IMPLEMENTATION
++ TARGETED REVIEW
++ DETERMINISTIC VALIDATION
++ CONTEXT REUSE
++ REQUEST DEDUPLICATION
++ TARGETED REFINEMENT
+
+This should improve quality WHILE reducing unnecessary Gemini calls.
+
+==================================================
+QUALITY BENCHMARK REGRESSION
+==================================================
+
+Create a dedicated Ruflo quality benchmark covering at least:
+
+TEST A — SMALL TASK
+
+Example:
+Change one existing button label.
+
+Expected:
+- small implementation
+- no unnecessary architecture work
+- no excessive LLM calls
+
+TEST B — MEDIUM TASK
+
+Example:
+Add proper form validation to an existing application.
+
+Expected:
+- inspect existing implementation
+- implement validation
+- handle relevant error states
+- validate behavior
+- no superficial patch
+
+TEST C — LARGE UI TASK
+
+Example:
+Upgrade an existing landing page into a professional responsive product experience with multiple sections, interactions, responsive behavior and appropriate validation.
+
+Expected:
+- multiple relevant files when actually required
+- architecture-aware implementation
+- complete requested behavior
+- responsive implementation
+- relevant states/interactions
+- validation
+- quality review
+
+The benchmark must specifically catch the historical failure where a meaningful task is incorrectly "completed" by a 2–4 line patch.
+
+Also prove that genuinely small tasks remain small.
+
+==================================================
+REQUEST-EFFICIENCY BENCHMARK
+==================================================
+
+Measure the same meaningful task before/after optimization where existing instrumentation permits.
+
+Record:
+
+- total LLM calls
+- unnecessary duplicate calls
+- context reuse
+- review/refinement count
+- final result
+- validation result
+
+Do NOT claim a percentage improvement unless actual measurements support it.
+
+The objective is:
+
+FEWER WASTED REQUESTS,
+NOT FEWER REQUESTS AT ANY COST.
+
+==================================================
+REAL GEMINI LIVE VERIFICATION
+==================================================
+
+This is mandatory.
+
+Do NOT use mocked model responses for the final verification.
+
+Use the actual configured provider path available in this application.
+
+Use an isolated temporary fixture/project.
+
+Do NOT modify the production project during the benchmark.
+
+Run at least:
+
+1. small task
+2. meaningful medium task
+3. meaningful website/app task
+
+Capture real evidence for each:
+
+- task
+- inspected files
+- changed files
+- LLM request count
+- planning count
+- review count
+- refinement count
+- validation performed
+- final status
+- build/test result
+
+For the large task, specifically verify that Ruflo does not incorrectly stop after a trivial 2–4 line implementation.
+
+==================================================
+LIVE QUALITY VERIFICATION
+==================================================
+
+For the website/app benchmark, verify the actual output, not merely the generated diff.
+
+Where appropriate:
+
+- start the application
+- load it
+- inspect rendered result
+- verify interactions
+- verify responsive behavior
+- verify console/runtime errors
+- verify relevant states
+- compare result against acceptance criteria
+
+Do not claim visual/runtime quality based only on source inspection.
+
+==================================================
+LIVE REQUEST VERIFICATION
+==================================================
+
+Use actual runtime instrumentation to determine:
+
+Before optimization:
+- how many provider calls the workflow makes
+
+After optimization:
+- how many provider calls it makes
+
+If an exact before measurement cannot be safely reproduced, clearly state that limitation rather than inventing numbers.
+
+==================================================
+REGRESSION VERIFICATION
+==================================================
+
+Run:
+
+- focused Ruflo quality tests
+- request-efficiency tests
+- Ruflo workflow tests
+- Ruflo reviewer tests
+- proposal tests
+- approval/security tests
+- unread-file protection tests
+- existing Ruflo suite
+- existing Antigravity tests
+- existing Chat tests
+- existing Normal Agent tests
+
+Then:
+
+- typecheck
+- build
+- lint if configured
+- git diff --check
+
+Fix genuine failures.
+
+Do not suppress tests.
+
+Do not weaken assertions simply to obtain green results.
+
+==================================================
+SECURITY / GOVERNANCE REGRESSION
+==================================================
+
+Explicitly verify that the changes do NOT weaken:
+
+- bounded inspection
+- unread-file protection
+- reviewer enforcement
+- approval enforcement
+- authorization
+- audit trail
+- proposal/apply boundaries
+- fail-closed behavior
+
+The previous Ruflo failure involving an unread `script.js` must remain safely handled.
+
+The solution is NOT to whitelist or silently read forbidden/uninspected files.
+
+==================================================
+FINAL QUALITY GATE
+==================================================
+
+Before declaring completion, verify internally:
+
+1. Can Ruflo understand a task before coding?
+2. Does it inspect the necessary context?
+3. Does it create a proportional implementation plan?
+4. Does it produce complete implementations?
+5. Can it detect shallow implementations?
+6. Can it refine concrete gaps?
+7. Does it validate the actual outcome?
+8. Does a small task remain small?
+9. Does a large task receive appropriately complete implementation?
+10. Are duplicate LLM requests reduced?
+11. Is context safely reused?
+12. Are deterministic checks used instead of unnecessary LLM calls?
+13. Does real Gemini execution work?
+14. Does the real website/app benchmark pass?
+15. Are governance/security guarantees intact?
+16. Do all relevant regressions pass?
+
+If any essential answer is NO, continue fixing.
+
+Do not stop merely because unit tests pass.
+
+==================================================
+IMPORTANT CONSTRAINTS
+==================================================
+
+DO NOT:
+
+- modify Antigravity
+- modify Chat
+- modify Normal Agent
+- modify Pix Agent Mode
+- redesign unrelated UI
+- replace the provider system
+- add arbitrary task-capacity modes
+- add artificial 8K/16K/32K/64K token controls
+- remove reviewer/approval/security checks
+- bypass unread-file protection
+- weaken governance
+- add unnecessary dependencies
+- fake live-provider verification
+- fake quality results
+- commit
+- push
+
+Do not optimize by making Ruflo less capable.
+
+Optimize the orchestration.
+
+==================================================
+EXECUTION STYLE
+==================================================
+
+Act as a senior production engineer.
+
+Do not rush.
+
+Do not spend the entire run repeatedly explaining what you intend to do.
+
+Inspect → implement → test → measure → fix → verify.
+
+When a failure occurs, determine whether it is:
+
+- implementation failure
+- test failure
+- harness failure
+- provider failure
+- environment failure
+
+Then fix the correct layer.
+
+Do not hide failures.
+
+==================================================
+FINAL REPORT
+==================================================
+
+Only after all feasible verification is actually completed, report:
+
+1. Exact files changed.
+2. Ruflo quality architecture changes.
+3. Quality-gate behavior.
+4. Self-review/refinement behavior.
+5. Context reuse/deduplication behavior.
+6. Request-efficiency improvements.
+7. Real Gemini request measurements.
+8. Small-task benchmark result.
+9. Medium-task benchmark result.
+10. Large website/app benchmark result.
+11. Live runtime/UI verification result.
+12. Focused test counts.
+13. Full regression counts.
+14. Typecheck result.
+15. Build result.
+16. git diff --check result.
+17. Security/governance verification.
+18. Any genuine remaining limitations.
+
+Use exact numbers and concrete evidence.
+
+Most importantly:
+
+DO NOT SAY "COMPLETE" merely because code was changed.
+
+Say COMPLETE only when the requested quality and efficiency behavior has been implemented AND verified with real evidence.

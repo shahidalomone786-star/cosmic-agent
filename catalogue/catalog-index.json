@@ -1,0 +1,69 @@
+{
+  "generatedAt": "2026-11-08T08:53:20.487Z",
+  "promptCount": 276,
+  "skillCount": 457,
+  "promptCategories": {
+    "Debugging & Root Cause Analysis": 14,
+    "UI/UX & Product Design": 15,
+    "Micro-interactions & Motion Design": 14,
+    "Frontend Development": 14,
+    "React & TypeScript": 13,
+    "Performance Optimization": 13,
+    "Security & Privacy": 13,
+    "Testing & Quality Assurance": 13,
+    "API Design": 13,
+    "Refactoring": 12,
+    "Database & SQL": 13,
+    "Documentation": 13,
+    "AI & Prompt Engineering": 12,
+    "Software Engineering": 12,
+    "Backend Development": 12,
+    "Architecture & System Design": 9,
+    "Code Review": 12,
+    "DevOps & Deployment": 12,
+    "Product Research & Planning": 11,
+    "Business & Marketing": 12,
+    "Writing & Communication": 12,
+    "Creative Work": 12
+  },
+  "skillCategories": {
+    "Frontend & React": 79,
+    "Testing & QA": 115,
+    "AI Engineering": 25,
+    "DevOps": 28,
+    "Debugging": 34,
+    "Code Review": 45,
+    "Security": 32,
+    "Motion & Animation": 6,
+    "UI/UX & Design": 19,
+    "Documentation": 10,
+    "Performance": 11,
+    "Database": 8,
+    "Architecture": 15,
+    "Product Development": 4,
+    "Browser Automation": 14,
+    "Writing & Productivity": 6,
+    "Backend & APIs": 2,
+    "Research & Analysis": 4
+  },
+  "sources": {
+    "promptsChat": {
+      "repo": "https://github.com/f/prompts.chat",
+      "commitSha": "ba34d09010de8e0f4cf1e75a87972be30497f975",
+      "license": "CC0-1.0 (dataset) / MIT (app)"
+    },
+    "awesomeCopilot": {
+      "repo": "https://github.com/github/awesome-copilot",
+      "commitSha": "797337f33f73e35d08d82f840e21c4b8c4932d88",
+      "license": "MIT"
+    }
+  },
+  "forks": {
+    "status": "unforked_read_only_source",
+    "reason": "No GitHub Personal Access Token or fork permissions configured in environment or user credentials. Continuing with verifiable read-only import pinned to upstream commit SHAs.",
+    "forkInstructions": [
+      "gh repo fork https://github.com/f/prompts.chat --clone=false",
+      "gh repo fork https://github.com/github/awesome-copilot --clone=false"
+    ]
+  }
+}

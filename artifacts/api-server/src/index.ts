@@ -1,0 +1,147 @@
+import type net from "node:net";
+import app from "./app";
+import { logger } from "./lib/logger";
+import {
+  proxyWebSocketUpgradeToCodeServer,
+  stopAllCodeServerInstances,
+} from "./pix-studio/code-server-runtime-manager";
+import { verifyIdeSessionHandoffAsync } from "./pix-studio/pix-studio-service";
+
+const rawPort = process.env["PORT"] ?? "3000";
+
+const port = Number(rawPort);
+
+if (Number.isNaN(port) || port <= 0) {
+  throw new Error(`Invalid PORT value: "${rawPort}"`);
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  if (!cookieHeader) return {};
+  const result: Record<string, string> = {};
+  for (const pair of cookieHeader.split(";")) {
+    const idx = pair.indexOf("=");
+    if (idx > 0) {
+      const k = pair.slice(0, idx).trim();
+      const v = pair.slice(idx + 1).trim();
+      try {
+        result[k] = decodeURIComponent(v);
+      } catch {
+        result[k] = v;
+      }
+    }
+  }
+  return result;
+}
+
+const server = app.listen(port, "0.0.0.0", (err) => {
+  if (err) {
+    logger.error({ err }, "Error listening on port");
+    process.exit(1);
+  }
+
+  logger.info({ port }, "Server listening");
+});
+
+server.on("upgrade", (req, socket, head) => {
+  const url = req.url ?? "";
+  const match = /^\/api\/pix-studio\/([^/]+)\/workbench(\/.*|\?.*|$)/.exec(url);
+  if (!match) {
+    return;
+  }
+
+  const projectId = decodeURIComponent(match[1] ?? "default");
+  const subpathWithQuery = match[2] || "/";
+
+  // Origin validation: reject mismatched Origin, and reject missing Origin when cookie/browser headers are present
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  const isBrowserOrCookieUpgrade =
+    Boolean(req.headers.cookie) ||
+    Boolean(req.headers["sec-fetch-mode"]) ||
+    String(req.headers["user-agent"] ?? "").includes("Mozilla/");
+
+  if (!origin && isBrowserOrCookieUpgrade) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (
+        originHost !== host &&
+        !originHost.startsWith("127.0.0.1:") &&
+        !originHost.startsWith("localhost:")
+      ) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    } catch {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+  }
+
+  const cookies = parseCookies(req.headers.cookie);
+  const parsedUrl = new URL(url, "http://127.0.0.1");
+  const token = cookies["pix_studio_handoff"] || parsedUrl.searchParams.get("handoff") || "";
+
+  if (!token) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  const parts = token.split(".");
+  if (parts.length !== 2) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  let candidateUserId = "";
+  try {
+    const decoded = JSON.parse(
+      Buffer.from(parts[0]!, "base64url").toString("utf8"),
+    ) as { userId?: string };
+    candidateUserId = decoded.userId ?? "";
+  } catch {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  void (async () => {
+    const verified = await verifyIdeSessionHandoffAsync(token, candidateUserId, projectId);
+    if (!verified.valid || !verified.payload) {
+      const statusLine =
+        verified.reason === "session_revoked" || verified.reason === "token_expired"
+          ? "HTTP/1.1 401 Unauthorized\r\n\r\n"
+          : "HTTP/1.1 403 Forbidden\r\n\r\n";
+      socket.write(statusLine);
+      socket.destroy();
+      return;
+    }
+
+    await proxyWebSocketUpgradeToCodeServer(
+      req,
+      socket as net.Socket,
+      head,
+      verified.payload.userId,
+      projectId,
+      subpathWithQuery,
+    );
+  })();
+});
+
+const shutdown = async () => {
+  await stopAllCodeServerInstances().catch(() => undefined);
+  server.close(() => {
+    process.exit(0);
+  });
+};
+
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());

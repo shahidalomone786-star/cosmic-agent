@@ -1,0 +1,146 @@
+🎯 RUFLO LIVE SWARM BUG — PLANNER SE EXECUTION/CODER TAK NAHI PAHUNCH RAHA
+
+Ruflo live session mein Planner complete hota hai, lekin actual task execution start nahi hoti.
+
+Observed behavior:
+- Planner: Complete
+- Tasks complete: 0/3
+- Active agents: 0/9
+- Coder: Idle
+- Wave 1: Active
+- Wave 2: Pending, waits for Wave 1
+- Wave 3: Pending, waits for Wave 2
+- Error: ruflo_error
+- Recovery: 0/3
+- Validation: Not run
+- Proposal: Not created
+- Affected files: 0
+- Working memory: empty
+- Provider: gemini-3.5-flash
+- Requests: 3
+
+Example task:
+“Create a premium website”
+
+OBJECTIVE:
+Find and fix the real server-side blockage in the Planner → DAG → queue/worker → agent lease → task completion → next wave → Coder activation path.
+
+IMPORTANT:
+- First inspect the current code, runtime, logs, database/state, and live-event flow.
+- Do not assume the cause.
+- Do not redesign Ruflo.
+- Do not create fake progress, fake agent activity, fake completion, or fake metrics.
+- Do not hide the underlying error behind generic `ruflo_error`.
+- Reuse existing Phase 8–12 swarm, DAG, jobs, worker, event, audit, provider, and approval infrastructure.
+- No Git commit, push, reset, rebase, or history modification.
+- Do not weaken authorization, security, cancellation, resource limits, or Cosmic approval boundaries.
+
+INVESTIGATE THESE EXACT POINTS:
+
+1. Planner output:
+   - Is the generated plan schema-valid?
+   - Are task IDs, agent roles, dependencies, workspace, and execution metadata valid?
+   - Is the plan actually persisted?
+
+2. DAG creation:
+   - Are all 3 nodes created?
+   - What are their exact initial states?
+   - Is Wave 1’s “Inspect workspace” node marked READY or incorrectly left ACTIVE/PENDING?
+   - Are dependencies resolved correctly?
+   - Are cycles or invalid dependencies present?
+
+3. Queue and worker dispatch:
+   - Is the READY node enqueued?
+   - Is a worker listening to the correct queue?
+   - Is the task picked up?
+   - Is a worker lease/heartbeat created?
+   - Is the agent assignment actually dispatched, or only displayed in the roster?
+
+4. Agent execution:
+   - Why is Coder idle?
+   - Why are all active-agent counts zero?
+   - Is the Inspect Workspace handler registered and executable?
+   - Is the handler failing before execution?
+   - Is the required tool authorized and available?
+
+5. Error handling:
+   - Trace the exact session/task/node/agent/job correlation IDs.
+   - Find the underlying error behind `ruflo_error`.
+   - Record error type, stack, file, function, line, last action, and state transition.
+   - Do not report “unknown” if the server logs contain the real error.
+
+6. Completion and wave advancement:
+   - Does the Inspect Workspace task emit a completion event?
+   - Is task state persisted as SUCCEEDED or FAILED?
+   - Does Wave 1 advance after completion?
+   - Does Wave 2 become READY?
+   - Does Wave 3 become READY after Wave 2?
+   - Does Coder activate only after its dependency is satisfied?
+
+7. Provider path:
+   - Verify whether Gemini is called for the inspect task.
+   - If no provider is required for local inspection, ensure the task does not fail merely because no AI response is available.
+   - Do not fabricate provider output.
+
+FIX REQUIREMENTS:
+- Fix the actual source-level cause.
+- Preserve truthful task states.
+- Ensure READY → RUNNING → SUCCEEDED/FAILED transitions are persisted and emitted.
+- Ensure queue dispatch, worker pickup, agent lease, heartbeat, timeout, cancellation, and cleanup work through existing infrastructure.
+- Ensure failures remain visible and classified.
+- Ensure dependency resolution advances waves correctly.
+- Ensure Coder becomes active only when its task is genuinely executable.
+- Keep proposal/approval gates unchanged.
+
+TESTS REQUIRED:
+Run a fresh live regression with:
+“Create a premium website”
+
+Verify the actual sequence:
+Planner
+→ Inspect workspace
+→ Analyze environment and tech stack
+→ Design website structure and layout
+→ Coder becomes active
+→ proposal gate
+
+Also test:
+- A minimal single-node Ruflo task
+- A two-node dependency chain
+- A provider-unavailable inspection task
+- A handler failure
+- A timeout/cancellation case
+- A stale/invalid task ID
+- A task with an unauthorized tool
+- A cyclic DAG rejection case
+
+For every test report:
+- exact input
+- session/task/node IDs
+- actual state transitions
+- worker/agent activity
+- error if any
+- final result
+- whether the result was genuinely observed
+
+FINAL RESPONSE FORMAT:
+
+🔴 ROOT CAUSE:
+📍 FILE/LINE EVIDENCE:
+🔧 FIX APPLIED:
+🔄 STATE TRANSITIONS:
+📡 QUEUE/WORKER:
+🤖 AGENT DISPATCH:
+🕸️ DAG/WAVE ADVANCEMENT:
+🧪 LIVE TEST — PREMIUM WEBSITE:
+🧪 SINGLE-NODE TEST:
+🧪 DEPENDENCY-CHAIN TEST:
+🧪 PROVIDER-UNAVAILABLE TEST:
+🧪 FAILURE/TIMEOUT/CANCELLATION TESTS:
+🔐 SECURITY/APPROVAL CHECK:
+📊 FRESH REGRESSION RESULTS:
+📁 FILES CHANGED:
+⚠️ REMAINING GAPS:
+🎯 STATUS: <FIXED / PARTIAL / NOT FIXED>
+
+Only report verified facts. Do not claim Coder execution is fixed unless a fresh live run proves that the task actually reaches Coder.

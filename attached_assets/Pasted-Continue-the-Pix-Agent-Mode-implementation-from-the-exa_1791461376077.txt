@@ -1,0 +1,337 @@
+Continue the Pix Agent Mode implementation from the exact current repository state.
+
+DO NOT restart the implementation or repeat completed work.
+
+The previous run established:
+
+- @cline/agents is available at the allowed pinned version.
+- Cline's actual agent runtime/loop is being used.
+- Pix's existing provider manager is being bridged into the Cline runtime.
+- Pix-owned workspace tools are being implemented.
+- Session model/API contract is in place.
+- Generated API/shared types passed.
+- Workspace tools and event API are in place.
+- Cline runtime test passed.
+- File-tool test passed after correcting the move/new-file expectation.
+- The implementation is intentionally isolated from Chat, Normal Agent, Ruflo, and Antigravity.
+
+The run stopped because the daily quota was exhausted.
+
+Your job now is to FINISH the implementation and verify it. Do not merely inspect or report partial progress.
+
+==================================================
+1. RECONCILE CURRENT STATE
+==================================================
+
+Inspect the current git diff and implementation first.
+
+Determine exactly what is already implemented and what remains.
+
+Do not rewrite working code.
+
+Do not duplicate existing APIs, tools, runtime bridges, session models, or UI.
+
+==================================================
+2. COMPLETE THE REAL AGENT RUNTIME
+==================================================
+
+Verify that the independent Pix Agent Mode actually performs:
+
+User task
+→ session creation
+→ Cline agent runtime
+→ Pix model/provider
+→ real tool selection
+→ real tool execution
+→ observation returned to agent
+→ continued agent loop
+→ changes
+→ validation
+→ final response.
+
+Do not accept mocked behavior as completion.
+
+The agent must be capable of genuine multi-step work.
+
+==================================================
+3. VERIFY ALL CORE TOOLS
+==================================================
+
+Ensure the following are real and connected to the agent runtime:
+
+- list_project_files
+- read_project_file
+- search_project
+- create/write file
+- edit file
+- delete file
+- rename/move file
+- terminal execution
+- git status
+- git diff
+
+Every tool must:
+
+- validate input
+- enforce workspace boundaries
+- execute server-side
+- return real results
+- expose safe progress events
+- handle failure correctly
+- never leak secrets
+
+If any tool is already complete, do not rewrite it.
+
+==================================================
+4. COMPLETE SESSION + EVENT SYSTEM
+==================================================
+
+Verify:
+
+- session creation
+- session persistence
+- session status
+- event persistence
+- real-time event delivery
+- tool activity
+- terminal output
+- errors
+- completion
+- cancellation
+- refresh/reconnect behavior
+
+A page refresh must not destroy the session state.
+
+The user must be able to understand what the agent is currently doing without exposing hidden chain-of-thought.
+
+Only safe activity summaries should be displayed.
+
+==================================================
+5. COMPLETE THE AGENT UI
+==================================================
+
+Finish the dedicated Pix Agent Mode UI if anything remains.
+
+It should feel like a professional autonomous coding workspace.
+
+Required areas:
+
+LEFT:
+- New Task
+- session history
+- session status
+
+CENTER:
+- task
+- streaming response
+- live activity
+- tool calls
+- terminal output
+- errors
+- final result
+
+RIGHT:
+- changed files
+- diff
+- model/provider
+- task/session information
+
+BOTTOM:
+- large task input
+- model selector
+- provider selector
+- Run
+- Stop
+
+Do not introduce Cline branding.
+
+Use Pix branding/design language.
+
+Do not redesign unrelated application modes.
+
+==================================================
+6. LIVE PROVIDER E2E TEST
+==================================================
+
+The previous run was about to add the live-provider smoke test.
+
+Finish it.
+
+Use an isolated temporary fixture/workspace.
+
+Run a real task such as:
+
+"Inspect this small project, understand the existing implementation, make a meaningful improvement, run an appropriate validation command, re-read the changed files, and report exactly what changed."
+
+The test must prove real execution:
+
+list
+→ read
+→ model decision
+→ edit
+→ terminal/validation
+→ read-back/verification
+→ final result.
+
+Record exact tool sequence and final status.
+
+Do not fake provider responses.
+
+Do not use the production project as the fixture.
+
+==================================================
+7. TEST FAILURE AND RECOVERY
+==================================================
+
+Verify at least:
+
+- tool failure
+- terminal failure
+- model/provider failure
+- cancellation
+- timeout
+- malformed tool input
+- agent completion
+
+The agent must fail safely and leave the session in an accurate state.
+
+==================================================
+8. SECURITY VERIFICATION
+==================================================
+
+Confirm:
+
+- project boundary enforcement
+- session isolation
+- authorization
+- API-key protection
+- secret redaction
+- safe terminal boundaries
+- cancellation
+- timeout handling
+
+Do not weaken any existing security mechanism.
+
+==================================================
+9. EXISTING SYSTEM REGRESSION
+==================================================
+
+Run the full relevant test suite.
+
+At minimum:
+
+- Pix Agent Mode focused tests
+- Cline runtime tests
+- workspace tool tests
+- session/event tests
+- existing Ruflo tests
+- existing Antigravity tests
+- existing Chat tests
+- existing Normal Agent tests
+
+Then run:
+
+- typecheck
+- build
+- lint if configured
+- git diff --check
+
+Fix real failures rather than suppressing them.
+
+==================================================
+10. SERVICE / LIVE APP VERIFICATION
+==================================================
+
+Restart the required API/app services after implementation.
+
+Confirm the running application loads the new Agent Mode.
+
+Verify that the API routes actually respond.
+
+Verify that the UI can create a session and receive live events.
+
+Do not claim this based only on source inspection.
+
+==================================================
+11. ISOLATION REGRESSION
+==================================================
+
+Explicitly confirm that the new Agent Mode does NOT alter:
+
+- Chat behavior
+- Normal Agent behavior
+- Ruflo behavior
+- Antigravity behavior
+- existing model/provider selection behavior
+
+No unrelated redesign.
+
+==================================================
+12. FINAL QUALITY GATE
+==================================================
+
+Before declaring completion, answer internally:
+
+- Is this a real agent or just a UI?
+- Does it actually use Cline's runtime?
+- Does it actually call the configured LLM?
+- Does it execute real tools?
+- Does it perform multi-step work?
+- Can it edit files?
+- Can it use terminal?
+- Can it verify its work?
+- Are sessions persistent?
+- Are events real-time?
+- Does cancellation work?
+- Are errors recoverable?
+- Are secrets protected?
+- Is the UI production-quality?
+- Does the complete app build?
+- Does the real E2E test pass?
+
+If any essential answer is "no", fix it before completion.
+
+==================================================
+IMPORTANT
+==================================================
+
+Do NOT:
+
+- restart from scratch
+- bypass package policies
+- force blocked dependencies
+- add unnecessary dependencies
+- weaken security
+- modify Ruflo
+- modify Antigravity
+- modify Chat
+- modify Normal Agent
+- introduce proposal/approval workflow into this Agent Mode
+- add fake/mock completion as the production path
+- commit
+- push
+
+Use the existing implementation and finish it.
+
+==================================================
+FINAL REPORT
+==================================================
+
+Only after actual verification, report:
+
+1. Exact files changed.
+2. Cline runtime integration status.
+3. Real tools implemented.
+4. Session/event persistence status.
+5. UI status.
+6. Live E2E tool sequence.
+7. Focused test result.
+8. Full regression result.
+9. Typecheck result.
+10. Build result.
+11. Live application verification result.
+12. Any genuine remaining limitations.
+
+Give exact counts and evidence.
+
+Do not claim "complete" if any required verification is still pending.

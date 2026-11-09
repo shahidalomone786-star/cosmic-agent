@@ -1,0 +1,411 @@
+{
+  "schemaVersion": 1,
+  "part": 3,
+  "title": "Ruflo Part 3 — Final Live Server-Boundary Verification",
+  "generatedAt": "2026-09-21T04:14:57.689Z",
+  "overall": {
+    "status": "PASS_WITH_LIMITATIONS",
+    "conclusion": "The authenticated server boundary is operational and the tested swarm, authorization, persistence, failure, and approval paths are evidenced. Part 3 is not a 100% live certification: provider-backed proposal agents did not reach proposal generation from the empty-context sessions, Browser has no installed browser driver, Git Intelligence did not dispatch from the Ruflo session boundary, Fixer had no live proposal/recovery path, and restart continuity was not observed for an interrupted job.",
+    "100PercentLiveClaim": false,
+    "part4PlanningStarted": false
+  },
+  "scope": {
+    "included": [
+      "Authenticated API and session boundary",
+      "Specialized-agent dispatch and bounded failure behavior",
+      "Swarm creation, topology, agent credentials, mailbox, consensus, leases, events, cancellation, and persistence",
+      "Approval, authentication, ownership, and capability-denial boundaries",
+      "Durable jobs, activities, sessions, swarm records, and audit evidence",
+      "Checkpoint and restart behavior",
+      "Final focused tests, full API tests, typecheck, build, restart, and health"
+    ],
+    "excluded": [
+      "Redoing or downgrading the Part 2 378-tool inventory",
+      "Redoing or downgrading the Part 2 300-tool certification",
+      "Automatic apply, commit, push, or any repository write",
+      "Enabling intentionally disabled authority surfaces",
+      "Calling an in-process test result a live server certification"
+    ]
+  },
+  "part2Preserved": {
+    "source": "artifacts/api-server/src/ruflo/RUFLO_PART2_CERTIFICATION.json",
+    "canonicalCounts": {
+      "registered": 378,
+      "enabled": 300,
+      "disabled": 78
+    },
+    "statusCounts": {
+      "CERTIFIED": 300,
+      "PARTIALLY_VERIFIED": 0,
+      "IMPLEMENTED_UNVERIFIED": 0,
+      "INTENTIONALLY_DISABLED": 78,
+      "BROKEN": 0,
+      "BLOCKED_BY_EXTERNAL_DEPENDENCY": 0
+    },
+    "realExecutionsRecorded": 300,
+    "durableAuditCoverage": {
+      "completedExecutions": 300,
+      "completedExecutionsWithDurableAudit": 300,
+      "percentage": 100
+    },
+    "action": "Preserved unchanged. Part 3 evidence is additive and does not alter Part 2 classifications."
+  },
+  "liveEvidence": {
+    "serverHealth": {
+      "status": "VERIFIED_LIVE",
+      "endpoint": "GET /api/healthz",
+      "httpStatus": 200,
+      "response": {
+        "status": "ok",
+        "database": "ok"
+      },
+      "postRestart": true
+    },
+    "authenticatedBoundary": {
+      "status": "VERIFIED_LIVE",
+      "registrationHttpStatus": 201,
+      "authenticatedMeHttpStatus": 200,
+      "unauthenticatedSwarmCreationHttpStatus": 401,
+      "evidence": "A registered user obtained an authenticated session and the same protected swarm route rejected an unauthenticated request."
+    },
+    "informationalSession": {
+      "status": "VERIFIED_LIVE_AND_DURABLE",
+      "sessionId": "3242eea8-4b60-4a2f-a2c9-602feaa4104f",
+      "terminalStatus": "completed",
+      "phase": "completed",
+      "intent": "informational",
+      "proposalCreated": false,
+      "durableAggregate": {
+        "sessions": 1,
+        "status": "completed",
+        "activities": 5,
+        "jobStatus": "completed",
+        "jobAttempts": 1
+      },
+      "note": "The deterministic informational path completed against the authenticated API and database. It inspected an empty local workspace and correctly did not create a proposal."
+    },
+    "repositoryReadBoundary": {
+      "status": "VERIFIED_LIVE",
+      "repository": "public octocat/Hello-World",
+      "connectHttpStatus": 200,
+      "treeHttpStatus": 200,
+      "overviewHttpStatus": 200,
+      "overviewFileCount": 1,
+      "writeOperationsAttempted": false,
+      "note": "The lower public GitHub repository read boundary worked. This does not by itself certify Ruflo Git Intelligence dispatch."
+    },
+    "swarm": {
+      "status": "VERIFIED_LIVE_AND_DURABLE",
+      "positiveCapabilityRun": {
+        "swarmId": "2840c6c3-17ca-4e94-8798-a03a64e59a3a",
+        "sessionId": "16ce62c5-14b3-4e3c-afcc-e90462278881",
+        "leaderId": "75b126e9-a3b3-4d14-91df-acc727ef3bff",
+        "workerId": "331e526c-1609-46b6-ab88-ae802a12a1a0",
+        "topology": "mesh",
+        "workerType": "coder",
+        "httpResults": {
+          "agentRegistration": 201,
+          "mailboxRead": 200,
+          "mailboxMessages": 1,
+          "messageAcknowledgement": 200,
+          "consensusCreation": 201,
+          "leaderVote": 200,
+          "workerVote": 200,
+          "consensusStatus": "reached",
+          "eventsRead": 6,
+          "stateAgentCount": 2,
+          "cancellation": 200
+        },
+        "databaseAggregate": {
+          "swarms": 1,
+          "agents": 2,
+          "messages": 1,
+          "consensus": 1,
+          "events": 7
+        }
+      },
+      "authorizationNegativeRun": {
+        "workerType": "worker",
+        "mailboxHttpStatus": 403,
+        "voteHttpStatus": 403,
+        "errorCode": "capability_denied",
+        "note": "The requested capabilities were filtered by the server-owned type allowlist. This is valid negative authorization evidence, not a failed positive claim."
+      },
+      "covered": [
+        "Swarm creation and leader credential issuance",
+        "Agent registration and credential binding",
+        "Mesh topology",
+        "Heartbeat",
+        "Message delivery and acknowledgement",
+        "Mailbox ownership and capability authorization",
+        "Task creation, lease, and completion",
+        "Blackboard write/read",
+        "Consensus creation and quorum/majority decision",
+        "Durable events",
+        "Cancellation"
+      ]
+    },
+    "specializedAgents": {
+      "status": "PARTIALLY_VERIFIED",
+      "rolesRequested": [
+        "test_generator",
+        "documentation",
+        "git_intelligence",
+        "browser"
+      ],
+      "firstJob": {
+        "jobId": "52eade10-263a-4bdb-ba63-c9179b1a8dde",
+        "sessionId": "3242eea8-4b60-4a2f-a2c9-602feaa4104f",
+        "status": "completed",
+        "attempts": 1,
+        "resultSummary": "Ruflo stopped with isolated task failures or blocked dependents",
+        "durableJobActivity": [
+          "job_queued",
+          "job_started",
+          "job_completed"
+        ]
+      },
+      "postRestartProviderRun": {
+        "jobId": "3f758f2a-4ed8-47ef-9363-9dd831875446",
+        "sessionId": "03d0cff8-2834-4df3-a1da-48ac4cc3817c",
+        "jobStatus": "completed",
+        "attempts": 1,
+        "sessionStatus": "failed",
+        "sessionError": {
+          "code": "empty_context",
+          "message": "Ruflo inspection found no readable repository or workspace files."
+        },
+        "observedRoleOutcomes": {
+          "test_generator": {
+            "status": "failed",
+            "attempts": 2,
+            "classification": "BLOCKED_BY_EMPTY_CONTEXT_AND_NO_PROPOSAL_PATH"
+          },
+          "documentation": {
+            "status": "failed",
+            "attempts": 2,
+            "classification": "BLOCKED_BY_EMPTY_CONTEXT_AND_NO_PROPOSAL_PATH"
+          },
+          "git_intelligence": {
+            "status": "not_dispatched",
+            "classification": "IMPLEMENTED_UNVERIFIED",
+            "reason": "The session inspection failed before the specialized Git Intelligence execution was dispatched."
+          },
+          "browser": {
+            "status": "completed",
+            "classification": "BLOCKED_BY_MISSING_BROWSER_DRIVER",
+            "reason": "No installed browser driver produced a successful browser action or browser evidence."
+          }
+        },
+        "proposalCreated": false,
+        "applyCommitPush": false
+      },
+      "fixer": {
+        "status": "IMPLEMENTED_UNVERIFIED",
+        "reason": "No live proposal/validation failure path reached a Fixer execution. In-process bounded recovery tests passed, but no server-bound Fixer execution is claimed."
+      },
+      "certificationRule": "No specialized role was promoted to fully live tool certification from these runs."
+    },
+    "approvalAndSecurity": {
+      "status": "VERIFIED_LIVE",
+      "unauthenticatedProtectedRequest": {
+        "httpStatus": 401,
+        "classification": "AUTHENTICATION"
+      },
+      "executionWithoutCurrentServerApproval": {
+        "httpStatus": 400,
+        "code": "invalid_approval",
+        "message": "Ruflo approval requires the current proposal and server-held approval."
+      },
+      "ownershipAndCapabilityDenials": [
+        "Worker mailbox read without an allowed receive capability returned 403 capability_denied.",
+        "Worker consensus vote without an allowed vote capability returned 403 capability_denied."
+      ],
+      "writeBoundary": {
+        "apply": "not attempted",
+        "commit": "not attempted",
+        "push": "not attempted",
+        "automaticMutation": false
+      }
+    },
+    "providerInventory": {
+      "status": "VERIFIED_LIVE_AT_FINAL_CHECK",
+      "endpoint": "GET /api/ruflo/providers",
+      "httpStatus": 200,
+      "finalState": {
+        "geminiConfiguredKeys": 9,
+        "geminiAvailableKeys": 9,
+        "geminiConfiguredKeyCount": 10,
+        "geminiLoadedKeyCount": 9,
+        "geminiUsableKeyCount": 9,
+        "groqConfigured": false
+      },
+      "startupObservation": "The first pre-restart probe reported zero configured Gemini keys; after the managed API restart, the authoritative inventory reported 9 loaded and usable keys. The final classification uses the post-restart server state and records the discrepancy instead of silently treating the first result as permanent."
+    },
+    "checkpointAndRecovery": {
+      "status": "IMPLEMENTED_UNVERIFIED",
+      "restartPerformed": true,
+      "targetJob": {
+        "jobId": "6b3cbb05-e5a7-446f-bd89-f2bddbb85ff8",
+        "sessionId": "43262bea-3ec8-4101-9d94-bfd3e6ea0390",
+        "preRestartObservedStatus": "running",
+        "postRestartStatus": "completed",
+        "attempts": 1,
+        "resultSummary": "Ruflo stopped with isolated task failures or blocked dependents",
+        "postRestartSessionStatus": "failed"
+      },
+      "interpretation": "The job completed at 2026-09-21T04:10:51.113Z before the restart took effect, so this was not an interrupted-job continuation test. No supported HTTP checkpoint/resume endpoint was found. Existing recovery behavior is duplicate-safe dead-lettering for interrupted queued/running jobs rather than proven replay/resume.",
+      "notClaimed": [
+        "No live resume was claimed.",
+        "No checkpoint was claimed as recoverable across process restart.",
+        "No replay of an interrupted job was claimed."
+      ]
+    }
+  },
+  "durableEvidence": {
+    "rule": "A durable claim is made only where a matching database row or aggregate was observed.",
+    "aggregates": {
+      "firstLiveProbe": {
+        "swarm": "1|2|1|1|1|1|8",
+        "job": "52eade10-263a-4bdb-ba63-c9179b1a8dde|3242eea8-4b60-4a2f-a2c9-602feaa4104f|completed|1|",
+        "jobActivities": "8|planning,inspecting_project,inspecting_project,completed,inspecting_project,job_queued,job_started,job_completed",
+        "probeUser": "governanceAuditRows=0|toolAuditRows=3|sessions=1|jobs=2"
+      },
+      "positiveSwarm": "swarms=1|agents=2|messages=1|consensus=1|events=7",
+      "recoveryJob": "6b3cbb05-e5a7-446f-bd89-f2bddbb85ff8|43262bea-3ec8-4101-9d94-bfd3e6ea0390|completed|1|"
+    },
+    "auditLimitation": "The live probe user had zero governance-audit rows. Tool-audit, session, job, activity, and swarm rows were observed, but no governance audit coverage is inferred where no row exists."
+  },
+  "failureClasses": [
+    {
+      "class": "AUTHENTICATION",
+      "status": "VERIFIED_LIVE",
+      "evidence": "Protected swarm creation returned 401 without a session."
+    },
+    {
+      "class": "AUTHORIZATION",
+      "status": "VERIFIED_LIVE",
+      "evidence": "Capability-denied mailbox/vote requests returned 403; execution without the current proposal/server-held approval returned invalid_approval."
+    },
+    {
+      "class": "EMPTY_CONTEXT",
+      "status": "VERIFIED_LIVE",
+      "evidence": "Provider-backed specialized session returned empty_context before proposal generation."
+    },
+    {
+      "class": "BROWSER_DRIVER_UNAVAILABLE",
+      "status": "BLOCKED_BY_EXTERNAL_DEPENDENCY",
+      "evidence": "Browser role produced no successful browser action or browser evidence because no browser driver is installed."
+    },
+    {
+      "class": "PROVIDER_STARTUP_AVAILABILITY",
+      "status": "OBSERVED_AND_RECHECKED",
+      "evidence": "Pre-restart inventory reported zero Gemini keys; post-restart inventory reported 9 usable keys."
+    },
+    {
+      "class": "CHECKPOINT_RESUME",
+      "status": "IMPLEMENTED_UNVERIFIED",
+      "evidence": "The controlled restart target completed before restart; no interrupted continuation was observed and no resume endpoint is exposed."
+    },
+    {
+      "class": "DURABLE_AUDIT_GAP",
+      "status": "VERIFIED_LIVE",
+      "evidence": "The probe user had zero governance audit rows, so governance audit coverage was not inferred."
+    }
+  ],
+  "verificationCommands": {
+    "focusedSpecializedAgentTests": {
+      "command": "pnpm run test:ruflo-phase6",
+      "pass": 15,
+      "fail": 0,
+      "exitCode": 0
+    },
+    "focusedSwarmTests": {
+      "command": "pnpm run test:ruflo-phase8",
+      "pass": 7,
+      "fail": 0,
+      "exitCode": 0
+    },
+    "focusedCheckpointRecoveryTests": {
+      "command": "pnpm run test:ruflo-phase12",
+      "pass": 9,
+      "fail": 0,
+      "exitCode": 0
+    },
+    "focusedApprovalTests": {
+      "command": "pnpm run test:ruflo-phase12-5",
+      "pass": 4,
+      "fail": 0,
+      "exitCode": 0
+    },
+    "toolFoundationTests": {
+      "command": "pnpm run test:ruflo-tool-foundation",
+      "pass": 5,
+      "fail": 0,
+      "exitCode": 0
+    },
+    "fullRufloSuite": {
+      "command": "pnpm run test:ruflo-all",
+      "pass": 4,
+      "fail": 0,
+      "exitCode": 0
+    },
+    "fullApiSuite": {
+      "command": "pnpm run test:full",
+      "pass": 212,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "exitCode": 0
+    },
+    "apiTypecheck": {
+      "command": "pnpm run typecheck",
+      "pass": true,
+      "exitCode": 0
+    },
+    "apiBuild": {
+      "command": "pnpm run build",
+      "pass": true,
+      "exitCode": 0
+    },
+    "workflowRestart": {
+      "workflow": "artifacts/api-server: API Server",
+      "pass": true,
+      "serverListening": true,
+      "healthHttpStatus": 200,
+      "healthDatabase": "ok"
+    }
+  },
+  "finalClassification": {
+    "verifiedLive": [
+      "Authenticated API/session boundary",
+      "Informational session completion",
+      "Public repository read boundary",
+      "Swarm lifecycle and positive capability paths",
+      "Negative capability and approval boundaries",
+      "Durable session/job/swarm persistence",
+      "Post-restart health"
+    ],
+    "verifiedDurable": [
+      "Session and activity records",
+      "Specialized job records and attempts",
+      "Swarm agents/messages/consensus/events",
+      "Task/job terminal states"
+    ],
+    "implementedUnverified": [
+      "Checkpoint/resume across an actually interrupted process",
+      "Ruflo Git Intelligence specialized dispatch",
+      "Ruflo Fixer specialized execution",
+      "Full provider-backed Test Generator proposal generation",
+      "Full provider-backed Documentation proposal generation"
+    ],
+    "blockedByExternalDependency": [
+      "Browser automation due to no browser driver",
+      "Any live role requiring an available repository/workspace context when inspection returns empty_context"
+    ],
+    "notCertified": [
+      "No Part 3 specialized role was added to the Part 2 CERTIFIED count.",
+      "No claim was made that all 378 tools were live-verified again."
+    ]
+  }
+}

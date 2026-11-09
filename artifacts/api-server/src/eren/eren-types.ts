@@ -1,0 +1,190 @@
+export const EREN_DEFAULT_MODEL =
+  process.env.EREN_DEFAULT_MODEL?.trim() || "gemini-3.5-flash-lite";
+
+export const EREN_BENCHMARK_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-flash",
+] as const;
+
+export const EREN_MAX_TURNS = 40;
+export const EREN_MAX_RUNTIME_MS = 10 * 60 * 1000; // 10 minutes wall clock
+export const EREN_FULL_TOOL_RESULTS_WINDOW = 6;
+export const EREN_MAX_EVENTS = 250;
+export const EREN_MAX_UNDO_FILES = 32;
+export const EREN_MAX_UNDO_BYTES = 2_000_000; // 2 MB cap outside workspace
+
+export type ErenStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export type ErenEventType =
+  | "session_started"
+  | "turn_started"
+  | "narration"
+  | "tool_started"
+  | "tool_completed"
+  | "tool_failed"
+  | "file_changed"
+  | "check_completed"
+  | "loop_warning"
+  | "final_summary"
+  | "session_completed"
+  | "session_failed"
+  | "session_cancelled"
+  | "undo_completed";
+
+export interface ErenEvent {
+  id: string;
+  sequence: number;
+  sessionId: string;
+  turn: number;
+  type: ErenEventType;
+  timestamp: string;
+  message: string;
+  tool?: string;
+  toolCallId?: string;
+  input?: Record<string, unknown>;
+  output?: unknown;
+  filePath?: string;
+  diff?: string;
+  addedLines?: number;
+  removedLines?: number;
+  status?: string;
+}
+
+export interface ErenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  turns: number;
+}
+
+export interface ErenChangedFile {
+  path: string;
+  operation: "create" | "edit" | "delete" | "rename";
+  fromPath?: string;
+  beforeSha256: string | null;
+  afterSha256: string | null;
+  diff?: string;
+  addedLines?: number;
+  removedLines?: number;
+  updatedAt: string;
+}
+
+export interface ErenUndoFileEntry {
+  path: string;
+  existed: boolean;
+  content: string | null;
+  sha256: string | null;
+  byteLength: number;
+  recordedAt: string;
+}
+
+export interface ErenUndoManifest {
+  sessionId: string;
+  ownerId: string;
+  workspaceOwnerId: string;
+  projectId: string;
+  createdAt: string;
+  totalBytes: number;
+  entries: Record<string, ErenUndoFileEntry>;
+}
+
+export interface ErenUndoResult {
+  sessionId: string;
+  status: "undone";
+  restoredFiles: string[];
+  deletedCreatedFiles: string[];
+  hashesVerified: boolean;
+  undoneAt: string;
+}
+
+export interface GeminiPart {
+  text?: string;
+  thought?: boolean;
+  thoughtSignature?: string;
+  functionCall?: {
+    id?: string;
+    name: string;
+    args?: Record<string, unknown>;
+  };
+  functionResponse?: {
+    id?: string;
+    name: string;
+    response: Record<string, unknown>;
+  };
+  [key: string]: unknown;
+}
+
+export interface GeminiContent {
+  role: "user" | "model";
+  parts: GeminiPart[];
+}
+
+export interface ErenModelTurnResponse {
+  content: GeminiContent;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+  finishReason?: string;
+  modelVersion?: string;
+}
+
+export interface ErenModelClient {
+  generateTurn(input: {
+    model: string;
+    systemInstruction: string;
+    tools: Array<{ functionDeclarations: unknown[] }>;
+    contents: GeminiContent[];
+    deadlineAt: number;
+    signal?: AbortSignal;
+  }): Promise<ErenModelTurnResponse>;
+}
+
+export interface ErenLoopConfig {
+  maxTurns?: number;
+  maxRuntimeMs?: number;
+  fullToolResultsWindow?: number;
+  maxUndoFiles?: number;
+  maxUndoBytes?: number;
+  checkTimeoutMs?: number;
+}
+
+export interface ErenSessionState {
+  mode: "eren";
+  id: string;
+  ownerId: string;
+  workspaceOwnerId: string;
+  workspaceId: string;
+  projectId: string;
+  task: string;
+  model: string;
+  status: ErenStatus;
+  turn: number;
+  maxTurns: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  undoneAt?: string;
+  canUndo: boolean;
+  summary?: string;
+  error?: string;
+  errorCode?: string;
+  usage: ErenUsage;
+  changedFiles: ErenChangedFile[];
+  narrationLog: Array<{
+    turn: number;
+    kind: "pre_tool" | "final_summary";
+    text: string;
+    timestamp: string;
+  }>;
+  events: ErenEvent[];
+  eventSequence: number;
+  readFilesInRun: string[];
+}

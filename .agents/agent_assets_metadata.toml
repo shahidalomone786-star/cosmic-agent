@@ -1,0 +1,156 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "wKqO49dDA1FLVdLNJJggq"
+uri = "file://artifacts/api-server/src/ruflo/RUFLO_ARCHITECTURE_AUDIT.md"
+type = "text"
+title = "Ruflo Architecture Audit"
+description = "Phase 0 static/read-only architecture audit covering Ruflo runtime, swarm capability, safety boundaries, persistence, providers, GitHub, frontend, security findings, capability matrix, risks, and recommended phase order."
+logical_id = "4714af8c-12bd-4b1d-b540-735b9ff4bd84"
+content_hash = "sha256:6277431601d50163debd955d0db0c1a8987fdeecd523473039196bccdb725b26"
+size = 46491
+mtime_ms = 1788244569496
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:e60d7fcf-5fb2-486a-b61a-531400dcebf3/4714af8c-12bd-4b1d-b540-735b9ff4bd84/b693cd9c-57c4-4f33-b6e7-1ba36d4ef30e"
+storage_version_token = "1788244604904972"
+content_type = "text/markdown"
+
+[[outputs]]
+id = "beHExEwKg5k8y75optJ5i"
+uri = "file://screenshots/prompt3-foundation-360.png"
+type = "image"
+title = "Prompt 3 foundation preview — authenticated mock data, mobile"
+description = "Mock/foundation-preview data only; no live provider run was started."
+logical_id = "878118d6-b2b1-461e-8a47-fe540ee6996a"
+content_hash = "sha256:e3e0e2d6f31cba1f21f22a242da108b4e5f62b82a573ba64b8584acc215a0a1f"
+size = 289231
+mtime_ms = 1790679822235
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:75c2d8f2-ac79-459f-a0b7-f15770616eef/878118d6-b2b1-461e-8a47-fe540ee6996a/27ee344b-ceed-44e9-b494-a9602050eddb"
+storage_version_token = "1790679885419203"
+content_type = "image/png"
+
+[[outputs]]
+id = "0d0pbXTwQwCsXWCVnuEIT"
+uri = "file://screenshots/prompt3-foundation-desktop.png"
+type = "image"
+title = "Prompt 3 foundation preview — authenticated mock data, desktop"
+description = "Mock/foundation-preview data only; no live provider run was started."
+logical_id = "08426e92-eb57-424a-9536-d737fc9a412c"
+content_hash = "sha256:ee352d299e55549a3981f67441da2cc0ecbd35693006c9cf6b064989eea249d3"
+size = 612287
+mtime_ms = 1790679831687
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:75c2d8f2-ac79-459f-a0b7-f15770616eef/08426e92-eb57-424a-9536-d737fc9a412c/83a03e79-835f-49ca-9392-8fe982bcb31c"
+storage_version_token = "1790679887011875"
+content_type = "image/png"
+
+[[outputs]]
+id = "zw07gFUzlnwWE5tndoBw4"
+uri = "file://screenshots/prompt3-chat-desktop.png"
+type = "image"
+title = "Chat mode — authenticated empty-state shell, desktop"
+description = "Authenticated mode-selection capture; no provider-backed run was started, so this shows the real empty-state shell."
+logical_id = "902b0b63-3af2-424e-a734-cc34d4c1b120"
+content_hash = "sha256:602b5e03ce04fd128bea58be65ad1bafe3c876e1e143e9ddc36f1ad337c55ac9"
+size = 640963
+mtime_ms = 1790679832703
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:75c2d8f2-ac79-459f-a0b7-f15770616eef/902b0b63-3af2-424e-a734-cc34d4c1b120/3848430c-0faf-4ea4-8933-ade0bf8ce720"
+storage_version_token = "1790679888412731"
+content_type = "image/png"
+
+[[outputs]]
+id = "K_I4fkfA7K2_RwCGKd2Yt"
+uri = "file://screenshots/prompt3-agent-desktop.png"
+type = "image"
+title = "Normal Agent mode — authenticated empty-state shell, desktop"
+description = "Authenticated mode-selection capture; no provider-backed run was started, so this shows the real empty-state shell."
+logical_id = "4094cbe0-7380-4e83-bd67-f3bdaa8e02a1"
+content_hash = "sha256:1805584dfec6b399be9bdc750a2791fc3f2fe8c5627f1f7608ef3042bd67f577"
+size = 653648
+mtime_ms = 1790679833307
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:75c2d8f2-ac79-459f-a0b7-f15770616eef/4094cbe0-7380-4e83-bd67-f3bdaa8e02a1/5767b11b-1480-4640-8fcf-b08f8ad70f53"
+storage_version_token = "1790679889717389"
+content_type = "image/png"
+
+[[outputs]]
+id = "IvjjC1aqxt2Cf8YPRQQFx"
+uri = "file://screenshots/prompt3-ruflo-desktop.png"
+type = "image"
+title = "Ruflo mode — authenticated empty-state shell, desktop"
+description = "Authenticated mode-selection capture; no provider-backed run was started, so this shows the real empty-state shell."
+logical_id = "dc82c8f1-042c-4879-82c9-13055ddb8a7f"
+content_hash = "sha256:f5be5323050303ab610162c9677a972bdbcc098d8c015d3de4c28f042f174a5b"
+size = 653657
+mtime_ms = 1790679833927
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:75c2d8f2-ac79-459f-a0b7-f15770616eef/dc82c8f1-042c-4879-82c9-13055ddb8a7f/2b44a627-cf6e-4654-a254-a48faa70706e"
+storage_version_token = "1790679891053196"
+content_type = "image/png"
+
+[[outputs]]
+id = "b_jeu8v_7w2722BmvOy8j"
+uri = "file://screenshots/prompt3-antigravity-desktop.png"
+type = "image"
+title = "Antigravity mode — authenticated empty-state shell, desktop"
+description = "Authenticated mode-selection capture; no provider-backed run was started, so this shows the real empty-state shell."
+logical_id = "afdf6519-2472-4ef3-890f-c8b1869f996c"
+content_hash = "sha256:026694207d54ce14fb47d8e0f29c17b1d4ebd01b6546da4b30d7d2ae0f54589e"
+size = 653807
+mtime_ms = 1790679834511
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:75c2d8f2-ac79-459f-a0b7-f15770616eef/afdf6519-2472-4ef3-890f-c8b1869f996c/1ada3f9c-1161-4d72-b62b-f917f9d292dc"
+storage_version_token = "1790679892404493"
+content_type = "image/png"
+
+[[outputs]]
+id = "xvneYA3qjpXuBdKYc9Hqv"
+uri = "file://artifacts/cosmic-agent/screenshots/authenticated-control-center.png"
+type = "image"
+title = "Authenticated Control Center screenshot"
+description = "Captured with the reusable Chromium smoke helper after creating a test account, verifying its session, and injecting the cookie before app navigation."
+logical_id = "15f02652-9715-4d1f-8168-82bad3d7d992"
+content_hash = "sha256:e0293261af3ebdc103d2f149f1cdf7848b5d75a4a0bbd0b13f0e2d4184a24749"
+size = 157981
+mtime_ms = 1791523569646
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:ad3f057d-aa59-4fca-9448-8f901dd0a009/15f02652-9715-4d1f-8168-82bad3d7d992/83d4a755-c5cc-4c3a-93b5-7fb270741e2b"
+storage_version_token = "1791523625457584"
+content_type = "image/png"
+
+[[outputs]]
+id = "oGeCGaw0LHvuM_RNrKER_"
+uri = "file://artifacts/cosmic-agent/screenshots/narrative-step0-helper-proof.png"
+type = "image"
+title = "Step 0 — authenticated helper proof"
+description = "Authenticated mobile screenshot captured and visually inspected through the project’s verified browser helper."
+logical_id = "b636b6af-5b0a-486a-821f-be5ef76923e7"
+content_hash = "sha256:47c85fa3029138b08096eac13625a5dbadf9fa48e9999d88017be08b5e584336"
+size = 245881
+mtime_ms = 1791817010737
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:ffe5666d-232f-4e9c-b119-ce475d05c928/b636b6af-5b0a-486a-821f-be5ef76923e7/26b10a28-3ef4-4f9d-994a-642794bab906"
+storage_version_token = "1791819760379025"
+content_type = "image/png"
+
+[[outputs]]
+id = "iJlOw-V57IdES1V5MCafs"
+uri = "file://artifacts/cosmic-agent/screenshots/narrative-checkpoint-chat-desktop.png"
+type = "image"
+title = "Step 3 — Chat checkpoint"
+description = "Authenticated desktop screenshot captured during a real Chat response. This is the only mode checkpoint captured before provider failures blocked the other modes."
+logical_id = "90dcccfb-f092-4f72-b72d-6b01fdcaf9b3"
+content_hash = "sha256:27fc5f634e9e71841ff16d33338b5b4568a9432a37c89bbd82e8f88cdbec31e4"
+size = 564147
+mtime_ms = 1791819185081
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:ffe5666d-232f-4e9c-b119-ce475d05c928/90dcccfb-f092-4f72-b72d-6b01fdcaf9b3/5a729930-9da7-45bb-a05a-868e35210794"
+storage_version_token = "1791819761652080"
+content_type = "image/png"
+
+[[outputs]]
+id = "IRwiqm_ML7QI4pKdAAt_Z"
+uri = "file://artifacts/cosmic-agent/screenshots/narrative-gemini25-chat-proof.png"
+type = "image"
+title = "Provider availability blocker"
+description = "Authenticated screenshot showing the app’s unavailable-model response during the live provider preflight; not a successful narration screenshot."
+logical_id = "6bd09ddd-9324-4b73-aeb1-a963778c4284"
+content_hash = "sha256:2c4ad20432f62b3857e5055a9b35e8b127c5f1438f501b49eb68c342c7093ca0"
+size = 539973
+mtime_ms = 1791819572901
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:ffe5666d-232f-4e9c-b119-ce475d05c928/6bd09ddd-9324-4b73-aeb1-a963778c4284/6973cd0f-b7a1-41e5-9b5f-94d64965c99c"
+storage_version_token = "1791819762901937"
+content_type = "image/png"

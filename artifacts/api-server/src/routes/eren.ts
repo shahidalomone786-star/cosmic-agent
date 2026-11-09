@@ -1,0 +1,236 @@
+import { Router, type IRouter, type Request, type Response } from "express";
+import {
+  cancelErenSession,
+  ErenError,
+  getErenSession,
+  listErenSessions,
+  startErenSession,
+  subscribeErenSessionEvents,
+  undoErenSession,
+} from "../eren/eren-service";
+import { EREN_BENCHMARK_MODELS, EREN_DEFAULT_MODEL } from "../eren/eren-types";
+
+const router: IRouter = Router();
+
+function requireUserId(req: Request, res: Response): string | null {
+  const userId = req.authUser?.id;
+  if (!userId) {
+    res.status(401).json({ error: "Authenticated user required." });
+    return null;
+  }
+  return userId;
+}
+
+function normalizeModel(raw: unknown): string {
+  if (
+    typeof raw === "string" &&
+    (EREN_BENCHMARK_MODELS as readonly string[]).includes(raw.trim())
+  ) {
+    return raw.trim();
+  }
+  return EREN_DEFAULT_MODEL;
+}
+
+// POST /api/eren/sessions -> 202 with session id immediately
+router.post("/eren/sessions", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  try {
+    const projectId =
+      typeof req.body?.projectId === "string" && req.body.projectId.trim()
+        ? req.body.projectId.trim()
+        : "default";
+    const task =
+      typeof req.body?.task === "string" && req.body.task.trim()
+        ? req.body.task.trim()
+        : typeof req.body?.goal === "string"
+          ? req.body.goal.trim()
+          : "";
+    const model = normalizeModel(req.body?.model);
+
+    if (!task) {
+      res.status(400).json({ error: "task (or goal) is required." });
+      return;
+    }
+
+    const { session, deduplicated } = await startErenSession({
+      ownerId: userId,
+      projectId,
+      task,
+      model,
+    });
+
+    res.status(202).json({
+      sessionId: session.id,
+      id: session.id,
+      status: session.status,
+      deduplicated,
+      session,
+    });
+  } catch (error) {
+    if (error instanceof ErenError) {
+      if (error.retryAfterSeconds) {
+        res.setHeader("Retry-After", String(error.retryAfterSeconds));
+      }
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    const message =
+      error instanceof Error ? error.message : "Failed to start Eren session.";
+    res.status(400).json({ error: message });
+  }
+});
+
+// GET /api/eren/sessions -> list user's Eren sessions
+router.get("/eren/sessions", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const projectId =
+    typeof req.query.projectId === "string" ? req.query.projectId : undefined;
+  const sessions = await listErenSessions(userId, projectId);
+  res.json({ sessions });
+});
+
+// GET /api/eren/sessions/:sessionId -> get session & trace (works after refresh or restart)
+router.get("/eren/sessions/:sessionId", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const session = await getErenSession(userId, req.params.sessionId);
+  if (!session) {
+    res.status(404).json({ error: "Eren session not found." });
+    return;
+  }
+  res.json({
+    session,
+    trace: session.events,
+    events: session.events,
+    narrationLog: session.narrationLog,
+    changedFiles: session.changedFiles,
+    usage: session.usage,
+  });
+});
+
+// GET /api/eren/sessions/:sessionId/trace -> trace endpoint working after refresh or restart
+router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const session = await getErenSession(userId, req.params.sessionId);
+  if (!session) {
+    res.status(404).json({ error: "Eren session not found." });
+    return;
+  }
+  res.json({
+    sessionId: session.id,
+    status: session.status,
+    model: session.model,
+    turn: session.turn,
+    usage: session.usage,
+    narrationLog: session.narrationLog,
+    summary: session.summary,
+    changedFiles: session.changedFiles,
+    trace: session.events,
+    events: session.events,
+    error: session.error,
+    errorCode: session.errorCode,
+  });
+});
+
+// GET /api/eren/sessions/:sessionId/events -> SSE stream reusing rufloLiveEventHub
+router.get("/eren/sessions/:sessionId/events", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const lastEventId =
+    typeof req.headers["last-event-id"] === "string"
+      ? req.headers["last-event-id"]
+      : typeof req.query.lastEventId === "string"
+        ? req.query.lastEventId
+        : undefined;
+
+  const sub = await subscribeErenSessionEvents(
+    userId,
+    req.params.sessionId,
+    lastEventId,
+    (erenEvent) => {
+      res.write(
+        `id: ${erenEvent.sequence}\nevent: ${erenEvent.type}\ndata: ${JSON.stringify(erenEvent)}\n\n`,
+      );
+    },
+  );
+
+  if (!sub) {
+    res.status(404).json({ error: "Eren session not found." });
+    return;
+  }
+
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  for (const ev of sub.replay) {
+    res.write(
+      `id: ${ev.sequence}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`,
+    );
+  }
+
+  const heartbeat = setInterval(() => {
+    res.write(": heartbeat\n\n");
+  }, 15_000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    sub.unsubscribe();
+  });
+});
+
+// POST /api/eren/sessions/:sessionId/cancel -> cancel active run
+router.post("/eren/sessions/:sessionId/cancel", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const session = await cancelErenSession(userId, req.params.sessionId);
+  if (!session) {
+    res.status(404).json({ error: "Eren session not found." });
+    return;
+  }
+  res.json({
+    sessionId: session.id,
+    status: session.status,
+    session,
+  });
+});
+
+// POST /api/eren/sessions/:sessionId/undo -> exact byte-for-byte undo
+router.post("/eren/sessions/:sessionId/undo", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  try {
+    const result = await undoErenSession(userId, req.params.sessionId);
+    if (!result) {
+      res.status(404).json({ error: "Eren session not found." });
+      return;
+    }
+    res.json({
+      status: result.undo.status,
+      sessionId: result.session.id,
+      restoredFiles: result.undo.restoredFiles,
+      deletedCreatedFiles: result.undo.deletedCreatedFiles,
+      hashesVerified: result.undo.hashesVerified,
+      session: result.session,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to undo Eren session.";
+    const status = message.includes("not found") ? 404 : 409;
+    res.status(status).json({ error: message });
+  }
+});
+
+export default router;

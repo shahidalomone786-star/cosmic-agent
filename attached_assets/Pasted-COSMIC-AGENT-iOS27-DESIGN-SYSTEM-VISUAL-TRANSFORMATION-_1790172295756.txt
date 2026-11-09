@@ -1,0 +1,570 @@
+COSMIC AGENT — iOS27 DESIGN SYSTEM VISUAL TRANSFORMATION
+REAL IMPLEMENTATION ONLY — NO TOKEN-ONLY COSMETIC PASS
+
+The previous “premium UI/UX” pass did not produce a visibly meaningful Before/After difference in the actual product UI.
+
+STOP treating this as a small polish pass.
+
+NEW GOAL:
+Transform the visual design system of Cosmic Agent around the verified iOS27 Design System repository and its documented design principles.
+
+This is a VISUAL DESIGN-SYSTEM TRANSFORMATION, not a backend or architecture rewrite.
+
+==================================================
+1. FIRST — INSPECT THE ACTUAL CURRENT UI
+==================================================
+
+Before changing anything:
+
+1. Inspect the real current frontend.
+2. Identify the current:
+   - global CSS variables
+   - surfaces
+   - cards/panels
+   - navigation/sidebar
+   - buttons
+   - inputs
+   - dialogs
+   - menus
+   - tabs
+   - badges
+   - status indicators
+   - chat composer
+   - messages
+   - code blocks
+   - Agent/Ruflo surfaces
+   - repository/file explorer
+   - editor
+   - Control Center
+   - loading/error/success states
+3. Run the application and visually inspect representative screens.
+4. Establish the CURRENT visual baseline before implementation.
+
+Do NOT assume the previous implementation materially changed the UI.
+
+==================================================
+2. iOS27 IS THE PRIMARY DESIGN SYSTEM REFERENCE
+==================================================
+
+Use the iOS27 Design System repository as the PRIMARY visual reference.
+
+Study and extract its actual documented concepts where applicable:
+
+- layered materials
+- depth
+- translucency
+- controlled blur
+- surface hierarchy
+- edge treatment
+- visual separation
+- typography hierarchy
+- spacing rhythm
+- rounded geometry
+- controls
+- states
+- interaction feedback
+- motion principles
+- accessibility/reduced-transparency behavior
+- dark-mode treatment
+- elevation/depth relationships
+
+IMPORTANT:
+
+Do NOT blindly copy Apple's UI.
+Do NOT recreate Apple's branding.
+Do NOT claim Cosmic Agent is an Apple/iOS product.
+Do NOT copy proprietary Apple assets.
+
+Instead create a DISTINCT:
+“Cosmic Agent observatory / developer console”
+visual identity using iOS27-inspired material and interaction principles.
+
+==================================================
+3. ACTUALLY CHANGE THE DESIGN LANGUAGE
+==================================================
+
+The result must be visibly different from the current UI.
+
+Do NOT merely:
+
+- rename CSS variables
+- slightly change colors
+- add a few shadows
+- change border opacity
+- change one card
+- add generic backdrop-filter
+- make everything glass
+- adjust spacing by a few pixels
+
+Instead establish a coherent new design language.
+
+The user should be able to open the application and immediately notice:
+
+- different surface/material hierarchy
+- stronger depth
+- clearer foreground/background relationships
+- more deliberate translucency
+- more refined rounded geometry
+- more sophisticated controls
+- clearer visual grouping
+- improved typography hierarchy
+- more coherent interaction states
+- more polished navigation
+- stronger visual consistency across screens
+
+==================================================
+4. BUILD AN ACTUAL MATERIAL SYSTEM
+==================================================
+
+Create a real semantic material system using the existing CSS custom-property architecture.
+
+Define meaningful layers such as:
+
+- Base / Background
+- Material Ultra Thin
+- Material Thin
+- Material Regular
+- Material Thick
+- Material Ultra Thick
+- Elevated Surface
+- Floating Surface
+- Modal Surface
+- Control Surface
+
+Each material should have intentional:
+
+- background treatment
+- opacity
+- blur
+- border/edge treatment
+- shadow/elevation
+- contrast relationship
+
+Do NOT apply identical glass treatment everywhere.
+
+High-density developer surfaces should remain readable and appropriately opaque.
+
+Use stronger material separation for:
+
+- sidebar
+- headers
+- floating controls
+- menus
+- dialogs
+- drawers
+- overlays
+
+Use calmer surfaces for:
+
+- editor
+- logs
+- code
+- long-form content
+
+==================================================
+5. DEPTH + EDGE LANGUAGE
+==================================================
+
+Introduce a clear depth hierarchy.
+
+Use:
+
+- subtle inner/outer edge treatment
+- layered shadows
+- controlled highlights
+- surface separation
+- background depth
+- elevated floating elements
+
+Avoid generic “glassmorphism everywhere”.
+
+The design should feel like a sophisticated instrument/observatory console rather than a generic AI SaaS dashboard.
+
+==================================================
+6. TRANSFORM CORE COMPONENTS
+==================================================
+
+Do not stop at the global shell.
+
+Actually redesign the visual treatment of:
+
+A. Sidebar
+B. Top/header navigation
+C. Chat area
+D. Chat composer
+E. Mode selector
+F. Model selector
+G. Buttons
+H. Inputs
+I. Dropdowns
+J. Tabs
+K. Cards
+L. Status badges
+M. Notifications
+N. Dialogs
+O. Tool/Ruflo activity
+P. Agent surfaces
+Q. Repository/file explorer
+R. Code/editor surfaces
+S. Control Center
+T. Empty states
+U. Loading states
+V. Error states
+W. Success states
+
+All components must belong to the SAME material system.
+
+==================================================
+7. CONTROLS MUST FEEL PART OF THE SYSTEM
+==================================================
+
+Redesign controls with a consistent visual language:
+
+- primary
+- secondary
+- tertiary
+- destructive
+- ghost
+- selected
+- disabled
+- loading
+- focus
+- hover
+- pressed
+
+Pay special attention to:
+
+- button height
+- corner radius
+- internal spacing
+- icon alignment
+- text hierarchy
+- focus rings
+- pressed feedback
+- disabled contrast
+
+Avoid ordinary generic web-dashboard buttons.
+
+==================================================
+8. TYPOGRAPHY
+==================================================
+
+Establish a stronger typography hierarchy.
+
+Define semantic levels for:
+
+- display
+- page title
+- section title
+- body
+- secondary text
+- metadata
+- labels
+- code
+- telemetry
+
+Typography must communicate hierarchy before decoration.
+
+Do not introduce a random second typography system.
+
+==================================================
+9. MOTION
+==================================================
+
+Use motion as part of the design system rather than isolated animations.
+
+Introduce restrained motion for:
+
+- material transitions
+- menus
+- dialogs
+- panels
+- selection changes
+- hover/press states
+- loading
+- expanding/collapsing regions
+
+Motion must remain:
+
+- fast
+- controlled
+- purposeful
+- non-distracting
+
+Respect:
+
+prefers-reduced-motion
+
+When reduced motion is enabled, provide an appropriate static/fade alternative.
+
+==================================================
+10. RESPONSIVE DESIGN
+==================================================
+
+The material system must work at:
+
+- 1440px+
+- 1024px
+- 768px
+- 390px
+- 360px
+
+Do not simply shrink desktop.
+
+Re-evaluate:
+
+- navigation
+- material layering
+- panel widths
+- menus
+- composer
+- dialogs
+- touch targets
+- spacing
+- safe areas
+
+on mobile.
+
+==================================================
+11. ACCESSIBILITY
+==================================================
+
+Preserve/improve:
+
+- keyboard navigation
+- visible focus
+- contrast
+- readable text
+- semantic controls
+- reduced motion
+- reduced transparency
+- touch target sizing
+
+Provide a reduced-transparency fallback where heavy translucency would reduce readability.
+
+==================================================
+12. PERFORMANCE
+==================================================
+
+Do NOT blindly add backdrop-filter everywhere.
+
+Audit:
+
+- backdrop-filter count
+- large blurred regions
+- expensive shadows
+- excessive animations
+- unnecessary repaint-heavy effects
+
+Use solid/near-opaque fallback surfaces where appropriate.
+
+Do not make unsupported performance claims.
+
+==================================================
+13. PRESERVE PRODUCT FUNCTIONALITY
+==================================================
+
+ABSOLUTELY DO NOT change:
+
+- backend APIs
+- authentication
+- persistence
+- project switching
+- chat functionality
+- Normal Agent behavior
+- Ruflo behavior
+- approval flows
+- provider logic
+- Antigravity behavior
+- repository behavior
+- editor functionality
+- tool execution
+- permissions
+- audit logic
+
+No fake capabilities.
+No fake telemetry.
+No fake agents.
+No fake tool traces.
+
+This is a frontend visual transformation.
+
+==================================================
+14. DEPENDENCY DISCIPLINE
+==================================================
+
+Do NOT install:
+
+- Tailwind
+- shadcn
+- another design system framework
+- another component framework
+
+Reuse the existing stack.
+
+Use the iOS27 repository as DESIGN REFERENCE / PRINCIPLE SOURCE.
+
+Do not blindly copy its implementation architecture.
+
+==================================================
+15. BEFORE / AFTER PROOF IS REQUIRED
+==================================================
+
+This time visual proof is mandatory.
+
+Capture representative BEFORE screenshots before major implementation changes.
+
+Then capture matching AFTER screenshots using the same:
+
+- viewport
+- route
+- state
+- content
+
+At minimum:
+
+1. Main workspace
+2. Sidebar + chat
+3. Composer + controls
+4. Agent/Ruflo surface
+5. Repository/editor
+6. Control Center
+7. Mobile 390px
+
+The purpose is to prove that a real visual transformation occurred.
+
+If screenshots cannot be captured, explicitly report:
+
+NOT VERIFIED
+
+Do NOT claim visual transformation based only on CSS changes.
+
+==================================================
+16. DO NOT STOP AFTER TOKEN CHANGES
+==================================================
+
+After implementing tokens, visually inspect the actual application again.
+
+Ask:
+
+“Would a user immediately notice that the design system changed?”
+
+If the answer is NO:
+
+continue implementation.
+
+Do not finish merely because:
+
+- typecheck passes
+- build passes
+- CSS variables exist
+- documentation exists
+
+The acceptance criterion is REAL VISUAL TRANSFORMATION.
+
+==================================================
+17. VALIDATION
+==================================================
+
+Run:
+
+- frontend typecheck
+- production build
+- existing relevant smoke tests
+- git diff --check
+- application restart
+- responsive inspection
+- functional regression
+
+Verify representative existing workflows still operate.
+
+==================================================
+18. UPDATE DOCUMENTATION
+==================================================
+
+Update:
+
+docs/PREMIUM_UI_UX_IMPLEMENTATION.md
+
+Document:
+
+- iOS27 principles actually adopted
+- what changed visually
+- important token/material architecture
+- components transformed
+- responsive changes
+- accessibility changes
+- motion changes
+- performance considerations
+- BEFORE/AFTER screenshot evidence
+- validation results
+- remaining limitations
+
+Do not claim anything that was not actually verified.
+
+==================================================
+19. STRICT COMPLETION CRITERIA
+==================================================
+
+Only consider this implementation complete if:
+
+[ ] iOS27-inspired material hierarchy is actually visible
+[ ] depth/elevation system is visibly different
+[ ] core controls visibly changed
+[ ] sidebar/navigation visibly changed
+[ ] chat/composer visibly changed
+[ ] menus/dialogs visibly changed
+[ ] Agent/Ruflo surfaces use the new system
+[ ] repository/editor surfaces use the new system
+[ ] Control Center uses the new system
+[ ] mobile UI reflects the new design language
+[ ] reduced motion works
+[ ] reduced transparency/fallback works
+[ ] functionality remains intact
+[ ] BEFORE/AFTER evidence exists
+[ ] screenshots show a meaningful visual difference
+
+If several of these are not true, continue working instead of declaring completion.
+
+==================================================
+20. FINAL RESPONSE
+==================================================
+
+Return a concise evidence report:
+
+IMPLEMENTATION STATUS:
+PASS / PARTIAL / BLOCKED
+
+VISUAL TRANSFORMATION:
+- what visibly changed
+
+iOS27 PRINCIPLES ADOPTED:
+- ...
+
+COMPONENTS TRANSFORMED:
+- ...
+
+BEFORE/AFTER EVIDENCE:
+- screenshots and viewport sizes
+
+FUNCTIONAL REGRESSION:
+PASS / FAIL / NOT VERIFIED
+
+ACCESSIBILITY:
+PASS / PARTIAL / NOT VERIFIED
+
+RESPONSIVE:
+PASS / PARTIAL / NOT VERIFIED
+
+PERFORMANCE:
+PASS / PARTIAL / NOT VERIFIED
+
+FILES CHANGED:
+- ...
+
+REMAINING GAPS:
+- ...
+
+Do NOT claim “premium”, “complete”, or “fully transformed” unless the screenshots and actual UI support that conclusion.
+
+DO NOT commit or push Git changes.

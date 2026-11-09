@@ -1,0 +1,45 @@
+Sahi assessment hai — #1 ko dobara touch nahi karna, sirf #2 aur #3 pe focused prompt banata hoon.
+
+🎯 **P0 REMAINING — MEMORY CAUSAL LINKAGE + UI HONESTY AUDIT**
+
+**Meta-rule:** No implicit knowledge assumed. Do NOT re-verify or redo #1 (durable tool-invocation audit log) — this is already confirmed complete with 900/900 lifecycle rows in the durable DB table. Do NOT activate, wire, or expand the swarm/mailbox/blackboard/consensus infrastructure — it remains intentionally deferred; the sequential `Planner → Coder → Reviewer → Validator (→ bounded Fixer)` pipeline is the deliberate, current product architecture.
+
+---
+
+**PART A — MEMORY RETRIEVAL → DECISION CAUSAL LINKAGE**
+
+**Current gap:** 14 memory facts are marked "used" (non-null `last_used_at`), proving retrieval happened, but no persisted record links a specific retrieved fact to a specific planner decision, proposal change, or agent output. This means memory's actual *influence* on behavior remains unproven.
+
+1. Find the exact code where memory facts are retrieved and where they're passed into the planner/Coder's prompt or decision logic
+2. Add a persisted link: when a memory fact is retrieved and included in a session's context, record (in the existing session/activity persistence, not a new table if avoidable) which fact ID(s) were retrieved, at which stage, and correlate it with the resulting decision/output produced in that same stage
+3. This is a logging addition, not new retrieval logic — don't change what memory does, only make its use traceable after the fact
+4. Verify: trigger one minimal live session (reuse the cheapest possible task, be mindful of Gemini quota) where a stored memory fact is genuinely relevant and likely to be retrieved; confirm the new persisted record shows the fact ID linked to the specific decision/output in that session
+5. If quota doesn't allow a new live run, verify structurally (code inspection + a non-live test with a mocked retrieval) and mark live confirmation as `NOT VERIFIED — pending next available live test`, don't force a live call just for this
+
+---
+
+**PART B — UI HONESTY: SEQUENTIAL PIPELINE VS OPTIONAL/DEFERRED CAPABILITIES**
+
+**Current gap:** The UI (agent roster, "Swarm assignments," task graph, etc.) may visually imply that all 9 roster agents and swarm coordination are active/automatic, when the actual live pipeline only ever runs Planner, Coder, Reviewer, Validator, and (conditionally) Fixer — sequentially, not as a swarm.
+
+1. Inspect the current Control Center / Ruflo live-session UI (roster display, "Swarm assignments" section, any "N agents" counters) — determine exactly what it currently communicates to the user about which agents are active vs idle vs not part of this run at all
+2. Fix any place where the UI implies automatic swarm/parallel execution that doesn't actually happen: 
+   - Agents that are part of the real sequential pipeline (Planner, Coder, Reviewer, Validator, Fixer) should show accurate real-time state (Idle → Active → Complete, as already fixed in prior work)
+   - Agents that are NOT part of the current pipeline (Test Generator, Documentation, Git Intelligence, Browser) should be clearly labeled as **optional/manual capabilities**, reachable via their own explicit action if the UI exposes that route at all — not shown as if they participate in every run
+   - Any "Swarm" terminology/section that implies live multi-agent coordination should be relabeled or removed if the swarm engine is genuinely not invoked by the current architecture — don't leave a UI element implying a capability that's deliberately deferred
+3. This is a labeling/display fix only — no change to what actually executes
+
+---
+
+**RULES:** No git commit/push. No swarm/parallel-DAG activation. No changes to the sequential pipeline's actual execution logic — Part A is logging-only, Part B is UI-labeling-only. Minimize new live Gemini calls — at most one, only if needed for Part A.
+
+**FINAL RESPONSE FORMAT:**
+```
+🔗 PART A — MEMORY CAUSAL LINKAGE: <what was added, live or structural verification, evidence>
+🎨 PART B — UI HONESTY AUDIT: <what was found misleading, what was fixed/relabeled>
+🧪 LIVE VERIFICATION (if run): <result>
+🔄 REGRESSION (fresh): <exact counts>
+📁 FILES CHANGED:
+🎯 STATUS: <COMPLETE / PARTIAL + exact reason per part>
+```
+Only verified facts, real evidence for each part independently.

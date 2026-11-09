@@ -1,0 +1,13 @@
+<svg width="180" height="180" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="pix-mark" x1="22" y1="18" x2="158" y2="162" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#D4D4D7"/>
+    </linearGradient>
+  </defs>
+  <rect width="180" height="180" rx="42" fill="#09090B"/>
+  <circle cx="90" cy="90" r="57" fill="url(#pix-mark)"/>
+  <circle cx="90" cy="90" r="37" fill="#09090B"/>
+  <path d="M90 53L106 83L137 66C143 77 146 88 145 100L110 100L127 130C117 137 105 143 92 145L92 109L61 126C54 115 50 103 50 90L86 90L69 59C75 56 82 54 90 53Z" fill="url(#pix-mark)"/>
+  <circle cx="90" cy="90" r="8" fill="#09090B"/>
+</svg>

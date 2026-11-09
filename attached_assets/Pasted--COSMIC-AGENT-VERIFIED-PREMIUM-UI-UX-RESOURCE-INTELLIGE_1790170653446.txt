@@ -1,0 +1,1261 @@
+🌌 COSMIC AGENT — VERIFIED PREMIUM UI/UX RESOURCE INTELLIGENCE + IMPLEMENTATION
+
+SINGLE SELF-CONTAINED EXECUTION
+
+You are working directly inside the existing Cosmic Agent repository.
+
+This is NOT a planning-only task and NOT a simple token-tuning task.
+
+Your responsibility is to:
+
+1. inspect the real repository,
+2. understand the existing UI architecture,
+3. verify the external design resources listed below,
+4. determine which resources are genuinely useful,
+5. extract the best ideas/tokens/material techniques,
+6. adapt them to the EXISTING Cosmic Agent architecture,
+7. implement the premium UI/UX improvements,
+8. preserve all existing functionality,
+9. verify the result with real evidence,
+10. document exactly what was changed and what was not verified.
+
+Do not wait for another planning prompt.
+
+Do not ask me to create a separate masterplan.
+
+Create the plan yourself from the actual repository and execute it.
+
+==================================================
+
+1. NON-NEGOTIABLE ARCHITECTURE RULE
+   ==================================================
+
+The existing Cosmic Agent frontend is based on vanilla CSS/custom CSS properties.
+
+The existing architecture is authoritative.
+
+DO NOT migrate the project to:
+
+- Tailwind
+- shadcn/Tailwind
+- another CSS framework
+- another component framework
+- another design system
+- another editor
+- another animation stack
+- another icon stack
+
+unless the repository inspection proves that such a change is already part of the existing architecture.
+
+The goal is to improve the existing system, not replace it.
+
+Preserve the existing CSS custom-property architecture.
+
+==================================================
+2. FIRST — AUDIT THE ACTUAL REPOSITORY
+
+Before making UI changes, inspect the actual repository.
+
+Identify:
+
+- frontend framework
+- entry points
+- routing
+- global CSS
+- CSS custom properties
+- design tokens
+- existing glass/material system
+- component hierarchy
+- reusable controls
+- typography
+- icon library
+- motion/animation system
+- responsive breakpoints
+- dialogs
+- popovers
+- forms
+- navigation
+- sidebar
+- Chat
+- Normal Agent
+- Ruflo
+- Antigravity
+- activity/tool UI
+- file explorer
+- editor
+- settings
+- project switching
+- loading states
+- empty states
+- error states
+- success states
+
+Search for:
+
+- hardcoded colors
+- duplicate token values
+- arbitrary spacing
+- arbitrary radius values
+- inconsistent shadows
+- duplicate glass styles
+- inconsistent button styles
+- inconsistent icon sizes
+- inconsistent typography
+- inconsistent transitions
+- mobile overflow
+- accessibility gaps
+
+Do not assume the current implementation from documentation.
+
+Trust actual source code.
+
+==================================================
+3. BASELINE BEFORE MODIFICATION
+
+Before modifying the UI, run the relevant available checks:
+
+- frontend typecheck
+- existing tests
+- build
+- lint
+- application startup
+- browser/runtime verification where available
+
+Record the baseline.
+
+If something fails before your changes:
+
+- record it
+- do not attribute it to your UI work
+- do not hide it
+
+If a verification tool is unavailable, record:
+
+NOT VERIFIED — TOOLING UNAVAILABLE
+
+==================================================
+4. VERIFIED EXTERNAL DESIGN RESOURCE POLICY
+
+The following resources have been independently checked as real resources.
+
+However:
+
+REAL ≠ AUTOMATICALLY APPROPRIATE.
+
+You must inspect each resource and decide whether it is:
+
+A. DIRECTLY USABLE
+B. REFERENCE ONLY
+C. NOT RELEVANT
+D. NOT VERIFIED
+
+Never blindly install a resource because it appears in this prompt.
+
+==================================================
+5. PRIMARY RESOURCE — OPENGLASS UI
+
+Repository:
+
+https://github.com/moekoelueker/open-glass-ui
+
+Live/demo reference:
+
+https://moelueker.com/liquid-glass
+
+Verified characteristics:
+
+- open-source
+- MIT licensed
+- CSS-first glass materials
+- 40 accessible components
+- zero runtime dependencies in the published package
+- React/web oriented
+- reduced-motion support
+- reduced-transparency support
+- accessibility-conscious material system
+- multiple glass/material concepts
+
+Reference evidence:
+
+https://github.com/moekoelueker/open-glass-ui
+
+USE THIS AS A PRIMARY GLASS-MATERIAL REFERENCE.
+
+Do NOT automatically install it.
+
+First compare it with the existing Cosmic Agent glass system.
+
+Inspect:
+
+- blur strategy
+- opacity
+- borders
+- highlights
+- shadows
+- elevation
+- material tiers
+- readability
+- reduced transparency
+- reduced motion
+- component state treatment
+
+Compare against the existing tokens, such as:
+
+- --glass-base
+- --glass-card
+- --glass-elevated
+- --glass-modal
+- --surface
+- --shadow-card
+
+If Cosmic Agent's existing implementation is already better or more appropriate, keep it.
+
+If OpenGlass techniques are better, adapt the useful techniques/tokens into the existing CSS system.
+
+Prefer porting concepts/tokens over introducing a dependency unless direct integration provides a concrete advantage.
+
+==================================================
+6. PRIMARY DESIGN-SYSTEM REFERENCE — BETTER DESIGN
+
+Repository:
+
+https://github.com/marvkr/better-design
+
+Website/registry:
+
+https://better-design.com
+
+Verified characteristics include:
+
+- design-system intelligence
+- semantic CSS tokens
+- component patterns
+- UI principles
+- accessibility guidance
+- motion language
+- icon direction
+- multiple brand-grade design-system themes
+
+IMPORTANT:
+
+Better Design is designed around shadcn/Tailwind-oriented workflows.
+
+COSMIC AGENT IS NOT TO BE MIGRATED TO TAILWIND.
+
+DO NOT:
+
+- run the shadcn installer
+- install Tailwind
+- replace existing CSS
+- replace the component architecture
+- install a second design system
+
+Instead:
+
+INSPECT Better Design's token definitions and design principles.
+
+Extract useful concepts such as:
+
+- color hierarchy
+- semantic surfaces
+- spacing
+- radius
+- elevation
+- typography hierarchy
+- motion timing
+- focus treatment
+- component states
+- accessibility rules
+
+Then map the useful values/concepts onto Cosmic Agent's EXISTING CSS custom-property system.
+
+Do not blindly copy an entire theme.
+
+==================================================
+7. BETTER DESIGN THEME SELECTION
+
+Do NOT assume Linear, Vercel, Apple, Stripe, Notion, or any other theme is automatically correct.
+
+Inspect the available themes.
+
+Select only 1–2 references that genuinely fit Cosmic Agent's existing:
+
+- dark visual language
+- glass materials
+- technical AI workspace
+- cosmic depth
+- existing accent palette
+- readability requirements
+
+Explain WHY those themes were selected.
+
+Do not reproduce their branding.
+
+Use their design principles/tokens as research material.
+
+Cosmic Agent must remain visually distinct.
+
+==================================================
+8. IOS27 DESIGN SYSTEM — SECONDARY MATERIAL REFERENCE
+
+Verified repository:
+
+https://github.com/seunghan91/ios27-design-system
+
+This is an independent web implementation/reference of iOS 27-style Liquid Glass concepts.
+
+Use it as REFERENCE ONLY unless direct integration is explicitly justified.
+
+Inspect its:
+
+- color tokens
+- material tokens
+- transparency concepts
+- edge treatment
+- specular/highlight treatment
+- spacing
+- radius
+- motion
+- accessibility
+- reduced-transparency behavior
+- component state philosophy
+
+Particularly study the principle:
+
+GLASS SHOULD BE READABLE AND HIERARCHICAL, NOT JUST TRANSPARENT.
+
+Do not copy Apple's branding, assets, proprietary files, or visual identity.
+
+Do not install the package merely because it exists.
+
+Adapt principles into Cosmic Agent's own identity.
+
+==================================================
+9. GLINUI — REFERENCE ONLY
+
+Verified:
+
+https://github.com/glincker/glinui
+
+GlinUI is a real glass UI library, but it is based on:
+
+- React
+- Radix UI
+- Tailwind CSS
+
+Therefore:
+
+DO NOT MIGRATE COSMIC AGENT TO GLINUI'S STACK.
+
+Use it only to inspect:
+
+- glass elevation concepts
+- semantic surface variants
+- token naming ideas
+- motion ideas
+- component state patterns
+
+If those ideas are useful, adapt them to the existing vanilla CSS architecture.
+
+==================================================
+10. GLASSCN — REFERENCE ONLY
+
+Verified:
+
+https://github.com/kostyniuk/glasscn-components
+
+It is a glassmorphism component system built around shadcn/ui.
+
+DO NOT INSTALL ITS shadcn/Tailwind pipeline.
+
+Use only as a visual/reference source for:
+
+- glass variants
+- component hierarchy
+- control states
+- code surfaces
+- glass input/card/dialog patterns
+
+==================================================
+11. PINE DESIGN SYSTEM — REFERENCE
+
+The verified repository is:
+
+https://github.com/Kajabi/pine
+
+Pine provides:
+
+- design tokens
+- CSS custom properties
+- web components
+- accessibility-oriented patterns
+
+Inspect it for:
+
+- semantic token architecture
+- spacing
+- component state
+- accessibility
+- CSS variable organization
+
+Do not introduce Pine as a second component framework.
+
+Use its strongest ideas as reference material.
+
+==================================================
+12. MOTION — PRIMARY MOTION REFERENCE
+
+Verified current Motion documentation:
+
+https://motion.dev/
+
+Motion for React currently uses:
+
+motion/react
+
+Use Motion as a REFERENCE FIRST.
+
+Inspect:
+
+- spring behavior
+- hover/tap interaction
+- layout animation
+- enter/exit transitions
+- gesture patterns
+- reduced-motion handling
+- performance guidance
+
+Use CSS transitions where CSS is sufficient.
+
+If the existing Cosmic Agent motion system can achieve the desired result, DO NOT add Motion.
+
+If Motion genuinely solves a required interaction that CSS cannot reasonably provide:
+
+- justify the dependency
+- use it selectively
+- avoid wrapping the entire application in motion components
+- respect reduced motion
+- document the dependency
+
+Do not add Motion merely because it is popular.
+
+==================================================
+13. REACT-SPRING — SECONDARY MOTION REFERENCE
+
+Verified:
+
+https://github.com/pmndrs/react-spring
+
+Use only as a secondary reference for spring-physics concepts.
+
+Do NOT add both Motion and react-spring.
+
+There must be ONE coherent motion system.
+
+If the existing system is sufficient, keep it.
+
+==================================================
+14. LUCIDE — ICON REFERENCE
+
+Verified:
+
+https://github.com/lucide-icons/lucide
+
+If Cosmic Agent already uses Lucide consistently:
+
+KEEP IT.
+
+Do not replace the entire icon system.
+
+Inspect for:
+
+- inconsistent icon families
+- inconsistent sizes
+- inconsistent stroke weights
+- inconsistent alignment
+
+If standardization is necessary, prefer Lucide as the single coherent icon family.
+
+Do not mix:
+
+Lucide + Phosphor + Tabler + Heroicons
+
+unless there is an exceptional, documented reason.
+
+==================================================
+15. STYLE DICTIONARY — TOKEN ARCHITECTURE REFERENCE
+
+Verified:
+
+https://github.com/style-dictionary/style-dictionary
+
+Use it as a conceptual reference for:
+
+- token hierarchy
+- semantic naming
+- token organization
+- cross-platform thinking
+
+DO NOT install it unless the existing repository genuinely needs a token build pipeline.
+
+The immediate goal is NOT to introduce another build system.
+
+Cosmic Agent's existing CSS custom properties remain authoritative.
+
+==================================================
+16. AWESOME DESIGN SYSTEMS — RESEARCH INDEX ONLY
+
+Verified examples:
+
+https://github.com/alexpate/awesome-design-systems
+
+and
+
+https://github.com/klaufel/awesome-design-systems
+
+These are curated design-system indexes.
+
+DO NOT install them.
+
+Use them only to discover additional high-quality design-system principles if needed.
+
+Do not waste implementation time browsing dozens of unrelated systems.
+
+Only investigate something further if it solves a real Cosmic Agent UI problem.
+
+==================================================
+17. OPENDESIGN — RESEARCH ONLY
+
+Verified:
+
+https://github.com/nexu-io/open-design
+
+OpenDesign is an active agentic design workspace/tooling project.
+
+It is NOT a drop-in UI component library for Cosmic Agent.
+
+Use only for:
+
+- design workflow ideas
+- agent-assisted design concepts
+- visual QA concepts
+- design iteration ideas
+
+Do not introduce it as a frontend dependency.
+
+==================================================
+18. UNVERIFIED RESOURCE RULE
+
+The following candidate was NOT independently confirmed during this research pass:
+
+https://github.com/Z1Code/glass-refraction
+
+Therefore:
+
+DO NOT claim it exists.
+
+If you choose to investigate it:
+
+1. verify the repository
+2. inspect its actual contents
+3. inspect license
+4. inspect compatibility
+5. decide whether it adds genuine value
+
+If verification fails:
+
+report:
+
+NOT FOUND / COULD NOT VERIFY
+
+and move on.
+
+Do not waste substantial quota repeatedly searching for an unverified resource.
+
+==================================================
+19. RESOURCE PRIORITY
+
+Prioritize research in this order:
+
+TIER 1 — HIGH VALUE
+
+1. OpenGlass UI
+2. Better Design
+3. Existing Cosmic Agent design system
+
+TIER 2 — TARGETED REFERENCE
+
+4. iOS27 Design System
+5. Motion
+6. Lucide
+7. Pine
+
+TIER 3 — OPTIONAL REFERENCE
+
+8. GlinUI
+9. glasscn-components
+10. react-spring
+11. Style Dictionary
+
+TIER 4 — RESEARCH INDEX / WORKFLOW
+
+12. Awesome Design Systems
+13. OpenDesign
+
+UNVERIFIED:
+
+14. glass-refraction
+
+Do NOT use more resources merely to make the implementation look sophisticated.
+
+The goal is the BEST coherent result, not the largest number of libraries.
+
+==================================================
+20. CREATE A RESOURCE DECISION MATRIX
+
+Before implementation, create a short internal matrix:
+
+RESOURCE | VERIFIED | ROLE | DIRECT USE? | REASON
+
+For example:
+
+OpenGlass UI | YES | glass reference | maybe | architecture fit
+Better Design | YES | token/design reference | reference | Tailwind-oriented
+GlinUI | YES | glass reference | no direct | Tailwind/Radix
+Motion | YES | motion reference | conditional | only if needed
+Lucide | YES | icon system | existing/preferred | consistency
+glass-refraction | UNKNOWN | refraction | no | not verified
+
+Do not install anything merely because it appears in this matrix.
+
+==================================================
+21. DESIGN TOKEN IMPLEMENTATION
+
+Using the verified research, refine the EXISTING Cosmic Agent tokens.
+
+Cover:
+
+COLORS
+
+- background
+- elevated background
+- surface
+- glass
+- overlay
+- primary text
+- secondary text
+- muted text
+- border
+- focus
+- selected
+- disabled
+- success
+- warning
+- error
+- accent
+
+MATERIALS
+
+- solid
+- subtle glass
+- standard glass
+- elevated glass
+- modal/overlay
+
+SPACING
+
+- xs
+- sm
+- md
+- lg
+- xl
+- 2xl
+- section spacing
+
+RADIUS
+
+- control
+- card
+- panel
+- dialog
+- pill
+
+ELEVATION
+
+- low
+- medium
+- high
+- modal
+
+MOTION
+
+- fast
+- normal
+- slow
+- emphasis
+- enter
+- exit
+- press
+- hover
+
+TYPOGRAPHY
+
+- display
+- heading
+- body
+- label
+- caption
+- code
+- numeric
+
+Use semantic tokens.
+
+Do not create unnecessary token proliferation.
+
+==================================================
+22. GLASS MATERIAL SYSTEM
+
+Glass must communicate hierarchy.
+
+Implement selective material tiers.
+
+Do NOT make every component glass.
+
+For every glass layer consider:
+
+- readability
+- contrast
+- backdrop complexity
+- opacity
+- blur
+- border
+- shadow
+- elevation
+- mobile performance
+- fallback
+- reduced transparency
+
+Avoid:
+
+- giant global blur
+- expensive SVG refraction everywhere
+- WebGL glass everywhere
+- multiple nested translucent layers
+- unreadable text over glass
+
+Reserve advanced effects for focal surfaces.
+
+==================================================
+23. FULL UI IMPLEMENTATION
+
+This task is NOT limited to token changes.
+
+After the token/material research, implement the actual UI improvements where the audit shows they are needed.
+
+Cover:
+
+Controls
+
+- buttons
+- icon buttons
+- inputs
+- textareas
+- selects
+- toggles
+- switches
+- tabs
+- segmented controls
+- tooltips
+- dialogs
+- popovers
+
+Core shell
+
+- top navigation
+- sidebar
+- project navigation
+- cards
+- panels
+- toolbars
+- workspace
+
+Chat
+
+- message hierarchy
+- composer
+- attachments
+- loading
+- streaming presentation
+- errors
+- empty states
+- code blocks
+- mobile layout
+
+Agent modes
+
+- Chat
+- Normal Agent
+- Ruflo
+- Antigravity
+
+Only show capabilities actually supported by the application.
+
+Ruflo
+
+Improve activity/log/tool presentation without modifying Ruflo backend behavior.
+
+Antigravity
+
+If real UI/data exists, improve it.
+
+If it does not exist:
+
+DO NOT INVENT IT.
+
+Never fabricate:
+
+- traces
+- tool calls
+- internal reasoning
+- hidden chain-of-thought
+- execution states
+
+File Explorer / Editor
+
+Improve hierarchy, active states, tabs, code surfaces and responsive behavior while preserving the existing editor.
+
+==================================================
+24. MOTION
+
+Create one coherent motion language.
+
+Prefer:
+
+CSS for simple states.
+
+Use Motion only for interactions where it provides genuine value.
+
+Use motion for:
+
+- meaningful state changes
+- modal transitions
+- popovers
+- selected states
+- layout transitions
+- expandable sections
+- subtle feedback
+
+Avoid:
+
+- animation everywhere
+- excessive bouncing
+- long delays
+- decorative motion
+- expensive list animations
+
+Respect:
+
+prefers-reduced-motion
+
+If reduced motion is already implemented, preserve it.
+
+==================================================
+25. RESPONSIVE VERIFICATION
+
+Test where tooling permits:
+
+- 360px
+- 390px
+- 768px
+- desktop
+
+Inspect:
+
+- navigation
+- sidebar
+- composer
+- buttons
+- dialogs
+- popovers
+- editor
+- logs
+- Ruflo
+- Antigravity
+- long text
+- tables
+- horizontal overflow
+
+Do not simply shrink desktop.
+
+==================================================
+26. ACCESSIBILITY
+
+Verify:
+
+- contrast
+- focus-visible
+- keyboard navigation
+- semantic controls
+- labels
+- dialogs
+- popovers
+- touch targets
+- error/success differentiation
+- disabled states
+- reduced motion
+- reduced transparency where relevant
+
+Do not communicate important states through color alone.
+
+==================================================
+27. PERFORMANCE
+
+Audit:
+
+- backdrop-filter
+- blur
+- shadows
+- gradients
+- SVG filters
+- animated backgrounds
+- repeated glass
+- large lists
+- expensive motion
+
+Simplify expensive effects where necessary.
+
+Premium appearance must not create obviously poor performance.
+
+==================================================
+28. DEPENDENCY RULE
+
+Before installing ANY dependency:
+
+1. inspect existing package.json
+2. confirm the functionality does not already exist
+3. explain why the dependency is necessary
+4. check compatibility
+5. assess bundle/runtime impact
+6. prefer existing architecture when possible
+
+Do not install:
+
+- Tailwind
+- shadcn pipeline
+- multiple animation libraries
+- multiple icon libraries
+- second design systems
+- second editors
+
+unless the actual repository proves such a dependency is already part of the architecture.
+
+==================================================
+29. NO BRAND CLONING
+
+Do not turn Cosmic Agent into:
+
+- Apple
+- Linear
+- Vercel
+- Stripe
+- Notion
+- Gemini
+- Claude
+- ChatGPT
+- Perplexity
+
+Use them only as design research references.
+
+Final identity must remain:
+
+COSMIC AGENT
+
+with its own:
+
+- cosmic depth
+- technical workspace feel
+- AI-native identity
+- glass/material hierarchy
+- accent language
+- typography
+- interaction language
+
+==================================================
+30. BEFORE / AFTER VISUAL QA
+
+If browser/screenshot tooling is available:
+
+capture actual before/after screenshots at:
+
+- 360px
+- 390px
+- 768px
+- desktop
+
+Inspect them.
+
+Compare:
+
+- hierarchy
+- spacing
+- glass readability
+- controls
+- typography
+- navigation
+- chat
+- responsive behavior
+
+If screenshot tooling is NOT available:
+
+DO NOT claim screenshots were captured.
+
+Report:
+
+NOT VERIFIED — SCREENSHOT TOOLING UNAVAILABLE
+
+==================================================
+31. FUNCTIONAL REGRESSION
+
+After UI changes, verify:
+
+- startup
+- authentication
+- Chat
+- conversation persistence
+- refresh persistence
+- project switching
+- Normal Agent
+- Ruflo
+- Antigravity where implemented
+- file explorer
+- editor
+- settings
+- navigation
+- dialogs
+- forms
+- loading
+- errors
+- success states
+
+UI changes must not alter backend behavior.
+
+==================================================
+32. DOCUMENTATION
+
+Create/update:
+
+docs/PREMIUM_UI_UX_IMPLEMENTATION.md
+
+Include:
+
+- repository audit
+- baseline
+- verified resources
+- resource decision matrix
+- selected Better Design theme(s)
+- extracted token concepts
+- glass changes
+- component changes
+- motion changes
+- typography
+- icons
+- responsive work
+- accessibility
+- performance
+- dependencies
+- screenshots
+- tests
+- regression results
+- known limitations
+- NOT VERIFIED items
+
+Only document things actually performed.
+
+==================================================
+33. NO GIT OPERATIONS
+
+Do not:
+
+- commit
+- push
+- create PR
+- rewrite history
+
+Leave the working tree for review.
+
+==================================================
+34. STRICT EVIDENCE RULE
+
+Never claim something was verified unless it was actually verified.
+
+Allowed states:
+
+PASS
+FAIL
+NOT VERIFIED
+BLOCKED
+NOT FOUND / COULD NOT VERIFY
+
+Do not convert:
+
+“looks correct”
+
+into:
+
+“fully verified”.
+
+Do not fabricate screenshots.
+
+Do not fabricate tests.
+
+Do not fabricate resource existence.
+
+Do not fabricate bundle measurements.
+
+==================================================
+35. FINAL REPORT
+
+Return exactly:
+
+🔍 RESOURCE VERIFICATION
+
+- verified resources
+- unverified resources
+- resource decision matrix summary
+
+🎨 DESIGN SYSTEM
+
+- actual token/design changes
+
+🎨 MATERIAL / GLASS
+
+- actual glass changes
+- OpenGlass influence
+
+🎨 BETTER DESIGN
+
+- selected theme(s)
+- tokens/principles extracted
+- how they were mapped to Cosmic Agent
+
+✨ MOTION
+
+- actual motion changes
+- whether Motion/react-spring was added
+
+🔘 CONTROLS
+
+- actual changes
+
+🧭 NAVIGATION / CORE SURFACES
+
+- actual changes
+
+💬 CHAT
+
+- actual changes
+
+🛠️ RUFLO / ACTIVITY
+
+- actual changes
+
+🚀 ANTIGRAVITY
+
+- actual changes or NOT PRESENT / NOT VERIFIED
+
+📁 FILE EXPLORER / EDITOR
+
+- actual changes
+
+🔤 TYPOGRAPHY
+
+- actual changes
+
+🔣 ICONS
+
+- actual changes
+
+📱 RESPONSIVE
+
+- exact viewports tested
+- PASS / NOT VERIFIED
+
+♿ ACCESSIBILITY
+
+- actual checks
+
+⚡ PERFORMANCE
+
+- actual checks
+
+📸 VISUAL QA
+
+- actual screenshots if available
+- otherwise NOT VERIFIED
+
+🧪 TESTS
+
+- exact commands/results
+
+🏗️ BUILD / TYPECHECK
+
+- exact result
+
+🔄 FUNCTIONAL REGRESSION
+
+- exact areas tested
+
+📦 DEPENDENCIES
+
+- added
+- removed
+- unchanged
+
+📄 DOCUMENTATION
+
+- files updated
+
+⚠️ NOT VERIFIED
+
+- exact limitations
+
+🎯 STATUS
+Use only:
+
+IMPLEMENTATION + VERIFICATION COMPLETE
+
+or
+
+IMPLEMENTATION COMPLETE — VERIFICATION PARTIAL
+
+or
+
+IMPLEMENTATION PARTIAL — BLOCKED
+
+==================================================
+36. FINAL PRINCIPLE
+
+The goal is NOT:
+
+“Use every cool UI repository.”
+
+The goal is:
+
+RESEARCH WIDELY.
+SELECT NARROWLY.
+IMPLEMENT COHERENTLY.
+VERIFY HONESTLY.
+
+Use the strongest ideas from verified resources while preserving Cosmic Agent's existing architecture and identity.
+
+The final result should feel like a deliberately designed premium AI workspace — not a collection of copied libraries.
+
+Inspect.
+Plan.
+Verify.
+Implement.
+Test.
+Polish.
+Document.
+
+Do not wait for another prompt.

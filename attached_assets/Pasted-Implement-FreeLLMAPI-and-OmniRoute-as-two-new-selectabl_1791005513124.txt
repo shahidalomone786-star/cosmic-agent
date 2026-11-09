@@ -1,0 +1,290 @@
+Implement FreeLLMAPI and OmniRoute as two new selectable AI gateway options in the existing Cosmic Agent model/provider selection system.
+
+IMPORTANT: This is an implementation task. First inspect the existing provider/model architecture and integrate into the current system rather than creating a parallel model-selection system.
+
+GOAL
+
+The existing model selector already has providers such as Gemini and Groq. Add exactly two new provider/gateway options alongside them:
+
+- FreeLLMAPI
+- OmniRoute
+
+The user should be able to select either gateway from the same existing model-selection UI and then select/use models exposed by that gateway.
+
+Do NOT replace Gemini or Groq.
+Do NOT change existing provider behavior.
+Do NOT create a second model selector.
+
+ARCHITECTURE
+
+Treat both as OpenAI-compatible gateway providers.
+
+FreeLLMAPI:
+
+- configurable base URL
+- configurable API key
+- use its OpenAI-compatible "/v1" interface
+- support "/v1/models" discovery where available
+- support "/v1/chat/completions"
+- preserve streaming
+- preserve tool/function calling where supported
+- do not hardcode a large static model list if the gateway can provide "/v1/models"
+- allow "model: "auto"" when the gateway exposes/supports it
+
+OmniRoute:
+
+- configurable base URL
+- configurable API key/authentication according to the actual OmniRoute deployment
+- use its OpenAI-compatible "/v1" interface
+- dynamically discover available models where supported
+- support chat completions and streaming
+- preserve tool/function calling where supported
+- allow explicit provider/model identifiers when OmniRoute requires them
+- do not hardcode hundreds of models into Cosmic Agent
+
+MODEL DISCOVERY
+
+Implement a clean gateway model-discovery layer.
+
+For each gateway:
+
+1. Fetch "/v1/models" using the configured gateway URL and credentials.
+2. Normalize the returned model objects into Cosmic Agent's existing model format.
+3. Cache the catalog appropriately so the selector does not request "/v1/models" on every render/message.
+4. Refresh the catalog on explicit refresh/reload and sensible cache expiry.
+5. Handle unavailable gateway, authentication failure, timeout, malformed response, and empty model list gracefully.
+6. Never expose API keys in UI, logs, telemetry, errors, audit records, or persisted chat messages.
+7. If dynamic discovery is unavailable for a deployment, provide a clearly documented manual model-ID configuration path rather than inventing models.
+
+MODEL SELECTOR UI
+
+Use the EXISTING model/provider selector.
+
+Add:
+
+FreeLLMAPI
+
+- gateway status
+- discovered models
+- model selection
+- configuration entry point if configuration is already supported by the project's provider settings
+
+OmniRoute
+
+- gateway status
+- discovered models
+- model selection
+- configuration entry point if configuration is already supported
+
+Do not redesign the selector.
+Do not introduce another design system.
+Preserve the existing premium UI, Midnight/Sky Glass themes, responsive behavior, accessibility, and current animations.
+
+CONFIGURATION
+
+Inspect the existing provider configuration/secrets architecture first.
+
+Store gateway configuration securely using the project's existing secret/configuration mechanism.
+
+Expected conceptual configuration:
+
+FREELLMAPI_BASE_URL
+FREELLMAPI_API_KEY
+
+OMNIROUTE_BASE_URL
+OMNIROUTE_API_KEY
+
+However, DO NOT blindly add these exact variables if the existing project has a better provider configuration abstraction. Integrate with the existing architecture.
+
+Never put credentials into:
+
+- frontend bundles
+- localStorage unless the existing architecture explicitly and securely supports it
+- chat messages
+- model catalog records
+- audit payloads
+- error messages
+- browser-visible network responses beyond what is strictly required
+
+REQUEST ROUTING
+
+When FreeLLMAPI is selected:
+User request
+→ existing Cosmic Agent provider abstraction
+→ FreeLLMAPI adapter
+→ OpenAI-compatible "/v1/chat/completions"
+→ response/stream back through existing pipeline
+
+When OmniRoute is selected:
+User request
+→ existing Cosmic Agent provider abstraction
+→ OmniRoute adapter
+→ OpenAI-compatible "/v1/chat/completions"
+→ response/stream back through existing pipeline
+
+Do not bypass existing authentication, authorization, cancellation, timeout, audit, conversation persistence, or agent/session infrastructure.
+
+RUFLO
+
+Integrate these providers with Ruflo only through the existing provider abstraction.
+
+Do NOT modify Ruflo governance to make these gateways privileged.
+Do NOT bypass approval.
+Do NOT bypass Reviewer.
+Do NOT bypass bounded inspection.
+Do NOT bypass audit.
+Do NOT change Ruflo's security model.
+
+Ruflo should be able to use a selected FreeLLMAPI or OmniRoute model through the same existing model/provider mechanism if the current architecture supports provider selection for Ruflo.
+
+FAILOVER / ROUTING
+
+Important distinction:
+
+FreeLLMAPI and OmniRoute already perform their own upstream routing/failover.
+
+Cosmic Agent must NOT implement a competing hidden provider-routing system on top of them.
+
+If the selected gateway returns an upstream failure, preserve the gateway's response and existing Cosmic Agent error handling.
+
+Do not silently switch from a user-selected gateway to Gemini/Groq or another provider.
+
+The selected gateway must remain the source of truth for that request.
+
+OBSERVABILITY
+
+Add safe provider metadata to existing telemetry where appropriate:
+
+provider:
+freellmapi | omniroute
+
+gateway model:
+actual selected model ID
+
+Do not persist API keys.
+
+If the gateway exposes routing metadata such as the actual upstream provider/model, expose it only through the existing safe provider/model metadata mechanism and do not invent values.
+
+TESTING
+
+Add focused tests for both integrations:
+
+FreeLLMAPI:
+
+1. provider registration
+2. configuration validation
+3. "/v1/models" discovery
+4. model normalization
+5. non-streaming completion
+6. streaming completion
+7. tool/function calling where supported
+8. authentication failure
+9. gateway unavailable
+10. malformed "/v1/models"
+11. empty model catalog
+12. secret redaction
+
+OmniRoute:
+
+1. provider registration
+2. configuration validation
+3. "/v1/models" discovery
+4. model normalization
+5. non-streaming completion
+6. streaming completion
+7. tool/function calling where supported
+8. authentication failure
+9. gateway unavailable
+10. malformed "/v1/models"
+11. empty model catalog
+12. secret redaction
+
+Integration regression:
+
+- Gemini still works.
+- Groq still works.
+- Existing model selector still works.
+- Existing chat persistence still works.
+- Existing Ruflo behavior still works.
+- Existing Antigravity behavior is untouched.
+- No provider can accidentally receive another provider's credentials.
+- Selecting FreeLLMAPI never silently routes to OmniRoute/Gemini/Groq.
+- Selecting OmniRoute never silently routes to FreeLLMAPI/Gemini/Groq.
+
+LIVE VERIFICATION
+
+If configurable gateway endpoints/credentials are available in the environment, perform real server-side verification.
+
+For each gateway verify:
+
+configure
+→ discover models
+→ select model
+→ send test message
+→ receive response
+→ verify streaming if supported
+→ verify no secret leakage
+
+If credentials/endpoints are unavailable, do NOT fake a successful live test. Report exactly what was blocked and still run deterministic integration tests with mocked OpenAI-compatible responses.
+
+IMPORTANT QUALITY REQUIREMENT
+
+Do not implement this as a superficial provider-registration patch.
+
+Inspect the current provider architecture first and make the integration production-quality:
+
+- proper adapter abstraction
+- dynamic model discovery
+- secure configuration
+- error handling
+- cancellation compatibility
+- streaming compatibility
+- tool-call compatibility
+- tests
+- documentation
+
+Do not duplicate existing OpenAI-compatible code if the project already has a reusable adapter/client. Reuse it where appropriate.
+
+Do not add unnecessary dependencies.
+
+Do not change unrelated UI/backend systems.
+
+Do not introduce Adaptive Task Capacity, Light/Standard/Heavy modes, token escalation, or arbitrary application token ceilings.
+
+VERIFICATION
+
+Run:
+
+- focused FreeLLMAPI tests
+- focused OmniRoute tests
+- full existing provider/model tests
+- full Ruflo suite
+- workspace/API typecheck
+- production build
+- git diff --check
+
+Then perform a final code audit for:
+
+- secret leakage
+- provider cross-routing
+- duplicated architecture
+- hardcoded model lists
+- broken streaming
+- broken tool calls
+- regressions in Gemini/Groq
+- regressions in Ruflo
+- regressions in chat persistence
+
+Report:
+
+1. exact files changed
+2. provider architecture used
+3. model discovery behavior
+4. configuration/secrets behavior
+5. tests and exact results
+6. live verification results
+7. any limitations
+
+Do NOT commit.
+Do NOT push.
+Do NOT claim completion without actual evidence.

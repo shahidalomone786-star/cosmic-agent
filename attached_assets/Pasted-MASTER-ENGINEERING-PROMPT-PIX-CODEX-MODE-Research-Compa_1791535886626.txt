@@ -1,0 +1,399 @@
+MASTER ENGINEERING PROMPT — PIX CODEX MODE
+
+Research, Compatibility Verification, Isolated Proof-of-Concept & Production-Grade Implementation
+
+Act as a Senior Software Architect, AI Agent Runtime Engineer, Security Engineer, and QA Lead working on my existing Pix website and its current GitHub repository inside Replit.
+
+Your task is to evaluate and, only when technically verified, implement a new standalone feature named Codex Mode.
+
+This is a serious engineering task. Do not rush into coding, do not assume compatibility, do not fabricate test results, and do not modify unrelated parts of my application.
+
+---
+
+1. PRIMARY OBJECTIVE
+
+Build a dedicated Codex Mode for Pix using the official OpenAI Codex open-source coding-agent architecture wherever technically and legally feasible, while using my own Google Gemini API key and Gemini models for inference instead of depending on OpenAI GPT inference.
+
+The intended experience should include:
+
+- A professional, Codex-inspired coding-agent interface.
+- A coding workspace with project/file context.
+- Agent-generated code changes.
+- A real terminal/tool execution workflow, with security controls.
+- Multi-step coding tasks.
+- Streaming progress and clear execution status.
+- Code review, validation, and error reporting.
+- Proper cancellation, failure recovery, and session management.
+- Gemini-powered inference through a verified, maintainable integration.
+- Isolation from every existing Pix mode.
+
+The objective is not merely to create a UI that looks like Codex. The underlying agent must genuinely execute coding tasks through a verified runtime.
+
+Do not claim that official Codex supports Gemini directly unless the exact implementation proves it.
+
+---
+
+2. NON-NEGOTIABLE RULE: VERIFY BEFORE IMPLEMENTING
+
+Begin with a read-only inspection and compatibility audit. Do not immediately create the complete feature.
+
+Inspect:
+
+1. The existing Pix repository and its architecture.
+2. The framework, language, package manager, build system, and current application entry points.
+3. Existing agent modes, their routing, state management, backend endpoints, and provider configuration.
+4. Authentication and user/session handling.
+5. Existing secrets management and environment-variable conventions.
+6. Existing terminal, sandbox, filesystem, and tool-execution capabilities.
+7. Current Git state and any existing user modifications.
+8. The exact Codex repository version or commit you intend to use.
+9. Codex's current model-provider architecture and supported inference protocol.
+10. Whether the intended runtime can actually operate with Gemini through its documented API.
+
+Use authoritative sources, especially:
+
+- Official Codex repository: https://github.com/openai/codex
+- Official Gemini OpenAI compatibility documentation: https://ai.google.dev/gemini-api/docs/openai
+- Official Codex App Server documentation: https://developers.openai.com/codex/app-server
+- Official Codex configuration reference: https://developers.openai.com/codex/config-reference
+
+Verify the current state of these sources rather than relying on assumptions or outdated examples.
+
+Critical compatibility concern
+
+Gemini documents an OpenAI-compatible Chat Completions endpoint, while current Codex versions may require the Responses API protocol and may no longer support the legacy Chat Completions wire protocol.
+
+Investigate the exact pinned Codex version and determine whether a supported, reliable integration is possible.
+
+Do not assume that changing "base_url", "model_provider", or "wire_api" is sufficient.
+
+Investigate:
+
+- Supported request and response schemas.
+- Streaming event compatibility.
+- Tool/function calling and multi-step tool execution.
+- Tool-call IDs and continuation requests.
+- Model selection and provider routing.
+- Conversation/session continuity.
+- Cancellation and timeout handling.
+- Error and retry behavior.
+- Usage metadata and token limits.
+- Authentication behavior.
+- Any provider-specific assumptions in the CLI or App Server.
+- Whether MCP or other essential tools work with the selected configuration.
+- License terms for the exact code and components being reused.
+
+Clearly distinguish official documented capabilities from community workarounds, open issues, and your own experimental findings.
+
+---
+
+3. VERIFICATION GATE — DO NOT SKIP
+
+Before production implementation, create an isolated, temporary compatibility proof-of-concept.
+
+Do not connect it to the existing Pix user experience yet.
+
+Test A — Gemini connectivity
+
+Using my Gemini API key from Replit Secrets or environment variables:
+
+- Verify authentication.
+- Send a real request to the intended Gemini model.
+- Verify streaming, if required.
+- Verify tool/function calling.
+- Test invalid-key and API-error handling.
+- Confirm the selected model is actually responding.
+- Never print, log, commit, or expose the API key.
+
+Do not create a fake success response or substitute mocked inference for a real test.
+
+If the key is not configured, request that I add it to Replit Secrets. Do not ask me to paste it into chat, source code, or logs.
+
+Test B — Runtime compatibility
+
+Start the actual selected Codex runtime and verify that it uses Gemini rather than silently falling back to OpenAI.
+
+Inspect the real outbound provider configuration and runtime logs, with credentials redacted.
+
+If a translation adapter is required, prototype it separately. A possible architecture is a local compatibility layer that accepts the protocol expected by the pinned Codex runtime and translates requests, streaming events, and tool calls to Gemini's supported interface.
+
+This is only a hypothesis to investigate, not a predetermined solution.
+
+Any adapter must correctly handle:
+
+- Request and response translation.
+- Streaming event sequencing.
+- Tool/function call creation and completion.
+- Multi-turn tool-call continuation.
+- Errors, timeouts, and cancellation.
+- Unsupported capabilities.
+- Session and request isolation.
+- Authentication without credential leakage.
+
+Do not implement a superficial adapter that simply renames JSON fields.
+
+Test C — Real coding-agent end-to-end task
+
+Run an actual task in a disposable test project:
+
+1. Read a test file.
+2. Identify a deliberately introduced issue.
+3. Edit the file.
+4. Run the appropriate terminal command.
+5. Execute a real validation or test.
+6. Correct any resulting issue if necessary.
+7. Return a truthful final summary of changes and test results.
+
+Verify that every step genuinely executes through the intended runtime.
+
+Test D — Failure and isolation tests
+
+Test:
+
+- Invalid Gemini API key.
+- Unsupported model or malformed request.
+- Rate limit or provider error.
+- Tool execution failure.
+- Invalid tool arguments.
+- User cancellation.
+- Streaming interruption.
+- Repeated requests and session isolation.
+- Attempts to read secrets.
+- Attempts to access files outside the permitted workspace.
+- Attempts to execute dangerous shell commands.
+
+Record actual results, not assumptions.
+
+Gate decision
+
+At the end of the audit, classify the outcome as one of:
+
+- PASS: The selected architecture has successfully completed the real end-to-end test.
+- PARTIAL PASS: Some components work, but specific blockers or limitations remain.
+- FAIL: A critical requirement is unsupported, insecure, or not demonstrated.
+
+Provide evidence for every classification.
+
+If the integration fails, stop and present the technical blocker and feasible alternatives. Do not proceed with a fake or misleading Codex Mode.
+
+If verification cannot be completed because of missing secrets, missing permissions, unavailable runtime dependencies, or another environmental limitation, mark it BLOCKED / NOT VERIFIED rather than PASS.
+
+Do not ask for approval after every routine inspection step. Complete the read-only audit and isolated test work that is safe and possible, then report the result.
+
+However, do not proceed to full production integration until the compatibility gate has passed.
+
+---
+
+4. OPEN-SOURCE AND LICENSING REQUIREMENTS
+
+Prefer the official Codex repository and its actual supported runtime, rather than copying random third-party implementations.
+
+Before incorporating code:
+
+- Identify the exact repository commit and version.
+- Verify the license of the specific components used.
+- Preserve required license notices and attributions.
+- Review dependency licenses.
+- Document modifications and added compatibility components.
+- Avoid implying that Pix is an official OpenAI product.
+- Do not copy branding or assets in a way that misrepresents product affiliation.
+
+A compatible visual experience does not, by itself, establish that the official runtime is being used.
+
+---
+
+5. IMPLEMENTATION PHASE — ONLY AFTER PASS
+
+Once the proof-of-concept has passed, integrate Codex Mode into Pix as a separate, explicitly routed mode.
+
+Before making changes, record the relevant existing architecture and establish a safe rollback point using the repository's existing version-control workflow.
+
+Do not overwrite or discard existing user changes.
+
+Mode isolation
+
+The following existing modes and features must remain unchanged:
+
+- Chat mode.
+- Normal Agent mode.
+- Ruflo mode.
+- Antigravity mode.
+- Existing model/provider settings.
+- Existing user accounts, sessions, and saved data.
+- Existing navigation and unrelated UI components.
+
+Use dedicated, namespaced components, routes, services, and state for Codex Mode wherever practical.
+
+Avoid broad refactors. Do not rename shared modules, change global defaults, or replace shared agent infrastructure unless strictly necessary and proven safe.
+
+If an existing shared component must be reused, preserve backward compatibility and test the existing modes before and after the change.
+
+Provider configuration
+
+Codex Mode must use the configured Gemini provider only.
+
+- Read the API key from Replit Secrets/environment variables.
+- Never expose the key to browser code.
+- Never hardcode credentials.
+- Do not fall back silently to OpenAI.
+- Do not silently switch to a different provider.
+- Show a clear error if Gemini is unavailable or unsupported.
+- Show the selected model and provider accurately.
+- Make provider and model configuration explicit and auditable.
+
+If the selected Codex runtime cannot be made reliably compatible with Gemini, do not label an unrelated Gemini agent as the official Codex runtime. Present the alternative architecture and its trade-offs honestly.
+
+Interface and workflow
+
+Create a polished, professional, responsive Codex-inspired workspace consistent with Pix's existing design system.
+
+Include, where supported by the verified runtime:
+
+- Dedicated Codex Mode entry.
+- Task composer and conversation/task history.
+- Clear agent status: idle, thinking, running tools, awaiting approval, completed, failed, or cancelled.
+- File-change summaries and readable diffs.
+- Terminal output and command status.
+- Validation/test results.
+- Error details and recovery guidance.
+- Cancel/stop controls.
+- Confirmation controls for sensitive operations.
+- A clear indication of which files were modified.
+
+Avoid adding nonfunctional buttons, fake terminal output, fabricated progress, or simulated test results.
+
+Keep the initial interface simple and expand it only when the underlying capabilities are real.
+
+---
+
+6. SECURITY AND SANDBOXING
+
+A coding agent with terminal and filesystem access is a high-privilege system. Security is mandatory.
+
+Implement and test:
+
+- Workspace-scoped file access.
+- Path traversal protection.
+- Command execution controls.
+- Secret redaction.
+- Authentication and authorization checks.
+- Per-user and per-session isolation.
+- Request limits and execution timeouts.
+- Cancellation propagation.
+- Output-size limits.
+- Protection against unintended destructive commands.
+- Explicit approval for sensitive or destructive actions where appropriate.
+- Safe handling of untrusted repository content and prompt injection.
+- No unrestricted production-server shell access.
+- No exposure of internal environment variables to the model or browser.
+
+Do not claim that a confirmation dialog alone is a security sandbox.
+
+If strong isolation cannot be guaranteed in the available Replit environment, clearly state the limitation and disable unsafe capabilities rather than bypassing safeguards.
+
+---
+
+7. ENGINEERING QUALITY
+
+Follow the conventions already used in the repository.
+
+Requirements:
+
+- Keep the implementation modular and maintainable.
+- Pin or constrain dependencies appropriately.
+- Avoid unnecessary new dependencies.
+- Validate configuration at startup.
+- Provide clear, redacted error messages.
+- Avoid logging secrets, sensitive file contents, or raw authentication headers.
+- Add appropriate unit and integration tests.
+- Test provider routing and ensure there is no silent OpenAI fallback.
+- Test cancellation and error paths.
+- Test that existing modes continue working.
+- Test production build and startup.
+- Document environment variables and setup steps.
+- Document any adapter, unsupported features, and operational limitations.
+
+Do not suppress failing tests merely to make the build appear successful.
+
+Do not report tests as passing unless they actually ran and passed.
+
+---
+
+8. FINAL ACCEPTANCE CRITERIA
+
+Codex Mode is not complete until all applicable items below have evidence:
+
+1. The chosen Codex runtime and version are identified.
+2. Licensing and attribution requirements are satisfied.
+3. Gemini authentication works using a secret-managed key.
+4. The actual runtime demonstrably routes inference to Gemini.
+5. A real multi-step coding task completes successfully.
+6. File changes, terminal execution, and validation are genuine.
+7. Streaming and cancellation work to the supported extent.
+8. Provider errors are handled truthfully.
+9. API credentials are not exposed to the frontend or logs.
+10. Workspace and command-execution safeguards are tested.
+11. Existing Pix modes remain functional.
+12. The application builds and starts successfully.
+13. Relevant automated tests pass.
+14. Any unsupported features and remaining risks are documented.
+
+A visually complete UI without a verified underlying runtime does not satisfy acceptance.
+
+---
+
+9. REQUIRED FINAL REPORT
+
+Return a concise but evidence-based engineering report with these sections:
+
+A. Repository Findings
+
+- Existing framework and architecture.
+- Relevant components and integration points.
+- Existing modifications or risks that must be preserved.
+
+B. Compatibility Findings
+
+- Exact Codex version/commit.
+- Supported inference protocol.
+- Gemini compatibility results.
+- Whether a translation adapter was necessary.
+- Relevant licensing findings.
+
+C. Verification Results
+For each test, report PASS, FAIL, BLOCKED, or NOT RUN, with actual evidence and a short explanation.
+
+D. Implementation Status
+
+- What was actually implemented.
+- Files created or modified.
+- What was deliberately left untouched.
+
+E. Regression Results
+
+- Build result.
+- Test results.
+- Confirmation that existing modes were checked.
+- Any tests that could not be run.
+
+F. Remaining Limitations
+
+- Unsupported tools or runtime features.
+- Security limitations.
+- Performance or operational concerns.
+- Any outstanding manual setup.
+
+G. Next Step
+If compatibility passes, finish and validate the isolated integration. If compatibility fails, provide a concrete alternative and explain the trade-offs before changing production architecture.
+
+---
+
+FINAL INSTRUCTION
+
+Work as a careful senior engineer, not as a code generator trying to finish quickly.
+
+Inspect first. Verify with real evidence. Isolate the experiment. Protect the existing Pix application. Implement only what has been demonstrated to work.
+
+Do not fabricate verification, do not silently substitute a different runtime, do not expose my Gemini key, and do not modify unrelated modes.
+
+The final outcome must be technically honest, secure, maintainable, and production-minded.

@@ -1,0 +1,8 @@
+{
+  "name": "Pix — Cosmic Agent",
+  "description": "Pix is a private, reviewable coding workspace for understanding repositories, planning changes, and approving agent-generated updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
