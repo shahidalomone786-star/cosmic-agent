@@ -32,6 +32,8 @@ export type ErenEventType =
   | "file_changed"
   | "check_completed"
   | "loop_warning"
+  | "plan_updated"
+  | "narration_chunk"
   | "final_summary"
   | "session_completed"
   | "session_failed"
@@ -57,6 +59,16 @@ export interface ErenEvent {
   addedLines?: number;
   removedLines?: number;
   status?: string;
+}
+
+export interface ErenPlanStep {
+  description: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export interface ErenPlan {
+  steps: ErenPlanStep[];
+  updatedAt: string;
 }
 
 export interface ErenUsage {
@@ -147,6 +159,7 @@ export interface ErenModelClient {
     contents: GeminiContent[];
     deadlineAt: number;
     signal?: AbortSignal;
+    onNarrationChunk?: (chunk: string) => void;
   }): Promise<ErenModelTurnResponse>;
 }
 
@@ -192,6 +205,7 @@ export interface ErenSessionState {
   errorCode?: string;
   usage: ErenUsage;
   changedFiles: ErenChangedFile[];
+  plan?: ErenPlan;
   narrationLog: Array<{
     turn: number;
     kind: "pre_tool" | "final_summary";
