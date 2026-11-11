@@ -19,7 +19,8 @@ export type ErenStatus =
   | "completed"
   | "failed"
   | "cancelled"
-  | "interrupted";
+  | "interrupted"
+  | "paused";
 
 export type ErenEventType =
   | "session_started"
@@ -35,6 +36,8 @@ export type ErenEventType =
   | "session_completed"
   | "session_failed"
   | "session_cancelled"
+  | "session_paused"
+  | "session_resumed"
   | "undo_completed";
 
 export interface ErenEvent {
@@ -156,9 +159,18 @@ export interface ErenLoopConfig {
   checkTimeoutMs?: number;
 }
 
+export interface ErenFollowUpContextTurn {
+  order: number;
+  prompt: string;
+  summary?: string;
+  changedFiles: string[];
+}
+
 export interface ErenSessionState {
   mode: "eren";
   id: string;
+  conversationId?: string;
+  turnOrder?: number;
   ownerId: string;
   workspaceOwnerId: string;
   workspaceId: string;
@@ -172,6 +184,8 @@ export interface ErenSessionState {
   updatedAt: string;
   completedAt?: string;
   undoneAt?: string;
+  pausedAt?: string;
+  pauseReason?: string;
   canUndo: boolean;
   summary?: string;
   error?: string;
@@ -187,4 +201,6 @@ export interface ErenSessionState {
   events: ErenEvent[];
   eventSequence: number;
   readFilesInRun: string[];
+  savedContents?: GeminiContent[];
+  priorTurnsSummary?: string;
 }

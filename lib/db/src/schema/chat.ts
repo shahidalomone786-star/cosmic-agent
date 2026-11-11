@@ -16,6 +16,7 @@ export const chatConversationsTable = pgTable(
       .notNull()
       .references(() => usersTable.id, { onDelete: "cascade" }),
     projectId: text("project_id").notNull().default("default"),
+    mode: text("mode").notNull().default("chat"),
     title: text("title").notNull(),
     modelId: text("model_id").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })

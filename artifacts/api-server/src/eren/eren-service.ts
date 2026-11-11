@@ -28,6 +28,7 @@ import {
   EREN_MAX_TURNS,
   type ErenEvent,
   type ErenEventType,
+  type ErenFollowUpContextTurn,
   type ErenLoopConfig,
   type ErenModelClient,
   type ErenSessionState,
@@ -37,6 +38,56 @@ import {
   type GeminiPart,
 } from "./eren-types";
 import { undoRun } from "./eren-undo";
+
+export const EREN_FOLLOW_UP_CONTEXT_CAP_CHARS = 8000;
+
+export function formatCompactPriorTurnsSummary(
+  priorTurns?: ErenFollowUpContextTurn[],
+  maxCapChars = EREN_FOLLOW_UP_CONTEXT_CAP_CHARS,
+): string {
+  if (!priorTurns || priorTurns.length === 0) return "";
+  const lines: string[] = [
+    "Context from previous turns in this conversation (the project files remain the source of truth):",
+  ];
+  for (const turn of priorTurns) {
+    lines.push(`--- Turn ${turn.order} ---`);
+    lines.push(`User prompt: ${turn.prompt}`);
+    if (turn.summary) {
+      lines.push(`Final summary: ${turn.summary}`);
+    }
+    if (turn.changedFiles && turn.changedFiles.length > 0) {
+      lines.push(`Files changed: ${turn.changedFiles.join(", ")}`);
+    } else {
+      lines.push("Files changed: none");
+    }
+  }
+  let joined = lines.join("\n");
+  if (joined.length > maxCapChars) {
+    joined = joined.slice(joined.length - maxCapChars);
+    const firstNewline = joined.indexOf("\n");
+    if (firstNewline >= 0) {
+      joined =
+        "[Earlier context truncated to stay under cap]\n" +
+        joined.slice(firstNewline + 1);
+    }
+  }
+  return joined;
+}
+
+export function isErenRateLimitError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  const status =
+    (err as { httpStatus?: number }).httpStatus ??
+    (err as { status?: number }).status;
+  const code = (err as { code?: string }).code;
+  return (
+    status === 429 ||
+    status === 503 ||
+    code === "rate_limited" ||
+    /rate limit|quota|resource exhausted|503|429/i.test(msg)
+  );
+}
 
 export const EREN_SYSTEM_PROMPT = [
   "You are Eren, a fast, direct, single-loop software engineering agent working inside the user's project workspace.",
@@ -56,14 +107,21 @@ export const EREN_TOOLS_SPEC = [
 ];
 
 export class ErenError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryAfterSeconds?: number;
+
   constructor(
     message: string,
-    readonly status: number,
-    readonly code: string,
-    readonly retryAfterSeconds?: number,
+    status: number,
+    code: string,
+    retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "ErenError";
+    this.status = status;
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -152,6 +210,10 @@ function mapEventToRufloType(type: ErenEventType) {
       return { type: "session_failed" as const, status: "failed" as const };
     case "session_cancelled":
       return { type: "job_cancelled" as const, status: "failed" as const };
+    case "session_paused":
+      return { type: "session_state" as const, status: "waiting" as const };
+    case "session_resumed":
+      return { type: "task_running" as const, status: "running" as const };
   }
 }
 
@@ -380,18 +442,25 @@ export async function runErenLoop(input: {
   await persistErenSession(session);
 
   const readSet = new Set<string>(session.readFilesInRun);
-  const contents: GeminiContent[] = [
-    {
-      role: "user",
-      parts: [{ text: session.task }],
-    },
-  ];
+  const initialUserPrompt = session.priorTurnsSummary
+    ? `${session.priorTurnsSummary}\n\nCurrent user request:\n${session.task}`
+    : session.task;
+
+  const contents: GeminiContent[] = session.savedContents && session.savedContents.length > 0
+    ? structuredClone(session.savedContents)
+    : [
+        {
+          role: "user",
+          parts: [{ text: initialUserPrompt }],
+        },
+      ];
 
   const fingerprintCounts = new Map<string, number>();
   const correctiveIssuedFor = new Set<string>();
+  const startTurn = Math.max(1, session.turn > 0 && session.status === "paused" ? session.turn : 1);
 
   try {
-    for (let turn = 1; turn <= maxTurns; turn += 1) {
+    for (let turn = startTurn; turn <= maxTurns; turn += 1) {
       if (input.signal?.aborted) {
         throw new DOMException("Eren session was cancelled.", "AbortError");
       }
@@ -412,14 +481,61 @@ export async function runErenLoop(input: {
       });
 
       const prunedContents = pruneContentsToolResults(contents, fullWindow);
-      const turnResponse = await client.generateTurn({
-        model: session.model,
-        systemInstruction: EREN_SYSTEM_PROMPT,
-        tools: EREN_TOOLS_SPEC,
-        contents: prunedContents,
-        deadlineAt,
-        signal: input.signal,
-      });
+      let turnResponse: ErenModelTurnResponse;
+      try {
+        turnResponse = await client.generateTurn({
+          model: session.model,
+          systemInstruction: EREN_SYSTEM_PROMPT,
+          tools: EREN_TOOLS_SPEC,
+          contents: prunedContents,
+          deadlineAt,
+          signal: input.signal,
+        });
+      } catch (genError) {
+        if (input.signal?.aborted) throw genError;
+        if (isErenRateLimitError(genError)) {
+          // Retry with exponential backoff for up to about 60 seconds
+          const backoffDelays = [1000, 2000, 4000, 8000, 15000, 30000];
+          let retrySucceeded = false;
+
+          for (const delay of backoffDelays) {
+            if (input.signal?.aborted) throw new DOMException("Eren session was cancelled.", "AbortError");
+            if (Date.now() + delay >= deadlineAt) break;
+            logger.warn({ delay, turn, sessionId: session.id }, "Rate limit encountered; backing off before retry");
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            if (input.signal?.aborted) throw new DOMException("Eren session was cancelled.", "AbortError");
+            try {
+              turnResponse = await client.generateTurn({
+                model: session.model,
+                systemInstruction: EREN_SYSTEM_PROMPT,
+                tools: EREN_TOOLS_SPEC,
+                contents: prunedContents,
+                deadlineAt,
+                signal: input.signal,
+              });
+              retrySucceeded = true;
+              break;
+            } catch (retryErr) {
+              if (!isErenRateLimitError(retryErr)) break;
+            }
+          }
+
+          if (!retrySucceeded) {
+            // All retry budget exhausted: pause session (do not fail, keep checkpoint and changed files)
+            session.status = "paused";
+            session.pausedAt = new Date().toISOString();
+            session.pauseReason = "AI provider rate limit";
+            session.savedContents = contents;
+            appendErenEvent(session, "session_paused", "Paused: AI provider rate limit", {
+              status: "paused",
+            });
+            await persistErenSession(session);
+            return session;
+          }
+        } else {
+          throw genError;
+        }
+      }
 
       if (turnResponse.usage) {
         session.usage.inputTokens += turnResponse.usage.inputTokens;
@@ -621,6 +737,8 @@ export async function runErenLoop(input: {
 
 export function createInitialErenSessionState(input: {
   id?: string;
+  conversationId?: string;
+  turnOrder?: number;
   ownerId: string;
   workspaceOwnerId: string;
   workspaceId: string;
@@ -628,11 +746,14 @@ export function createInitialErenSessionState(input: {
   task: string;
   model?: string;
   maxTurns?: number;
+  priorTurnsSummary?: string;
 }): ErenSessionState {
   const now = new Date().toISOString();
   const session: ErenSessionState = {
     mode: "eren",
     id: input.id ?? randomUUID(),
+    ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+    ...(typeof input.turnOrder === "number" ? { turnOrder: input.turnOrder } : {}),
     ownerId: input.ownerId,
     workspaceOwnerId: input.workspaceOwnerId,
     workspaceId: input.workspaceId,
@@ -656,6 +777,7 @@ export function createInitialErenSessionState(input: {
     events: [],
     eventSequence: 0,
     readFilesInRun: [],
+    ...(input.priorTurnsSummary ? { priorTurnsSummary: input.priorTurnsSummary } : {}),
   };
   appendErenEvent(session, "session_started", "Eren session created.", {
     status: "queued",
@@ -666,13 +788,18 @@ export function createInitialErenSessionState(input: {
 export async function startErenSession(input: {
   ownerId: string;
   projectId?: string;
+  conversationId?: string;
+  turnOrder?: number;
   task: string;
   model?: string;
   modelClient?: ErenModelClient;
   config?: ErenLoopConfig;
   skipRateLimit?: boolean;
+  priorTurns?: ErenFollowUpContextTurn[];
 }): Promise<{
   session: ErenSessionState;
+  conversationId: string;
+  turnOrder: number;
   deduplicated: boolean;
   completionPromise: Promise<ErenSessionState>;
 }> {
@@ -722,9 +849,14 @@ export async function startErenSession(input: {
   };
 
   let createdFresh = false;
+  const conversationId = input.conversationId?.trim() || randomUUID();
+  const priorTurnsSummary = formatCompactPriorTurnsSummary(input.priorTurns);
+
   const started = erenDeduplicator.start(dedupInput, async (onSessionReady) => {
     createdFresh = true;
     const session = createInitialErenSessionState({
+      conversationId,
+      turnOrder: input.turnOrder ?? 1,
       ownerId: input.ownerId,
       workspaceOwnerId: workspace.ownerId,
       workspaceId: workspace.workspaceId,
@@ -732,6 +864,7 @@ export async function startErenSession(input: {
       task,
       model,
       maxTurns: input.config?.maxTurns,
+      priorTurnsSummary,
     });
     const controller = new AbortController();
     onSessionReady(session as unknown as AgentSession);
@@ -763,8 +896,73 @@ export async function startErenSession(input: {
 
   return {
     session,
+    conversationId,
+    turnOrder: session.turnOrder ?? 1,
     deduplicated: !createdFresh,
     completionPromise,
+  };
+}
+
+export async function resumeErenSession(input: {
+  ownerId: string;
+  sessionId: string;
+  modelClient?: ErenModelClient;
+  config?: ErenLoopConfig;
+}): Promise<{
+  session: ErenSessionState;
+  completionPromise: Promise<ErenSessionState>;
+}> {
+  const session = await getErenSession(input.ownerId, input.sessionId);
+  if (!session) {
+    throw new ErenError("Eren session not found.", 404, "session_not_found");
+  }
+  if (session.status !== "paused") {
+    throw new ErenError(
+      `Only paused Eren sessions can be resumed (current status: ${session.status}).`,
+      400,
+      "invalid_status",
+    );
+  }
+
+  const existingActive = activeRuns.get(session.id);
+  if (existingActive) {
+    return {
+      session,
+      completionPromise: existingActive.promise,
+    };
+  }
+
+  session.status = "running";
+  session.pausedAt = undefined;
+  session.pauseReason = undefined;
+  appendErenEvent(session, "session_resumed", "Resuming Eren run.", {
+    status: "running",
+  });
+  await persistErenSession(session);
+
+  const controller = new AbortController();
+  const runPromise = runErenLoop({
+    session,
+    modelClient: input.modelClient,
+    config: input.config,
+    signal: controller.signal,
+  }).finally(() => {
+    activeRuns.delete(session.id);
+  });
+
+  activeRuns.set(session.id, {
+    controller,
+    cancelRequested: false,
+    promise: runPromise,
+  });
+
+  void runPromise.catch((err) => {
+    logger.error({ err, sessionId: session?.id }, "Resumed Eren session failed");
+  });
+
+  return {
+    session,
+    completionPromise: runPromise,
   };
 }
 

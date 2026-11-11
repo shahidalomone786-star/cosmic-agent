@@ -1,14 +1,18 @@
 import { Router, type IRouter, type Request, type Response } from "express";
+import { randomUUID } from "node:crypto";
+import { and, desc, eq } from "@workspace/db";
+import { chatConversationsTable, db } from "@workspace/db";
 import {
   cancelErenSession,
   ErenError,
   getErenSession,
   listErenSessions,
+  resumeErenSession,
   startErenSession,
   subscribeErenSessionEvents,
   undoErenSession,
 } from "../eren/eren-service";
-import { EREN_BENCHMARK_MODELS, EREN_DEFAULT_MODEL } from "../eren/eren-types";
+import { EREN_BENCHMARK_MODELS, EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
 
 const router: IRouter = Router();
 
@@ -54,16 +58,73 @@ router.post("/eren/sessions", async (req, res) => {
       return;
     }
 
+    let conversationId =
+      typeof req.body?.conversationId === "string" && req.body.conversationId.trim()
+        ? req.body.conversationId.trim()
+        : "";
+
+    const priorTurns: ErenFollowUpContextTurn[] = [];
+    let turnOrder = 1;
+
+    if (conversationId) {
+      const allSessions = await listErenSessions(userId, projectId);
+      const convSessions = allSessions
+        .filter((s) => s.conversationId === conversationId)
+        .sort((a, b) => (a.turnOrder ?? 0) - (b.turnOrder ?? 0));
+      turnOrder = convSessions.length + 1;
+      for (const s of convSessions) {
+        priorTurns.push({
+          order: s.turnOrder ?? priorTurns.length + 1,
+          prompt: s.task,
+          summary: s.summary,
+          changedFiles: s.changedFiles.map((cf) => cf.path),
+        });
+      }
+    } else {
+      conversationId = randomUUID();
+      await db
+        .insert(chatConversationsTable)
+        .values({
+          id: conversationId,
+          ownerId: userId,
+          projectId,
+          mode: "eren",
+          title: task.slice(0, 100),
+          modelId: model,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: chatConversationsTable.id,
+          set: {
+            title: task.slice(0, 100),
+            updatedAt: new Date(),
+          },
+        })
+        .catch(() => undefined);
+    }
+
     const { session, deduplicated } = await startErenSession({
       ownerId: userId,
       projectId,
+      conversationId,
+      turnOrder,
       task,
       model,
+      priorTurns,
     });
+
+    await db
+      .update(chatConversationsTable)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(chatConversationsTable.id, conversationId), eq(chatConversationsTable.ownerId, userId)))
+      .catch(() => undefined);
 
     res.status(202).json({
       sessionId: session.id,
       id: session.id,
+      conversationId,
+      turnOrder,
       status: session.status,
       deduplicated,
       session,
@@ -125,6 +186,9 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
   }
   res.json({
     sessionId: session.id,
+    task: session.task,
+    conversationId: session.conversationId,
+    turnOrder: session.turnOrder,
     status: session.status,
     model: session.model,
     turn: session.turn,
@@ -137,6 +201,53 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
     error: session.error,
     errorCode: session.errorCode,
   });
+});
+
+// GET /api/eren/conversations/:conversationId -> return all turns in conversation
+router.get("/eren/conversations/:conversationId", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const conversationId = req.params.conversationId;
+  const projectId =
+    typeof req.query.projectId === "string" ? req.query.projectId : undefined;
+  const allSessions = await listErenSessions(userId, projectId);
+  const turns = allSessions
+    .filter((s) => s.conversationId === conversationId)
+    .sort((a, b) => (a.turnOrder ?? 0) - (b.turnOrder ?? 0));
+
+  res.json({
+    conversationId,
+    turns,
+    runs: turns,
+  });
+});
+
+// POST /api/eren/sessions/:sessionId/resume -> resume a paused run
+router.post("/eren/sessions/:sessionId/resume", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  try {
+    const { session } = await resumeErenSession({
+      ownerId: userId,
+      sessionId: req.params.sessionId,
+    });
+
+    res.json({
+      sessionId: session.id,
+      status: session.status,
+      session,
+    });
+  } catch (error) {
+    if (error instanceof ErenError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    const message =
+      error instanceof Error ? error.message : "Failed to resume Eren session.";
+    res.status(400).json({ error: message });
+  }
 });
 
 // GET /api/eren/sessions/:sessionId/events -> SSE stream reusing rufloLiveEventHub
