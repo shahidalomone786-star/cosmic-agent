@@ -515,6 +515,7 @@ export interface ErenTranscriptViewProps {
   onUndo?: () => void;
   onStop?: () => void;
   onResume?: () => void;
+  onSteer?: (instruction: string) => void;
   onOpenPreview?: (files: ErenChangedFile[]) => void;
 }
 
@@ -527,6 +528,7 @@ export function ErenTranscriptView({
   onUndo,
   onStop,
   onResume,
+  onSteer,
   onOpenPreview,
 }: ErenTranscriptViewProps) {
   const runData = useMemo(
@@ -611,27 +613,61 @@ export function ErenTranscriptView({
           </div>
         </div>
       ) : isRunning ? (
-        <div
-          className="eren-running-row"
-          role="status"
-          aria-live="polite"
-          data-testid="status-eren-running"
-        >
-          <span className="eren-running-line">
-            <span className="eren-running-pulse" aria-hidden="true" />
-            <span>{runningLabel}</span>
-          </span>
-          {onStop && (
-            <button
-              type="button"
-              className="eren-stop-button"
-              onClick={onStop}
-              disabled={stopPending}
-              data-testid="button-eren-stop"
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
+          <div
+            className="eren-running-row"
+            role="status"
+            aria-live="polite"
+            data-testid="status-eren-running"
+          >
+            <span className="eren-running-line">
+              <span className="eren-running-pulse" aria-hidden="true" />
+              <span>{runningLabel}</span>
+            </span>
+            {onStop && (
+              <button
+                type="button"
+                className="eren-stop-button"
+                onClick={onStop}
+                disabled={stopPending}
+                data-testid="button-eren-stop"
+              >
+                <Square size={11} aria-hidden="true" />
+                <span>{stopPending ? 'Stopping…' : 'Stop'}</span>
+              </button>
+            )}
+          </div>
+          {onSteer && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const form = e.currentTarget;
+                const input = form.elements.namedItem('steerInput') as HTMLInputElement;
+                if (input && input.value.trim()) {
+                  onSteer(input.value.trim());
+                  input.value = '';
+                }
+              }}
+              style={{ display: 'flex', gap: '8px', width: '100%' }}
+              data-testid="form-eren-steer"
             >
-              <Square size={11} aria-hidden="true" />
-              <span>{stopPending ? 'Stopping…' : 'Stop'}</span>
-            </button>
+              <input
+                name="steerInput"
+                type="text"
+                placeholder="Steer agent mid-run…"
+                className="eren-steer-input"
+                style={{ flex: 1, padding: '6px 12px', borderRadius: '6px', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', color: '#fff' }}
+                data-testid="input-eren-steer"
+              />
+              <button
+                type="submit"
+                className="eren-steer-submit"
+                style={{ padding: '6px 12px', borderRadius: '6px', background: '#3b82f6', color: '#fff', border: 'none', cursor: 'pointer' }}
+                data-testid="button-eren-steer"
+              >
+                Steer
+              </button>
+            </form>
           )}
         </div>
       ) : (

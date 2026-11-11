@@ -11,6 +11,9 @@ import {
   startErenSession,
   subscribeErenSessionEvents,
   undoErenSession,
+  queueErenSteer,
+  acquireProjectLock,
+  releaseProjectLock,
 } from "../eren/eren-service";
 import { EREN_BENCHMARK_MODELS, EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
 
@@ -102,6 +105,16 @@ router.post("/eren/sessions", async (req, res) => {
           },
         })
         .catch(() => undefined);
+    }
+
+
+    // Enforce per-project run lock
+    if (!acquireProjectLock(projectId, conversationId)) {
+      res.status(409).json({
+        error: "A run is already in progress on this project. Please wait for it to complete.",
+        code: "project_locked",
+      });
+      return;
     }
 
     const { session, deduplicated } = await startErenSession({
@@ -342,6 +355,33 @@ router.post("/eren/sessions/:sessionId/undo", async (req, res) => {
     const status = message.includes("not found") ? 404 : 409;
     res.status(status).json({ error: message });
   }
+});
+
+
+// POST /api/eren/sessions/:sessionId/steer -> steer agent mid-run
+router.post("/eren/sessions/:sessionId/steer", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const sessionId = req.params.sessionId;
+  const instruction = typeof req.body?.instruction === "string" ? req.body.instruction.trim() : "";
+  if (!instruction) {
+    res.status(400).json({ error: "Instruction string is required." });
+    return;
+  }
+
+  const session = await getErenSession(sessionId);
+  if (!session) {
+    res.status(404).json({ error: "Eren session not found." });
+    return;
+  }
+  if (session.ownerId !== userId) {
+    res.status(403).json({ error: "Access denied." });
+    return;
+  }
+
+  queueErenSteer(sessionId, instruction);
+  res.status(200).json({ ok: true, queued: true, instruction });
 });
 
 export default router;
