@@ -507,13 +507,20 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   }, [composerMode, composerModeKey]);
   useEffect(() => {
     try {
-      if (erenSessionId) {
-        localStorage.setItem(erenStorageKey, JSON.stringify({ sessionId: erenSessionId, task: erenTask }));
+      if (erenConversationId || erenSessionId) {
+        localStorage.setItem(
+          erenStorageKey,
+          JSON.stringify({
+            conversationId: erenConversationId,
+            sessionId: erenSessionId,
+            task: erenTask,
+          }),
+        );
       } else {
         localStorage.removeItem(erenStorageKey);
       }
     } catch { /* ignore */ }
-  }, [erenSessionId, erenTask, erenStorageKey]);
+  }, [erenConversationId, erenSessionId, erenTask, erenStorageKey]);
 
   useEffect(() => {
     if (!modelOpen && !composerMenuOpen) return;
@@ -863,11 +870,34 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     }));
   };
    const newChat = () => {
+    if (composerMode === 'eren') {
+      const convId = `eren-conv-${Date.now()}`;
+      setErenConversationId(convId);
+      setErenSessionId('');
+      setErenTask('');
+      setErenOptimisticPrompt(null);
+      setErenStatus(null);
+      setActiveId(convId);
+      setDraft('');
+      setSidebarOpen(false);
+      return;
+    }
     const next = starterConversation();
     setConversations((current) => [next, ...current]); setActiveId(next.id); setSelectedModelId(next.modelId); setDraft(''); setSidebarOpen(false);
      void ensureConversationPersisted(next).catch((error) => notify(error instanceof Error ? error.message : 'Could not save the new conversation.'));
   };
-  const selectConversation = (id: string) => { setActiveId(id); setSidebarOpen(false); };
+  const selectConversation = (id: string) => {
+    setActiveId(id);
+    setSidebarOpen(false);
+    const conv = conversations.find((c) => c.id === id);
+    if (conv?.mode === 'eren') {
+      setComposerMode('eren');
+      setErenConversationId(conv.id);
+      setErenSessionId('');
+      setErenTask('');
+      setErenOptimisticPrompt(null);
+    }
+  };
   const rename = (conversation: Conversation) => {
     const next = window.prompt('Rename conversation', conversation.title);
     if (next?.trim()) setConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, title: next.trim() } : item));
@@ -988,23 +1018,58 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       setProposalRequest(text);
       setDraft('');
       setErenTask(text);
+      setErenOptimisticPrompt({ task: text, timestamp: new Date().toISOString() });
       setErenSessionId('');
       setErenStatus('running');
       setIsStartingEren(true);
+      const targetConvId = erenConversationId || (active?.mode === 'eren' ? active.id : undefined);
+
       try {
-        const next = await apiJson<{ sessionId: string; status: string }>('/api/eren/sessions', {
+        const next = await apiJson<{ sessionId: string; conversationId: string; status: string }>('/api/eren/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ task: text, projectId, model: selectedModel.id }),
+          body: JSON.stringify({
+            task: text,
+            projectId,
+            model: selectedModel.id,
+            ...(targetConvId ? { conversationId: targetConvId } : {}),
+          }),
         });
         if (!next.sessionId) throw new Error('Eren did not return a session.');
         if (executionEpoch !== executionEpochRef.current) return;
         setErenSessionId(next.sessionId);
+        if (next.conversationId) {
+          setErenConversationId(next.conversationId);
+          setActiveId(next.conversationId);
+          setConversations((current) => {
+            const exists = current.some((c) => c.id === next.conversationId);
+            if (exists) {
+              return current.map((c) =>
+                c.id === next.conversationId
+                  ? { ...c, updatedAt: Date.now() }
+                  : c,
+              );
+            }
+            return [
+              {
+                id: next.conversationId,
+                title: text.slice(0, 100),
+                modelId: selectedModel.id,
+                mode: 'eren',
+                messages: [],
+                updatedAt: Date.now(),
+                projectId,
+              },
+              ...current,
+            ];
+          });
+        }
       } catch (error) {
         if (executionEpoch === executionEpochRef.current) {
           notify(error instanceof Error ? error.message : 'Could not start Eren.');
           setErenTask('');
           setErenStatus(null);
+          setErenOptimisticPrompt(null);
         }
       } finally {
         if (executionEpoch === executionEpochRef.current) setIsStartingEren(false);
@@ -1314,19 +1379,40 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                items: [{ kind: 'user', id: `pending-${composerMode}-request`, text: proposalRequest || antigravityTask }],
                stages: [],
              }} />}
-             {(erenSessionId || isStartingEren) && (
-               <ErenPanel
-                 sessionId={erenSessionId || null}
-                 projectId={projectId}
-                 activeTask={erenTask || proposalRequest}
-                 onStatusChange={(nextStatus) => setErenStatus(nextStatus)}
-                 onOpenPreview={(_files: ErenChangedFile[]) => {
-                   if (erenSessionId && !previewProposalId) {
-                     setPreviewProposalId(`eren-${erenSessionId}`);
-                   }
-                   setExploreOpen(true);
-                 }}
-               />
+             {(erenConversationId || erenSessionId || isStartingEren) && (
+               erenConversationId ? (
+                 <ErenMultiTurnThread
+                   conversationId={erenConversationId}
+                   projectId={projectId}
+                   activeSessionId={erenSessionId || null}
+                   optimisticTurn={erenOptimisticPrompt}
+                   onStatusChange={(nextStatus) => {
+                     setErenStatus(nextStatus);
+                     if (nextStatus !== 'running') {
+                       setErenOptimisticPrompt(null);
+                     }
+                   }}
+                   onOpenPreview={(_files: ErenChangedFile[]) => {
+                     if (erenSessionId && !previewProposalId) {
+                       setPreviewProposalId(`eren-${erenSessionId}`);
+                     }
+                     setExploreOpen(true);
+                   }}
+                 />
+               ) : (
+                 <ErenPanel
+                   sessionId={erenSessionId || null}
+                   projectId={projectId}
+                   activeTask={erenTask || proposalRequest}
+                   onStatusChange={(nextStatus) => setErenStatus(nextStatus)}
+                   onOpenPreview={(_files: ErenChangedFile[]) => {
+                     if (erenSessionId && !previewProposalId) {
+                       setPreviewProposalId(`eren-${erenSessionId}`);
+                     }
+                     setExploreOpen(true);
+                   }}
+                 />
+               )
              )}
               {agentSession && <NormalAgentNarrative session={agentSession} model={selectedModel} onRetry={() => { void startNormalAgent(agentSession.task).catch((error) => notify(error instanceof Error ? error.message : 'Could not retry the Agent session.')); }}>{agentProposalReview}</NormalAgentNarrative>}
              {rufloSession && <RufloActivityPanel session={rufloSession} connection={rufloConnection} projectName={activeProject?.name ?? 'Default project'}>{rufloProposalReview}</RufloActivityPanel>}

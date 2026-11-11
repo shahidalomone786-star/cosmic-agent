@@ -60,11 +60,15 @@ export interface ErenTraceData {
   sessionId: string;
   projectId: string;
   userId?: string;
+  conversationId?: string;
+  turnOrder?: number;
   task: string;
-  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'paused';
   createdAt: string;
   updatedAt?: string;
   completedAt?: string;
+  pausedAt?: string;
+  pauseReason?: string;
   summary?: string;
   error?: string;
   narration: string[];
@@ -453,8 +457,10 @@ export interface ErenTranscriptViewProps {
   revertedFileCount?: number | null;
   undoPending?: boolean;
   stopPending?: boolean;
+  resumePending?: boolean;
   onUndo?: () => void;
   onStop?: () => void;
+  onResume?: () => void;
   onOpenPreview?: (files: ErenChangedFile[]) => void;
 }
 
@@ -463,8 +469,10 @@ export function ErenTranscriptView({
   revertedFileCount = null,
   undoPending = false,
   stopPending = false,
+  resumePending = false,
   onUndo,
   onStop,
+  onResume,
   onOpenPreview,
 }: ErenTranscriptViewProps) {
   const runData = useMemo(
@@ -503,12 +511,43 @@ export function ErenTranscriptView({
         ? Math.max(1000, Date.parse(trace.completedAt) - Date.parse(trace.createdAt))
         : 1000;
 
+  const isPaused = trace.status === 'paused';
   const hasPreviewableChanges =
-    !isRunning && trace.changedFiles.length > 0 && revertedFileCount === null;
+    trace.changedFiles.length > 0 && revertedFileCount === null;
 
   const footerNode = (
     <div className="eren-transcript-footer">
-      {isRunning ? (
+      {isPaused ? (
+        <div className="eren-paused-banner" data-testid="status-eren-paused">
+          <span className="eren-paused-label">
+            <span>Paused: AI provider rate limit</span>
+          </span>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            {onResume && (
+              <button
+                type="button"
+                className="eren-resume-button"
+                onClick={onResume}
+                disabled={resumePending}
+                data-testid="button-eren-resume"
+              >
+                <span>{resumePending ? 'Resuming…' : 'Resume'}</span>
+              </button>
+            )}
+            {hasPreviewableChanges && onOpenPreview && (
+              <button
+                type="button"
+                className="eren-open-preview-button"
+                onClick={() => onOpenPreview(trace.changedFiles)}
+                data-testid="button-eren-open-preview"
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+                <span>Open preview</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ) : isRunning ? (
         <div
           className="eren-running-row"
           role="status"
@@ -594,6 +633,7 @@ export function ErenPanel({
   const [revertedFileCount, setRevertedFileCount] = useState<number | null>(null);
   const [undoPending, setUndoPending] = useState(false);
   const [stopPending, setStopPending] = useState(false);
+  const [resumePending, setResumePending] = useState(false);
   const lastEventIdRef = useRef<number>(0);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
@@ -698,6 +738,10 @@ export function ErenPanel({
         } else if (incoming.type === 'session_cancelled') {
           nextStatus = 'cancelled';
           if (incoming.usage) nextUsage = incoming.usage;
+        } else if (incoming.type === 'session_paused') {
+          nextStatus = 'paused';
+        } else if (incoming.type === 'session_resumed') {
+          nextStatus = 'running';
         } else if (incoming.type === 'undo_completed') {
           nextUndoAvailable = false;
         }
@@ -845,6 +889,24 @@ export function ErenPanel({
     }
   }, [sessionId, stopPending, apiBase, authToken, onStop, fetchTrace]);
 
+  const handleResume = useCallback(async () => {
+    if (!sessionId || resumePending) return;
+    setResumePending(true);
+    try {
+      await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sessionId)}/resume`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        credentials: 'include',
+      });
+      await fetchTrace(sessionId);
+    } finally {
+      setResumePending(false);
+    }
+  }, [sessionId, resumePending, apiBase, authToken, fetchTrace]);
+
   const effectiveTrace: ErenTraceData | null = useMemo(() => {
     if (trace) return trace;
     if (!sessionId && !activeTask) return null;
@@ -879,9 +941,212 @@ export function ErenPanel({
       revertedFileCount={revertedFileCount}
       undoPending={undoPending}
       stopPending={stopPending}
+      resumePending={resumePending}
       onUndo={handleUndo}
       onStop={handleStop}
+      onResume={handleResume}
       onOpenPreview={onOpenPreview}
     />
+  );
+}
+
+export interface ErenMultiTurnThreadProps {
+  conversationId: string;
+  projectId?: string | null;
+  authToken?: string | null;
+  apiBase?: string;
+  activeSessionId?: string | null;
+  optimisticTurn?: { task: string; timestamp?: string } | null;
+  onOpenPreview?: (files: ErenChangedFile[]) => void;
+  onStatusChange?: (status: ErenTraceData['status']) => void;
+}
+
+export function ErenMultiTurnThread({
+  conversationId,
+  projectId,
+  authToken,
+  apiBase = '',
+  activeSessionId,
+  optimisticTurn,
+  onOpenPreview,
+  onStatusChange,
+}: ErenMultiTurnThreadProps) {
+  const [turns, setTurns] = useState<ErenTraceData[]>([]);
+  const [revertedCounts, setRevertedCounts] = useState<Record<string, number>>({});
+  const [undoingIds, setUndoingIds] = useState<Record<string, boolean>>({});
+  const [resumingIds, setResumingIds] = useState<Record<string, boolean>>({});
+  const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+
+  const loadConversation = useCallback(async () => {
+    if (!conversationId) return;
+    try {
+      const response = await fetch(
+        `${apiBase}/api/eren/conversations/${encodeURIComponent(conversationId)}${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`,
+        {
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+          credentials: 'include',
+        },
+      );
+      if (!response.ok) return;
+      const data = (await response.json()) as { turns?: ErenTraceData[]; runs?: ErenTraceData[] };
+      const rawTurns = data.turns || data.runs || [];
+      const normalizedTurns = rawTurns.map((turn) => ({
+        ...turn,
+        narration: turn.narration || [],
+        changedFiles: turn.changedFiles || [],
+        events: turn.events || [],
+        usage: turn.usage || {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          durationMs: 0,
+          turnCount: 0,
+          toolCallCount: 0,
+        },
+        undoAvailable: typeof turn.undoAvailable === 'boolean' ? turn.undoAvailable : (turn.changedFiles?.length ?? 0) > 0,
+      }));
+      setTurns(normalizedTurns);
+      if (normalizedTurns.length > 0) {
+        const latest = normalizedTurns[normalizedTurns.length - 1];
+        onStatusChangeRef.current?.(latest.status);
+      }
+    } catch {
+      // ignore
+    }
+  }, [conversationId, projectId, apiBase, authToken]);
+
+  useEffect(() => {
+    void loadConversation();
+  }, [loadConversation]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const interval = window.setInterval(() => {
+      void loadConversation();
+    }, 1500);
+    return () => window.clearInterval(interval);
+  }, [activeSessionId, loadConversation]);
+
+  const handleUndo = async (sid: string) => {
+    setUndoingIds((prev) => ({ ...prev, [sid]: true }));
+    try {
+      const res = await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/undo`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { revertedCount?: number; restoredFiles?: string[] };
+        const count = data.revertedCount ?? data.restoredFiles?.length ?? 1;
+        setRevertedCounts((prev) => ({ ...prev, [sid]: count }));
+        await loadConversation();
+      }
+    } finally {
+      setUndoingIds((prev) => ({ ...prev, [sid]: false }));
+    }
+  };
+
+  const handleStop = async (sid: string) => {
+    setStoppingIds((prev) => ({ ...prev, [sid]: true }));
+    try {
+      await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        credentials: 'include',
+      });
+      await loadConversation();
+    } finally {
+      setStoppingIds((prev) => ({ ...prev, [sid]: false }));
+    }
+  };
+
+  const handleResume = async (sid: string) => {
+    setResumingIds((prev) => ({ ...prev, [sid]: true }));
+    try {
+      await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/resume`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        credentials: 'include',
+      });
+      await loadConversation();
+    } finally {
+      setResumingIds((prev) => ({ ...prev, [sid]: false }));
+    }
+  };
+
+  const allChangedFiles = useMemo(() => {
+    const map = new Map<string, ErenChangedFile>();
+    for (const turn of turns) {
+      for (const cf of turn.changedFiles || []) {
+        map.set(cf.path, cf);
+      }
+    }
+    return Array.from(map.values());
+  }, [turns]);
+
+  const handleOpenPreviewAll = useCallback(() => {
+    if (onOpenPreview) {
+      onOpenPreview(allChangedFiles);
+    }
+  }, [allChangedFiles, onOpenPreview]);
+
+  return (
+    <div className="eren-thread-container" data-testid="container-eren-thread">
+      {turns.map((turn, index) => {
+        const isActive = turn.sessionId === activeSessionId;
+        return (
+          <div key={turn.sessionId || `turn-${index}`} className="eren-turn-section">
+            {isActive ? (
+              <ErenPanel
+                sessionId={turn.sessionId}
+                projectId={projectId}
+                activeTask={turn.task}
+                authToken={authToken}
+                apiBase={apiBase}
+                onOpenPreview={handleOpenPreviewAll}
+                onStatusChange={onStatusChange}
+              />
+            ) : (
+              <ErenTranscriptView
+                trace={turn}
+                revertedFileCount={revertedCounts[turn.sessionId] ?? null}
+                undoPending={Boolean(undoingIds[turn.sessionId])}
+                stopPending={Boolean(stoppingIds[turn.sessionId])}
+                resumePending={Boolean(resumingIds[turn.sessionId])}
+                onUndo={() => void handleUndo(turn.sessionId)}
+                onStop={() => void handleStop(turn.sessionId)}
+                onResume={() => void handleResume(turn.sessionId)}
+                onOpenPreview={handleOpenPreviewAll}
+              />
+            )}
+          </div>
+        );
+      })}
+
+      {optimisticTurn && (!activeSessionId || !turns.some((t) => t.sessionId === activeSessionId)) && (
+        <div className="eren-turn-section">
+          <ErenPanel
+            sessionId={activeSessionId || null}
+            projectId={projectId}
+            activeTask={optimisticTurn.task}
+            authToken={authToken}
+            apiBase={apiBase}
+            onOpenPreview={handleOpenPreviewAll}
+            onStatusChange={onStatusChange}
+          />
+        </div>
+      )}
+    </div>
   );
 }

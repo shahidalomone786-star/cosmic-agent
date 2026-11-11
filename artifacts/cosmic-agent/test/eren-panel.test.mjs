@@ -267,3 +267,89 @@ test('App.tsx mode switcher includes Eren as the 5th item with exact required la
     /Eren: fast single agent, edits files directly, undo available/,
   );
 });
+
+test('ErenTranscriptView renders "Paused: AI provider rate limit" banner with Resume and Open preview buttons', () => {
+  const pausedTrace = {
+    sessionId: 'eren-paused-session',
+    projectId: 'default',
+    task: 'Create login page in `src/pages/login.tsx`',
+    status: 'paused',
+    createdAt: '2026-11-10T12:00:00.000Z',
+    pausedAt: '2026-11-10T12:01:00.000Z',
+    pauseReason: 'AI provider rate limit',
+    narration: ['I will create src/pages/login.tsx'],
+    changedFiles: [
+      {
+        path: 'src/pages/login.tsx',
+        operation: 'created',
+        addedLines: 30,
+        removedLines: 0,
+        diff: '+export default function Login() {}',
+        timestamp: '2026-11-10T12:00:45.000Z',
+      },
+    ],
+    usage: {
+      inputTokens: 5000,
+      outputTokens: 1200,
+      totalTokens: 6200,
+      durationMs: 45000,
+      turnCount: 1,
+      toolCallCount: 1,
+    },
+    undoAvailable: true,
+    events: [
+      {
+        id: 1,
+        sessionId: 'eren-paused-session',
+        type: 'file_changed',
+        filePath: 'src/pages/login.tsx',
+        operation: 'created',
+        diff: '+export default function Login() {}',
+        addedLines: 30,
+        removedLines: 0,
+        timestamp: '2026-11-10T12:00:45.000Z',
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: pausedTrace,
+      onResume: () => {},
+      onOpenPreview: () => {},
+    })
+  );
+
+  assert.match(html, /data-testid="status-eren-paused"/);
+  assert.match(html, /Paused: AI provider rate limit/);
+  assert.match(html, /data-testid="button-eren-resume"/);
+  assert.match(html, /Resume/);
+  assert.match(html, /data-testid="button-eren-open-preview"/);
+  assert.match(html, /Open preview/);
+});
+
+test('buildErenNarrativeRun formats inline code within user bubbles', () => {
+  const codeTrace = {
+    sessionId: 'eren-code-prompt',
+    projectId: 'default',
+    task: 'Please edit `src/main.ts` and update `const count = 0;`',
+    status: 'completed',
+    createdAt: '2026-11-10T12:00:00.000Z',
+    narration: [],
+    changedFiles: [],
+    usage: {
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      durationMs: 1000,
+      turnCount: 1,
+      toolCallCount: 0,
+    },
+    undoAvailable: false,
+    events: [],
+  };
+
+  const run = buildErenNarrativeRun(codeTrace);
+  const userItem = run.items.find((item) => item.kind === 'user');
+  assert.equal(userItem?.text, 'Please edit `src/main.ts` and update `const count = 0;`');
+});
