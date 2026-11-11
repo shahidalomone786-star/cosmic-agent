@@ -19,7 +19,7 @@ import {
   searchWorkspace,
   writeWorkspaceFile,
 } from "../workspace/local-workspace";
-import type { ErenChangedFile, ErenLoopConfig, ErenSessionState } from "./eren-types";
+import type { ErenChangedFile, ErenLoopConfig, ErenPlanStep, ErenSessionState } from "./eren-types";
 import { recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
 
 const MAX_READ_BYTES_DEFAULT = 32_000;
@@ -32,6 +32,90 @@ const MAX_CHECK_TIMEOUT_MS = 60_000;
 
 const PROTECTED_PATH_PATTERN =
   /(^|\/)(\.env(?:\..+)?|\.git|node_modules|\.npmrc|\.netrc|id_rsa(?:\..+)?|(?:secrets?|credentials?|client_secret|service[-_]?account)(?:\.[a-z0-9]+)?|authStore\.(?:[cm]?[jt]sx?)|AuthContext\.(?:[cm]?[jt]sx?)|auth(?:-middleware|-config|-secret|-service)?\.(?:[cm]?[jt]sx?|json|ya?ml))(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt|env)$/i;
+
+const BINARY_FILE_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".avif",
+  ".pdf", ".zip", ".tar", ".gz", ".7z", ".rar", ".bz2", ".xz",
+  ".exe", ".dll", ".so", ".dylib", ".bin", ".iso", ".dmg",
+  ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a",
+  ".mp4", ".webm", ".mov", ".avi", ".mkv", ".wmv",
+  ".woff", ".woff2", ".ttf", ".eot", ".otf",
+  ".pyc", ".pyd", ".class", ".wasm",
+]);
+
+export function isBinaryPath(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  return BINARY_FILE_EXTENSIONS.has(ext);
+}
+
+export function isBinaryBuffer(buf: Buffer): boolean {
+  const len = Math.min(buf.length, 1024);
+  for (let i = 0; i < len; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+export function assertNotBinaryFile(filePath: string, buffer?: Buffer): void {
+  if (isBinaryPath(filePath)) {
+    throw new Error(
+      `Binary file '${filePath}' cannot be processed by Eren. Only text files can be inspected or edited.`,
+    );
+  }
+  if (buffer && isBinaryBuffer(buffer)) {
+    throw new Error(
+      `File '${filePath}' contains binary data and cannot be inspected or edited by Eren.`,
+    );
+  }
+}
+
+export function findNearestMatchingLines(
+  fileContent: string,
+  oldString: string,
+  maxContextLines = 8,
+): string {
+  const lines = fileContent.split("\n");
+  const oldLines = oldString
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return "(File is empty)";
+  if (oldLines.length === 0) {
+    return lines.slice(0, maxContextLines).map((l, i) => `  ${i + 1}: ${l}`).join("\n");
+  }
+
+  const targetLine = oldLines[0];
+  let bestScore = -1;
+  let bestIdx = 0;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const cur = lines[idx].trim();
+    if (cur === targetLine) {
+      bestScore = 1.0;
+      bestIdx = idx;
+      break;
+    }
+    let commonChars = 0;
+    const minLen = Math.min(cur.length, targetLine.length);
+    for (let c = 0; c < minLen; c += 1) {
+      if (cur[c] === targetLine[c]) commonChars += 1;
+    }
+    const score = commonChars / Math.max(cur.length, targetLine.length, 1);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
+  }
+
+  const start = Math.max(0, bestIdx - 3);
+  const end = Math.min(lines.length, start + maxContextLines);
+  const out: string[] = [];
+  for (let i = start; i < end; i += 1) {
+    const marker = i === bestIdx ? ">>>" : "   ";
+    out.push(`${marker} ${i + 1}: ${lines[i]}`);
+  }
+  return out.join("\n");
+}
 
 export const EREN_FUNCTION_DECLARATIONS = [
   {
@@ -191,6 +275,54 @@ export const EREN_FUNCTION_DECLARATIONS = [
         },
       },
       required: ["check"],
+    },
+  },
+  {
+    name: "update_plan",
+    description:
+      "Update the live plan checklist for this task. You must call this tool for any task that requires 3 or more steps. Provide short, concrete steps with their current status ('pending', 'in_progress', or 'completed').",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        steps: {
+          type: "ARRAY",
+          description: "Ordered array of short plan steps.",
+          items: {
+            type: "OBJECT",
+            properties: {
+              description: {
+                type: "STRING",
+                description: "Concise description of the step.",
+              },
+              status: {
+                type: "STRING",
+                enum: ["pending", "in_progress", "completed"],
+                description: "Status of this step.",
+              },
+            },
+            required: ["description", "status"],
+          },
+        },
+      },
+      required: ["steps"],
+    },
+  },
+  {
+    name: "preview_check",
+    description:
+      "Read-only check that loads the project entry page in a headless browser and returns text-only audit results: console errors, failed network requests, page title, outline of headings/sections, and whether horizontal overflow exists at 390px mobile viewport width. Returns skipped/unavailable if headless browser is not present on the server.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description: "Optional project-relative HTML entry path (defaults to 'index.html').",
+        },
+        timeout_ms: {
+          type: "INTEGER",
+          description: "Optional timeout in milliseconds (default 15000, max 30000).",
+        },
+      },
     },
   },
 ] as const;
@@ -679,6 +811,173 @@ export function isMutatingTool(toolName: string): boolean {
   );
 }
 
+export async function executeErenPreviewCheck(input: {
+  workspaceOwnerId: string;
+  projectId: string;
+  path?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<Record<string, unknown>> {
+  const timeoutMs = Math.max(
+    1_000,
+    Math.min(30_000, Math.floor(input.timeoutMs ?? 15_000)),
+  );
+  const root = await ensureWorkspace(input.workspaceOwnerId, input.projectId);
+  const relPath = typeof input.path === "string" && input.path.trim() ? input.path.trim() : "index.html";
+  const safePath = assertErenSafePath(relPath);
+  const absPath = path.join(root, safePath);
+
+  // Check if file exists
+  try {
+    const stat = await fs.stat(absPath);
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        available: true,
+        error: `Entry file '${safePath}' is not a regular file.`,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      available: true,
+      error: `Entry file '${safePath}' does not exist in workspace.`,
+    };
+  }
+
+  // Check if python3 and google-chrome are available
+  const hasChrome = await fs
+    .stat("/usr/bin/google-chrome")
+    .then(() => true)
+    .catch(() => false);
+
+  if (!hasChrome) {
+    return {
+      ok: true,
+      available: false,
+      skipped: true,
+      reason: "Headless browser not available in container environment.",
+    };
+  }
+
+  const pythonScript = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+def run_preview(target_file, timeout_ms):
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path='/usr/bin/google-chrome', headless=True)
+            page = browser.new_page(viewport={'width': 390, 'height': 844})
+            console_errors = []
+            failed_requests = []
+            page.on('console', lambda msg: console_errors.append(msg.text) if msg.type == 'error' else None)
+            page.on('requestfailed', lambda req: failed_requests.append(req.url + ' (' + str(req.failure) + ')'))
+            page.goto('file://' + target_file, timeout=timeout_ms, wait_until='networkidle')
+            title = page.title()
+            headings = page.evaluate('''() => {
+                return Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, header, nav, section, footer, form')).map(el => {
+                    const tag = el.tagName.toLowerCase();
+                    const text = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\\\\s+/g, ' ').slice(0, 80);
+                    return tag + (text ? ': ' + text : '');
+                }).filter(Boolean);
+            }''')
+            has_overflow = page.evaluate('''() => {
+                return document.documentElement.scrollWidth > window.innerWidth || (document.body && document.body.scrollWidth > window.innerWidth);
+            }''')
+            browser.close()
+            return {
+                'ok': True,
+                'available': True,
+                'page_title': title,
+                'console_errors': console_errors,
+                'failed_requests': failed_requests,
+                'outline': headings[:40],
+                'horizontal_overflow_at_390px': bool(has_overflow),
+            }
+    except Exception as e:
+        return {
+            'ok': False,
+            'available': True,
+            'error': str(e)
+        }
+
+if __name__ == '__main__':
+    file_path = sys.argv[1]
+    timeout = int(sys.argv[2])
+    print(json.dumps(run_preview(file_path, timeout)))
+`;
+
+  return new Promise((resolve) => {
+    const child = spawn(
+      "python3",
+      ["-c", pythonScript, absPath, String(timeoutMs)],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch { /* ignore */ }
+    }, timeoutMs + 3000);
+
+    const onAbort = () => {
+      try {
+        child.kill("SIGKILL");
+      } catch { /* ignore */ }
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    child.once("close", () => {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onAbort);
+      if (timedOut) {
+        resolve({
+          ok: false,
+          available: true,
+          error: `preview_check timed out after ${timeoutMs}ms.`,
+        });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        resolve(parsed);
+      } catch {
+        resolve({
+          ok: false,
+          available: true,
+          error: stderr.trim() || stdout.trim() || "preview_check failed to execute.",
+        });
+      }
+    });
+
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onAbort);
+      resolve({
+        ok: false,
+        available: false,
+        skipped: true,
+        reason: `Could not launch preview runner: ${err.message}`,
+      });
+    });
+  });
+}
+
 export async function executeErenToolCall(input: {
   session: ErenSessionState;
   readSet: Set<string>;
@@ -687,7 +986,7 @@ export async function executeErenToolCall(input: {
   config?: ErenLoopConfig;
   signal?: AbortSignal;
   onEvent?: (
-    type: "file_changed" | "check_completed",
+    type: "file_changed" | "check_completed" | "plan_updated",
     message: string,
     extra?: Record<string, unknown>,
   ) => void;
@@ -760,11 +1059,13 @@ export async function executeErenToolCall(input: {
 
       case "read_file": {
         const safePath = assertErenSafePath(args.path);
+        assertNotBinaryFile(safePath);
         const file = await readWorkspaceFile(
           session.workspaceOwnerId,
           session.projectId,
           safePath,
         );
+        assertNotBinaryFile(safePath, Buffer.from(file.content, "utf8"));
         readSet.add(safePath);
         if (!session.readFilesInRun.includes(safePath)) {
           session.readFilesInRun.push(safePath);
@@ -845,6 +1146,7 @@ export async function executeErenToolCall(input: {
 
       case "edit_file": {
         const safePath = assertErenSafePath(args.path);
+        assertNotBinaryFile(safePath);
         const oldString = typeof args.old_string === "string" ? args.old_string : "";
         const newString = typeof args.new_string === "string" ? args.new_string : "";
         if (!oldString) {
@@ -872,10 +1174,12 @@ export async function executeErenToolCall(input: {
           session.projectId,
           safePath,
         );
+        assertNotBinaryFile(safePath, Buffer.from(existingFile.content, "utf8"));
         const occurrences = countOccurrences(existingFile.content, oldString);
         if (occurrences === 0) {
+          const nearestLines = findNearestMatchingLines(existingFile.content, oldString);
           throw new Error(
-            `old_string was not found in '${safePath}'. Read '${safePath}' again to verify exact lines and whitespace.`,
+            `old_string was not found in '${safePath}'.\nNearest matching lines in file:\n${nearestLines}\nUse these exact lines to construct a matching old_string.`,
           );
         }
         if (occurrences > 1) {
@@ -939,9 +1243,11 @@ export async function executeErenToolCall(input: {
 
       case "write_file": {
         const safePath = assertErenSafePath(args.path);
+        assertNotBinaryFile(safePath);
         if (typeof args.content !== "string") {
           throw new Error("write_file requires a string 'content' argument.");
         }
+        assertNotBinaryFile(safePath, Buffer.from(args.content, "utf8"));
         const content = args.content;
         const exists = await fileExistsOnDisk(
           session.workspaceOwnerId,
@@ -1184,9 +1490,66 @@ export async function executeErenToolCall(input: {
         break;
       }
 
+      case "update_plan": {
+        const rawSteps = args.steps;
+        if (!Array.isArray(rawSteps)) {
+          throw new Error("update_plan requires a 'steps' array.");
+        }
+        const parsedSteps: ErenPlanStep[] = [];
+        for (const item of rawSteps) {
+          if (!item || typeof item !== "object") continue;
+          const desc = String((item as Record<string, unknown>).description ?? "").trim();
+          const rawStatus = String((item as Record<string, unknown>).status ?? "pending").trim();
+          const status =
+            rawStatus === "completed" || rawStatus === "in_progress"
+              ? rawStatus
+              : "pending";
+          if (desc) {
+            parsedSteps.push({ description: desc, status });
+          }
+        }
+        if (parsedSteps.length === 0) {
+          throw new Error("update_plan requires at least one valid step with a description.");
+        }
+        session.plan = {
+          steps: parsedSteps,
+          updatedAt: new Date().toISOString(),
+        };
+        const completedCount = parsedSteps.filter((s) => s.status === "completed").length;
+        onEvent?.(
+          "plan_updated",
+          `Updated plan: ${completedCount}/${parsedSteps.length} completed`,
+          { plan: session.plan },
+        );
+        output = {
+          ok: true,
+          stepsCount: parsedSteps.length,
+          completedCount,
+          steps: parsedSteps,
+        };
+        break;
+      }
+
+      case "preview_check": {
+        const rawPath = typeof args.path === "string" ? args.path.trim() : undefined;
+        const timeoutMs =
+          typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+            ? args.timeout_ms
+            : undefined;
+        const result = await executeErenPreviewCheck({
+          workspaceOwnerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          path: rawPath,
+          timeoutMs,
+          signal,
+        });
+        output = result;
+        break;
+      }
+
       default:
         throw new Error(
-          `Unknown or disallowed tool '${toolName}'. Allowed tools: list_files, read_file, search_files, edit_file, write_file, delete_file, rename_file, run_check.`,
+          `Unknown or disallowed tool '${toolName}'. Allowed tools: list_files, read_file, search_files, edit_file, write_file, delete_file, rename_file, run_check, update_plan, preview_check.`,
         );
     }
 

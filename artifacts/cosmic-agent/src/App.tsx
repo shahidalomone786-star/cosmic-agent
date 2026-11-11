@@ -25,7 +25,7 @@ import { ChangeProposalReview } from '@/components/change-proposal-review';
 import { ControlCenter } from '@/components/control-center';
 import { CopyButton } from '@/components/motion-primitives';
 import AntigravityPanel from '@/components/antigravity-panel';
-import { ErenPanel, type ErenChangedFile } from '@/components/eren-panel';
+import { ErenPanel, ErenMultiTurnThread, type ErenChangedFile } from '@/components/eren-panel';
 import type { Stage, ToolCall } from '@/components/agent-ui-foundation';
 import type { NarrativeItem, NarrativeRunData } from '@/components/narrative-run';
 import { acceptRufloLiveEvent, parseRufloSseBlock } from './ruflo-live-client';
@@ -53,7 +53,7 @@ type Role = 'user' | 'assistant';
 type UsedSource = { path: string; startLine?: number; endLine?: number };
 type ContextUsage = { paths: string[]; sources: UsedSource[]; warnings?: string[]; approximateChars?: number; chunked?: boolean };
 type ChatMessage = { id: string; role: Role; content: string; createdAt: number; error?: boolean; streaming?: boolean; repositoryContext?: ContextUsage; attachedSkills?: string[]; attachedPromptTitle?: string };
-type Conversation = { id: string; title: string; modelId: string; messages: ChatMessage[]; updatedAt: number; projectId?: string };
+type Conversation = { id: string; title: string; modelId: string; messages: ChatMessage[]; updatedAt: number; projectId?: string; mode?: string };
 type WorkspaceProject = { projectId: string; name: string; role: 'owner' | 'collaborator' | 'viewer' };
 type RuntimeRole = 'frontend' | 'backend' | 'reviewer' | 'validator' | 'manager';
 type RuntimeSession = AgentSession & {
@@ -461,7 +461,14 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       return saved?.task ?? '';
     } catch { return ''; }
   });
-  const [erenStatus, setErenStatus] = useState<'running' | 'completed' | 'failed' | 'cancelled' | null>(null);
+  const [erenConversationId, setErenConversationId] = useState<string>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(userStorageKey(user.id, `eren-session:${localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { conversationId?: string } | null;
+      return saved?.conversationId ?? '';
+    } catch { return ''; }
+  });
+  const [erenOptimisticPrompt, setErenOptimisticPrompt] = useState<{ task: string; timestamp?: string } | null>(null);
+  const [erenStatus, setErenStatus] = useState<'running' | 'completed' | 'failed' | 'cancelled' | 'paused' | null>(null);
   const [isStartingEren, setIsStartingEren] = useState(false);
   const [editingId, setEditingId] = useState('');
   const [repository, setRepository] = useState<RepositoryRef | null>(() => {
@@ -1386,7 +1393,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                    projectId={projectId}
                    activeSessionId={erenSessionId || null}
                    optimisticTurn={erenOptimisticPrompt}
-                   onStatusChange={(nextStatus) => {
+                   onStatusChange={(nextStatus: any) => {
                      setErenStatus(nextStatus);
                      if (nextStatus !== 'running') {
                        setErenOptimisticPrompt(null);
@@ -1528,6 +1535,9 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                              <small>{model.provider} · {contextStr} · {model.capabilities.join(', ')}</small>
                            </span>
                            <span className="model-option-meta">
+                             {model.id.includes('argon') || (model.provider === 'gemini' && model.displayName.toLowerCase().includes('pro')) ? (
+                               <em className="paid-slower-badge" style={{ fontSize: '10px', opacity: 0.75, marginRight: '4px' }}>paid/slower</em>
+                             ) : null}
                              {model.releaseStage === 'preview' && <em>Preview</em>}
                              {isSelected && <Check size={14} />}
                            </span>

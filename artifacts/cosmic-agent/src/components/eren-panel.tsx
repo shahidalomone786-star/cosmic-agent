@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, ExternalLink, RotateCcw, Square } from 'lucide-react';
-import { type DiffFile, type ToolCall } from './agent-ui-foundation';
+import { CheckCircle2, ChevronDown, ChevronRight, Circle, Clock, ExternalLink, FileCode, RotateCcw, Square } from 'lucide-react';
+import { DiffView, type DiffFile, type ToolCall } from './agent-ui-foundation';
 import {
   NarrativeRun,
   renderInlineProse,
@@ -15,6 +15,16 @@ export interface ErenUsageMetrics {
   durationMs: number;
   turnCount: number;
   toolCallCount: number;
+}
+
+export interface ErenPlanStep {
+  description: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
+export interface ErenPlan {
+  steps: ErenPlanStep[];
+  updatedAt: string;
 }
 
 export interface ErenChangedFile {
@@ -32,6 +42,8 @@ export interface ErenEvent {
   type:
     | 'session_started'
     | 'narration'
+    | 'narration_chunk'
+    | 'plan_updated'
     | 'tool_started'
     | 'tool_completed'
     | 'file_changed'
@@ -39,6 +51,8 @@ export interface ErenEvent {
     | 'session_completed'
     | 'session_failed'
     | 'session_cancelled'
+    | 'session_paused'
+    | 'session_resumed'
     | 'undo_completed';
   turn?: number;
   text?: string;
@@ -71,6 +85,7 @@ export interface ErenTraceData {
   pauseReason?: string;
   summary?: string;
   error?: string;
+  plan?: ErenPlan;
   narration: string[];
   changedFiles: ErenChangedFile[];
   usage: ErenUsageMetrics;
@@ -179,6 +194,45 @@ export function buildErenNarrativeRun(
       timestamp: trace.createdAt,
     },
   ];
+
+  // If plan exists on trace, insert Claude Code-style collapsible plan checklist
+  if (trace.plan && trace.plan.steps && trace.plan.steps.length > 0) {
+    const steps = trace.plan.steps;
+    const completedCount = steps.filter((s) => s.status === 'completed').length;
+    const totalCount = steps.length;
+    items.push({
+      kind: 'custom',
+      id: `eren-plan-${trace.sessionId}`,
+      content: (
+        <details className="eren-plan-disclosure" data-testid="details-eren-plan">
+          <summary className="eren-plan-summary" data-testid="summary-eren-plan">
+            <span className="eren-plan-summary-label">
+              Plan {completedCount}/{totalCount}
+            </span>
+            <ChevronDown size={13} className="eren-plan-chevron" aria-hidden="true" />
+          </summary>
+          <ul className="eren-plan-list" data-testid="list-eren-plan">
+            {steps.map((step, sIdx) => {
+              const isDone = step.status === 'completed';
+              const inProgress = step.status === 'in_progress';
+              return (
+                <li key={sIdx} className={`eren-plan-item is-${step.status}`} data-testid={`plan-item-${sIdx}`}>
+                  {isDone ? (
+                    <CheckCircle2 size={13} className="eren-plan-icon is-completed" aria-hidden="true" />
+                  ) : inProgress ? (
+                    <Clock size={13} className="eren-plan-icon is-in-progress" aria-hidden="true" />
+                  ) : (
+                    <Circle size={13} className="eren-plan-icon is-pending" aria-hidden="true" />
+                  )}
+                  <span className={`eren-plan-text ${isDone ? 'is-completed' : ''}`}>{step.description}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      ),
+    });
+  }
 
   const changedFileByPath = new Map<string, ErenChangedFile>();
   for (const changed of trace.changedFiles) {
@@ -445,7 +499,7 @@ export function buildErenNarrativeRun(
     project: trace.projectId,
     mode: 'Eren',
     title: trace.task,
-    status: trace.status,
+    status: (trace.status === 'paused' ? 'waiting' : trace.status),
     items,
     stages: [],
     summary: undefined,
@@ -512,6 +566,15 @@ export function ErenTranscriptView({
         : 1000;
 
   const isPaused = trace.status === 'paused';
+  const [showDiffs, setShowDiffs] = useState(false);
+
+  const diffFiles: DiffFile[] = useMemo(() => {
+    return trace.changedFiles.map((cf) => toDiffFile(cf.path, cf.operation, cf.diff, cf.addedLines, cf.removedLines, cf));
+  }, [trace.changedFiles]);
+
+  const totalAdded = diffFiles.reduce((sum, f) => sum + (f.addedLines ?? 0), 0);
+  const totalRemoved = diffFiles.reduce((sum, f) => sum + (f.removedLines ?? 0), 0);
+
   const hasPreviewableChanges =
     trace.changedFiles.length > 0 && revertedFileCount === null;
 
@@ -573,32 +636,75 @@ export function ErenTranscriptView({
         </div>
       ) : (
         <div className="eren-completed-bar">
-          <details className="eren-worked-row" data-testid="details-eren-worked">
-            <summary data-testid="summary-eren-worked">
-              <span className="eren-worked-label">
-                Worked for {formatErenDuration(durationMs)} - {formatErenTokens(trace.usage.totalTokens)}
-              </span>
-              <ChevronRight size={13} className="eren-worked-chevron" aria-hidden="true" />
-            </summary>
-            <div className="eren-worked-details" data-testid="panel-eren-worked-details">
-              <span>Input: {trace.usage.inputTokens.toLocaleString()} tokens</span>
-              <span>Output: {trace.usage.outputTokens.toLocaleString()} tokens</span>
-              <span>Total: {trace.usage.totalTokens.toLocaleString()} tokens</span>
-              <span>Turns: {trace.usage.turnCount}</span>
-              <span>Tool calls: {trace.usage.toolCallCount}</span>
-              <span>Files changed: {trace.changedFiles.length}</span>
+          <div className="eren-completed-top-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', flexWrap: 'wrap', gap: '8px' }}>
+            <details className="eren-worked-row" data-testid="details-eren-worked">
+              <summary data-testid="summary-eren-worked">
+                <span className="eren-worked-label">
+                  Worked for {formatErenDuration(durationMs)} - {formatErenTokens(trace.usage.totalTokens)}
+                </span>
+                <ChevronRight size={13} className="eren-worked-chevron" aria-hidden="true" />
+              </summary>
+              <div className="eren-worked-details" data-testid="panel-eren-worked-details">
+                <span>Input: {trace.usage.inputTokens.toLocaleString()} tokens</span>
+                <span>Output: {trace.usage.outputTokens.toLocaleString()} tokens</span>
+                <span>Total: {trace.usage.totalTokens.toLocaleString()} tokens</span>
+                <span>Turns: {trace.usage.turnCount}</span>
+                <span>Tool calls: {trace.usage.toolCallCount}</span>
+                <span>Files changed: {trace.changedFiles.length}</span>
+              </div>
+            </details>
+            {hasPreviewableChanges && onOpenPreview && (
+              <button
+                type="button"
+                className="eren-open-preview-button"
+                onClick={() => onOpenPreview(trace.changedFiles)}
+                data-testid="button-eren-open-preview"
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+                <span>Open preview</span>
+              </button>
+            )}
+          </div>
+          {diffFiles.length > 0 && revertedFileCount === null && (
+            <div className="eren-diff-summary-row" data-testid="row-eren-diff-summary" style={{ marginTop: '6px', width: '100%' }}>
+              <button
+                type="button"
+                className="eren-diff-summary-toggle"
+                onClick={() => setShowDiffs((prev) => !prev)}
+                data-testid="button-eren-diff-toggle"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  background: 'none',
+                  border: 'none',
+                  cursor: 'pointer',
+                  padding: '4px 0',
+                  color: 'inherit',
+                  font: 'inherit',
+                  fontSize: '12px',
+                }}
+              >
+                <ChevronRight
+                  size={12}
+                  style={{
+                    transform: showDiffs ? 'rotate(90deg)' : 'none',
+                    transition: 'transform 0.15s ease',
+                  }}
+                  aria-hidden="true"
+                />
+                <span className="eren-diff-stats" style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                  <span>{diffFiles.length} {diffFiles.length === 1 ? 'file' : 'files'} changed</span>
+                  <span style={{ color: 'var(--color-emerald-500, #10b981)' }}>+{totalAdded}</span>
+                  <span style={{ color: 'var(--color-rose-500, #f43f5e)' }}>-{totalRemoved}</span>
+                </span>
+              </button>
+              {showDiffs && (
+                <div className="eren-diff-expanded-view" style={{ marginTop: '8px' }}>
+                  <DiffView files={diffFiles} scope="Run changes" />
+                </div>
+              )}
             </div>
-          </details>
-          {hasPreviewableChanges && onOpenPreview && (
-            <button
-              type="button"
-              className="eren-open-preview-button"
-              onClick={() => onOpenPreview(trace.changedFiles)}
-              data-testid="button-eren-open-preview"
-            >
-              <ExternalLink size={12} aria-hidden="true" />
-              <span>Open preview</span>
-            </button>
           )}
         </div>
       )}

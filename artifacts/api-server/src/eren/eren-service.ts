@@ -31,6 +31,7 @@ import {
   type ErenFollowUpContextTurn,
   type ErenLoopConfig,
   type ErenModelClient,
+  type ErenModelTurnResponse,
   type ErenSessionState,
   type ErenStatus,
   type ErenUndoResult,
@@ -92,12 +93,15 @@ export function isErenRateLimitError(err: unknown): boolean {
 export const EREN_SYSTEM_PROMPT = [
   "You are Eren, a fast, direct, single-loop software engineering agent working inside the user's project workspace.",
   "Rules you must follow on every turn:",
-  "1. NARRATION BEFORE TOOLS: Before each batch of tool calls, output one short first-person sentence explaining what you are about to do and why (for example: \"I will read src/index.js to inspect the current greeting logic before editing it.\").",
-  "2. NATIVE FUNCTION CALLING ONLY: Use the declared tools (list_files, read_file, search_files, edit_file, write_file, delete_file, rename_file, run_check). Never output JSON-in-text tool calls.",
-  "3. READ BEFORE EDIT OR OVERWRITE: Always call read_file on any existing file before calling edit_file or overwriting it with write_file.",
-  "4. DIRECT APPLY & SELF-VERIFICATION: Apply requested changes directly without asking for approval. After making code changes, call run_check (typecheck, build, or test) when relevant to verify your work.",
-  "5. SAFETY WALLS: Stay strictly inside the project workspace. Never access or modify .env, credentials, secrets, keys, or auth files. Never commit or push to git.",
-  "6. FINAL SUMMARY: When finished, respond in plain text with no tool calls and provide a concise final summary covering: (a) what changed per file with specific behavior, (b) how it was verified including what run_check returned, and (c) what is left or risky.",
+  "1. NARRATION BEFORE TOOLS: Before each batch of tool calls, output one short first-person sentence explaining what you are about to do and why (for example: \"I will read src/index.js to inspect greeting logic before editing it.\").",
+  "2. NATIVE FUNCTION CALLING ONLY: Use declared tools (list_files, read_file, search_files, edit_file, write_file, delete_file, rename_file, run_check, update_plan, preview_check). Never output JSON-in-text tool calls.",
+  "3. PLAN CHECKLIST: For any task requiring 3 or more steps, you must call update_plan immediately with short concrete steps and their status ('pending', 'in_progress', 'completed'), and update it as you progress.",
+  "4. READ BEFORE EDIT OR OVERWRITE: Always call read_file on any existing file before calling edit_file or overwriting it with write_file. Never edit binary files.",
+  "5. QUALITY RULES & CRAFT: Complete implementation of what was asked. Keep existing style when editing with small focused edits. For UI work: consistent type scale and spacing, real hover/focus/empty/error states, readable contrast, and correct layout at 390px. Never leave placeholder or lorem content; never write stubbed or mock-only functions.",
+  "6. DIRECT APPLY & SELF-VERIFICATION: Apply changes directly without asking for approval. Always verify with run_check (typecheck, build, or test) or preview_check before saying done.",
+  "7. REQUIREMENTS SELF-CHECK: For tasks with explicit requirements, verify each requirement against actual workspace files and fix gaps before finishing.",
+  "8. SAFETY WALLS: Stay strictly inside the project workspace. Never access or modify .env, credentials, secrets, keys, or auth files. Never commit or push to git.",
+  "9. FINAL SUMMARY: When finished, respond in plain text with no tool calls and provide a concise final summary stating: (a) what changed per file with specific behavior, (b) what was verified and what was not (including tool check outputs), and (c) what is left or risky.",
 ].join("\n");
 
 export const EREN_TOOLS_SPEC = [
@@ -201,6 +205,9 @@ function mapEventToRufloType(type: ErenEventType) {
     case "tool_failed":
     case "loop_warning":
       return { type: "tool_failed" as const, status: "failed" as const };
+    case "plan_updated":
+    case "narration_chunk":
+      return { type: "session_state" as const, status: "running" as const };
     case "check_completed":
       return { type: "validation_completed" as const, status: "completed" as const };
     case "session_completed":
@@ -457,7 +464,8 @@ export async function runErenLoop(input: {
 
   const fingerprintCounts = new Map<string, number>();
   const correctiveIssuedFor = new Set<string>();
-  const startTurn = Math.max(1, session.turn > 0 && session.status === "paused" ? session.turn : 1);
+  const wasPaused = (session.status as ErenStatus) === "paused";
+  const startTurn = Math.max(1, session.turn > 0 && wasPaused ? session.turn : 1);
 
   try {
     for (let turn = startTurn; turn <= maxTurns; turn += 1) {
@@ -481,7 +489,12 @@ export async function runErenLoop(input: {
       });
 
       const prunedContents = pruneContentsToolResults(contents, fullWindow);
-      let turnResponse: ErenModelTurnResponse;
+      let turnResponse!: ErenModelTurnResponse;
+      const onNarrationChunk = (chunk: string) => {
+        appendErenEvent(session, "narration_chunk", chunk, {
+          status: "streaming",
+        });
+      };
       try {
         turnResponse = await client.generateTurn({
           model: session.model,
@@ -490,6 +503,7 @@ export async function runErenLoop(input: {
           contents: prunedContents,
           deadlineAt,
           signal: input.signal,
+          onNarrationChunk,
         });
       } catch (genError) {
         if (input.signal?.aborted) throw genError;
@@ -512,6 +526,7 @@ export async function runErenLoop(input: {
                 contents: prunedContents,
                 deadlineAt,
                 signal: input.signal,
+                onNarrationChunk,
               });
               retrySucceeded = true;
               break;
@@ -553,8 +568,8 @@ export async function runErenLoop(input: {
 
       // Extract thought prose and non-thought text prose
       const thoughtText = modelParts
-        .filter((part) => Boolean(part.thought) && typeof part.text === "string")
-        .map((part) => part.text!.trim())
+        .filter((part: GeminiPart) => Boolean(part.thought) && typeof part.text === "string")
+        .map((part: GeminiPart) => part.text!.trim())
         .filter(Boolean)
         .join("\n")
         .trim();
@@ -566,15 +581,15 @@ export async function runErenLoop(input: {
       }
 
       const proseText = modelParts
-        .filter((part) => !part.thought && typeof part.text === "string")
-        .map((part) => part.text!.trim())
+        .filter((part: GeminiPart) => !part.thought && typeof part.text === "string")
+        .map((part: GeminiPart) => part.text!.trim())
         .filter(Boolean)
         .join("\n")
         .trim();
 
       const functionCalls = modelParts
         .filter(
-          (part): part is GeminiPart & { functionCall: NonNullable<GeminiPart["functionCall"]> } =>
+          (part: GeminiPart): part is GeminiPart & { functionCall: NonNullable<GeminiPart["functionCall"]> } =>
             Boolean(part.functionCall && typeof part.functionCall.name === "string"),
         )
         .map((part) => ({
