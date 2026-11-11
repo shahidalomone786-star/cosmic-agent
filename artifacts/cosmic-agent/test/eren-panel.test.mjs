@@ -353,3 +353,31 @@ test('buildErenNarrativeRun formats inline code within user bubbles', () => {
   const userItem = run.items.find((item) => item.kind === 'user');
   assert.equal(userItem?.text, 'Please edit `src/main.ts` and update `const count = 0;`');
 });
+
+test('ErenTranscriptView renders mid-run steer input while running', () => {
+  const runningTrace = {
+    sessionId: 'eren-test-running',
+    projectId: 'p1',
+    status: 'running',
+    turn: 2,
+    maxTurns: 40,
+    startTime: new Date().toISOString(),
+    events: [],
+    toolCalls: [],
+    changedFiles: [],
+    usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150, durationMs: 2000, turnCount: 2, toolCallCount: 1 },
+    plan: { steps: [] },
+  };
+
+  const html = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: runningTrace,
+      onStop: () => {},
+      onSteer: () => {},
+    }),
+  );
+
+  assert.match(html, /data-testid="status-eren-running"/);
+  assert.match(html, /data-testid="input-eren-steer"/);
+  assert.match(html, /data-testid="button-eren-steer"/);
+});

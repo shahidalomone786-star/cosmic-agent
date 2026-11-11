@@ -1,3 +1,4 @@
+import { recoverInterruptedErenSessionsOnStartup } from "./eren/eren-service";
 import type net from "node:net";
 import app from "./app";
 import { logger } from "./lib/logger";
@@ -40,6 +41,7 @@ const server = app.listen(port, "0.0.0.0", (err) => {
   }
 
   logger.info({ port }, "Server listening");
+  void recoverInterruptedErenSessionsOnStartup();
 });
 
 server.on("upgrade", (req, socket, head) => {

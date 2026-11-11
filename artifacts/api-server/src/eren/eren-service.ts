@@ -97,11 +97,12 @@ export const EREN_SYSTEM_PROMPT = [
   "2. NATIVE FUNCTION CALLING ONLY: Use declared tools (list_files, read_file, search_files, edit_file, write_file, delete_file, rename_file, run_check, update_plan, preview_check). Never output JSON-in-text tool calls.",
   "3. PLAN CHECKLIST: For any task requiring 3 or more steps, you must call update_plan immediately with short concrete steps and their status ('pending', 'in_progress', 'completed'), and update it as you progress.",
   "4. READ BEFORE EDIT OR OVERWRITE: Always call read_file on any existing file before calling edit_file or overwriting it with write_file. Never edit binary files.",
-  "5. QUALITY RULES & CRAFT: Complete implementation of what was asked. Keep existing style when editing with small focused edits. For UI work: consistent type scale and spacing, real hover/focus/empty/error states, readable contrast, and correct layout at 390px. Never leave placeholder or lorem content; never write stubbed or mock-only functions.",
-  "6. DIRECT APPLY & SELF-VERIFICATION: Apply changes directly without asking for approval. Always verify with run_check (typecheck, build, or test) or preview_check before saying done.",
-  "7. REQUIREMENTS SELF-CHECK: For tasks with explicit requirements, verify each requirement against actual workspace files and fix gaps before finishing.",
-  "8. SAFETY WALLS: Stay strictly inside the project workspace. Never access or modify .env, credentials, secrets, keys, or auth files. Never commit or push to git.",
-  "9. FINAL SUMMARY: When finished, respond in plain text with no tool calls and provide a concise final summary stating: (a) what changed per file with specific behavior, (b) what was verified and what was not (including tool check outputs), and (c) what is left or risky.",
+  "5. QUALITY RULES & UI CRAFT: Complete implementation of what was asked. For any web/UI task: hero = headline + subheadline + call-to-action + visual element; nav with links; no empty sections (every section has specific real copy; portfolio/gallery needs at least 3 items with title, one-line description, and a visual built from CSS/SVG/gradients; no lorem ipsum; no external image URLs); glassmorphism requires a gradient or image behind the glass; type scale and spacing scale defined as CSS variables; hover/focus/active states; fully responsive at 390px; at least one meaningful animation respecting prefers-reduced-motion.",
+  "6. DIRECT APPLY & VISUAL SELF-REVIEW: Apply changes directly. After UI work, call preview_screenshot (up to 2 times per run) or preview_check to visually inspect entry pages at 1440px and 390px viewports, and immediately fix observed console errors, failed requests, or 390px horizontal overflow before saying done.",
+  "7. REQUIREMENTS TRACEABILITY: Before finishing, list each explicit user requirement with the file/selector that satisfies it and fix any gaps.",
+  "8. PROJECT CONVENTIONS: When EREN.md exists in the workspace root, follow its conventions and commands strictly.",
+  "9. SAFETY WALLS: Stay strictly inside the project workspace. Never access or modify .env, credentials, secrets, keys, or auth files. Never commit or push to git.",
+  "10. FINAL SUMMARY: When finished, respond in plain text with no tool calls and provide a concise final summary stating: (a) what changed per file with specific behavior, (b) what was verified and what was not (including tool check outputs), and (c) what is left or risky.",
 ].join("\n");
 
 export const EREN_TOOLS_SPEC = [
@@ -484,6 +485,21 @@ export async function runErenLoop(input: {
       }
 
       session.turn = turn;
+
+      // Check for mid-run user steering instruction
+      const queuedSteers = midRunSteeringQueues.get(session.id);
+      if (queuedSteers && queuedSteers.length > 0) {
+        const steerMsg = queuedSteers.shift()!;
+        appendErenEvent(session, "narration", `User steered mid-run: "${steerMsg}"`, {
+          status: "running",
+        });
+        session.narrationLog.push(`User steered mid-run: "${steerMsg}"`);
+        contents.push({
+          role: "user",
+          parts: [{ text: `User direction mid-run: ${steerMsg}` }],
+        });
+      }
+
       appendErenEvent(session, "turn_started", `Starting turn ${turn}`, {
         status: "running",
       });
@@ -747,6 +763,8 @@ export async function runErenLoop(input: {
     });
     await persistErenSession(session);
     return session;
+  } finally {
+    releaseProjectLock(session.projectId, session.conversationId);
   }
 }
 
@@ -794,7 +812,10 @@ export function createInitialErenSessionState(input: {
     readFilesInRun: [],
     ...(input.priorTurnsSummary ? { priorTurnsSummary: input.priorTurnsSummary } : {}),
   };
-  appendErenEvent(session, "session_started", "Eren session created.", {
+
+
+
+    appendErenEvent(session, "session_started", "Eren session created.", {
     status: "queued",
   });
   return session;
@@ -1165,4 +1186,58 @@ export async function subscribeErenSessionEvents(
     replay,
     unsubscribe: sub.unsubscribe,
   };
+}
+
+
+// Mid-run steer support
+const midRunSteeringQueues = new Map<string, string[]>();
+
+export function queueErenSteer(sessionId: string, instruction: string): boolean {
+  if (!midRunSteeringQueues.has(sessionId)) {
+    midRunSteeringQueues.set(sessionId, []);
+  }
+  midRunSteeringQueues.get(sessionId)!.push(instruction.trim());
+  return true;
+}
+
+// Per-project active run locks
+const projectActiveRuns = new Map<string, string>();
+
+export function acquireProjectLock(projectId: string, sessionId: string): boolean {
+  const existing = projectActiveRuns.get(projectId);
+  if (existing && existing !== sessionId) {
+    return false;
+  }
+  projectActiveRuns.set(projectId, sessionId);
+  return true;
+}
+
+export function releaseProjectLock(projectId: string, sessionId: string): void {
+  if (projectActiveRuns.get(projectId) === sessionId) {
+    projectActiveRuns.delete(projectId);
+  }
+}
+
+export async function recoverInterruptedErenSessionsOnStartup(): Promise<number> {
+  try {
+    const orphaned = await db
+      .select()
+      .from(agentSessionsTable)
+      .where(and(eq(agentSessionsTable.mode, "eren"), eq(agentSessionsTable.status, "running")));
+
+    for (const record of orphaned) {
+      const state = record.state as any;
+      if (state) {
+        state.status = "interrupted";
+        state.error = "Server restarted while this Eren session was running.";
+        await db
+          .update(agentSessionsTable)
+          .set({ status: "interrupted", state, updatedAt: new Date() })
+          .where(eq(agentSessionsTable.id, record.id));
+      }
+    }
+    return orphaned.length;
+  } catch {
+    return 0;
+  }
 }

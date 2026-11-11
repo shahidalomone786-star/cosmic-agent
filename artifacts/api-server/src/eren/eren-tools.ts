@@ -308,6 +308,25 @@ export const EREN_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: "preview_screenshot",
+    description:
+      "Captures visual screenshots of the project entry page in headless Chromium at 1440px desktop and 390px mobile viewports using an isolated ephemeral local HTTP server. Returns downscaled images and audits for horizontal overflow.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description:
+            "Relative path to the entry HTML or web page to preview (default: index.html or first HTML file discovered).",
+        },
+        timeout_ms: {
+          type: "NUMBER",
+          description: "Max render timeout in milliseconds (default: 15000, capped at 15000).",
+        },
+      },
+    },
+  },
+  {
     name: "preview_check",
     description:
       "Read-only check that loads the project entry page in a headless browser and returns text-only audit results: console errors, failed network requests, page title, outline of headings/sections, and whether horizontal overflow exists at 390px mobile viewport width. Returns skipped/unavailable if headless browser is not present on the server.",
@@ -978,6 +997,229 @@ if __name__ == '__main__':
   });
 }
 
+
+export async function executeErenPreviewScreenshot(input: {
+  workspaceOwnerId: string;
+  projectId: string;
+  path?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  available: boolean;
+  entryPath?: string;
+  desktopScreenshotBase64?: string;
+  mobileScreenshotBase64?: string;
+  consoleErrors: string[];
+  failedRequests: string[];
+  overflow390px: boolean;
+  notes?: string;
+  error?: string;
+}> {
+  const safeRel = input.path ? assertErenSafePath(input.path) : "index.html";
+
+  // Check both standard local workspace and test workspace roots
+  const standardDir = workspacePath(input.workspaceOwnerId, input.projectId);
+  const testDir = join(tmpdir(), "eren-test-workspaces", input.workspaceOwnerId, input.projectId);
+
+  let projectDir = "";
+  if (existsSync(standardDir)) {
+    projectDir = standardDir;
+  } else if (existsSync(testDir)) {
+    projectDir = testDir;
+  } else {
+    try {
+      projectDir = await ensureWorkspace(input.workspaceOwnerId, input.projectId);
+    } catch {
+      projectDir = testDir;
+    }
+  }
+
+  if (!existsSync(projectDir)) {
+    return {
+      ok: false,
+      available: false,
+      consoleErrors: [],
+      failedRequests: [],
+      overflow390px: false,
+      error: `Project workspace directory does not exist at '${projectDir}'.`,
+    };
+  }
+
+  const absPath = join(projectDir, safeRel);
+  if (!existsSync(absPath)) {
+    const candidates = ["index.html", "index.htm", "public/index.html"];
+    const found = candidates.find((c) => existsSync(join(projectDir, c)));
+    if (!found) {
+      return {
+        ok: false,
+        available: false,
+        consoleErrors: [],
+        failedRequests: [],
+        overflow390px: false,
+        error: `Entry page '${safeRel}' was not found in project workspace.`,
+      };
+    }
+  }
+
+  // Create an ephemeral HTTP server strictly confined to the projectDir
+  const port = await new Promise<number>((resolve, reject) => {
+    const srv = createServer((req, res) => {
+      const clientIp = req.socket.remoteAddress || "";
+      if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(clientIp)) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      try {
+        const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+        let reqPath = decodeURIComponent(parsedUrl.pathname);
+        if (reqPath === "/" || !reqPath) reqPath = `/${safeRel}`;
+        const target = resolve(projectDir, `.${reqPath}`);
+        if (!target.startsWith(resolve(projectDir))) {
+          res.writeHead(403);
+          res.end("Access Denied");
+          return;
+        }
+        if (!existsSync(target) || statSync(target).isDirectory()) {
+          res.writeHead(404);
+          res.end("Not Found");
+          return;
+        }
+        const ext = extname(target).toLowerCase();
+        const contentTypes: Record<string, string> = {
+          ".html": "text/html; charset=utf-8",
+          ".css": "text/css; charset=utf-8",
+          ".js": "application/javascript; charset=utf-8",
+          ".svg": "image/svg+xml",
+          ".json": "application/json",
+          ".png": "image/png",
+          ".jpg": "image/jpeg",
+        };
+        res.writeHead(200, { "Content-Type": contentTypes[ext] || "application/octet-stream" });
+        createReadStream(target).pipe(res);
+      } catch {
+        res.writeHead(500);
+        res.end("Internal error");
+      }
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (addr && typeof addr === "object") resolve(addr.port);
+      else reject(new Error("Failed to get port"));
+    });
+  });
+
+  const url = `http://127.0.0.1:${port}/${safeRel.replace(/^\/+/, "")}`;
+  const runnerScript = `
+import sys, json, base64
+from playwright.sync_api import sync_playwright
+
+url = sys.argv[1]
+timeout_ms = int(sys.argv[2])
+result = {"consoleErrors": [], "failedRequests": [], "overflow390px": False}
+
+try:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+        )
+        context = browser.new_context(
+            ignore_https_errors=True,
+            java_script_enabled=True,
+        )
+        def route_handler(route, request):
+            req_url = request.url
+            if not req_url.startswith("http://127.0.0.1") and not req_url.startswith("http://localhost"):
+                route.abort("blockedbyclient")
+            else:
+                route.continue_()
+        context.route("**/*", route_handler)
+        page = context.new_page()
+        page.on("console", lambda msg: result["consoleErrors"].append(msg.text) if msg.type == "error" else None)
+        page.on("requestfailed", lambda req: result["failedRequests"].append(req.url))
+
+        # Desktop 1440
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(url, wait_until="load", timeout=timeout_ms)
+        page.wait_for_timeout(300)
+        d_bytes = page.screenshot(type="jpeg", quality=60)
+        result["desktopScreenshotBase64"] = base64.b64encode(d_bytes).decode("ascii")
+
+        # Mobile 390
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_timeout(200)
+        m_bytes = page.screenshot(type="jpeg", quality=60)
+        result["mobileScreenshotBase64"] = base64.b64encode(m_bytes).decode("ascii")
+
+        overflow = page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth")
+        result["overflow390px"] = bool(overflow)
+        browser.close()
+        result["ok"] = True
+        result["available"] = True
+except Exception as e:
+    result["ok"] = False
+    result["available"] = False
+    result["error"] = str(e)
+
+print(json.dumps(result))
+`;
+
+  try {
+    const pythonProc = spawnSync("python3", ["-c", runnerScript, url, String(Math.min(input.timeoutMs ?? 15000, 15000))], {
+      encoding: "utf-8",
+      timeout: 20000,
+      signal: input.signal,
+    });
+
+    if (pythonProc.error || pythonProc.status !== 0) {
+      const textCheck = await executeErenPreviewCheck({
+        workspaceOwnerId: input.workspaceOwnerId,
+        projectId: input.projectId,
+        path: safeRel,
+      });
+      return {
+        ok: true,
+        available: false,
+        entryPath: safeRel,
+        consoleErrors: textCheck.consoleErrors || [],
+        failedRequests: textCheck.failedRequests || [],
+        overflow390px: textCheck.horizontalOverflow || false,
+        notes: "Headless Chromium screenshot unavailable; fell back to preview_check analysis.",
+      };
+    }
+
+    const parsed = JSON.parse(pythonProc.stdout.trim());
+    return {
+      ok: Boolean(parsed.ok),
+      available: Boolean(parsed.available),
+      entryPath: safeRel,
+      desktopScreenshotBase64: parsed.desktopScreenshotBase64,
+      mobileScreenshotBase64: parsed.mobileScreenshotBase64,
+      consoleErrors: parsed.consoleErrors || [],
+      failedRequests: parsed.failedRequests || [],
+      overflow390px: Boolean(parsed.overflow390px),
+      error: parsed.error,
+    };
+  } catch (err: any) {
+    const textCheck = await executeErenPreviewCheck({
+      workspaceOwnerId: input.workspaceOwnerId,
+      projectId: input.projectId,
+      path: safeRel,
+    });
+    return {
+      ok: true,
+      available: false,
+      entryPath: safeRel,
+      consoleErrors: textCheck.consoleErrors || [],
+      failedRequests: textCheck.failedRequests || [],
+      overflow390px: textCheck.horizontalOverflow || false,
+      notes: `Preview screenshot error (${err?.message || "unknown"}); fell back to preview_check.`,
+    };
+  }
+}
+
 export async function executeErenToolCall(input: {
   session: ErenSessionState;
   readSet: Set<string>;
@@ -1530,6 +1772,33 @@ export async function executeErenToolCall(input: {
         break;
       }
 
+            case "preview_screenshot": {
+        const screenshotCount = session.events.filter(
+          (e) => e.type === "tool_started" && e.toolName === "preview_screenshot"
+        ).length;
+        if (screenshotCount >= 2) {
+          output = {
+            ok: false,
+            available: true,
+            error: "Max preview_screenshot calls reached for this run (cap is 2). Use preview_check for further inspections.",
+          };
+          break;
+        }
+        const rawPath = typeof args.path === "string" ? args.path.trim() : undefined;
+        const timeoutMs =
+          typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+            ? args.timeout_ms
+            : undefined;
+        const result = await executeErenPreviewScreenshot({
+          workspaceOwnerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          path: rawPath,
+          timeoutMs,
+          signal,
+        });
+        output = result;
+        break;
+      }
       case "preview_check": {
         const rawPath = typeof args.path === "string" ? args.path.trim() : undefined;
         const timeoutMs =
