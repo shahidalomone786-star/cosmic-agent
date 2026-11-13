@@ -31,6 +31,9 @@ export type ToolCall = {
   id: string;
   tool: string;
   label?: string;
+  kind: 'read' | 'search' | 'edit' | 'create' | 'rename' | 'delete' | 'command' | 'preview' | 'error';
+  verb: string;
+  target?: string;
   status: AgentUiStatus;
   summary?: string;
   args?: unknown;
@@ -38,6 +41,7 @@ export type ToolCall = {
   error?: string;
   durationMs?: number;
   timestamp?: string;
+  detail?: string;
   diffFile?: DiffFile;
 };
 
@@ -205,36 +209,10 @@ export function ToolGlyph({ tool, size = 17 }: { tool: string; size?: number }) 
 export function ToolCallCard({ call, defaultExpanded = false, icon }: { call: ToolCall | ToolCallGroup; defaultExpanded?: boolean; icon?: ReactNode }) {
   const [open, setOpen] = useState(defaultExpanded);
   const grouped = 'count' in call ? call : { ...call, count: 1, callIds: [call.id], equivalentCalls: [call] };
-  const detail = grouped.error ?? grouped.result ?? formatJson(grouped.args);
-  return <article className={`agent-ui-tool-card ${grouped.status}`} data-testid={`card-tool-call-${grouped.id}`}>
-    <button
-      type="button"
-      className="agent-ui-card-trigger"
-      aria-expanded={open}
-      aria-controls={`tool-call-details-${grouped.id}`}
-      data-testid={`button-tool-call-${grouped.id}`}
-      onClick={() => setOpen((value) => !value)}
-    >
-       <span className="agent-ui-tool-icon-stack" aria-hidden="true">
-         {grouped.equivalentCalls.slice(0, 3).map((equivalent, index) => <span key={`${equivalent.id}-${index}`} className="agent-ui-tool-icon">{icon ?? toolIconFor(equivalent.tool)}</span>)}
-       </span>
-        <span className="agent-ui-tool-line"><strong>{grouped.label ?? grouped.tool}</strong>{grouped.summary && <span>{grouped.summary}</span>}</span>
-       <span className="agent-ui-card-meta">{grouped.count > 1 && <span className="agent-ui-muted">{grouped.count} calls</span>}<span className="agent-ui-tool-status">{statusLabel(grouped.status)}</span><ChevronDown size={15} className={open ? 'agent-ui-chevron open' : 'agent-ui-chevron'} aria-hidden="true" /></span>
-    </button>
-    {open && <div className="agent-ui-card-details" id={`tool-call-details-${grouped.id}`} data-testid={`details-tool-call-${grouped.id}`}>
-        <p className="agent-ui-detail-meta">Tool <code>{grouped.tool}</code> · Call <code>{grouped.callIds.join(', ')}</code>{grouped.durationMs !== undefined && <> · {grouped.durationMs} ms</>}</p>
-      {detail && <pre className={grouped.error ? 'agent-ui-output error' : 'agent-ui-output'}>{detail}</pre>}
-    </div>}
-  </article>;
-}
-
-export function ReasoningBlock({ title = 'Thinking', summary, content, status = 'complete', defaultCollapsed = true }: ReasoningBlockProps) {
-  return <details className={`agent-ui-reasoning-block ${status}`} open={!defaultCollapsed} data-testid="block-reasoning">
-    <summary className="agent-ui-reasoning-summary" data-testid="button-reasoning-toggle">
-      <span className="agent-ui-card-icon"><Brain size={15} aria-hidden="true" /></span>
-      <strong>{title}</strong>
-      <ChevronRight size={15} className="agent-ui-chevron" aria-hidden="true" />
-    </summary>
+  const detail = grouped.error ?? grouped.result ?? grouped.detail ?? formatJson(grouped.args);
+  // Format the human-readable detail line based on kind
+  let detailLine = "";
+  const kind = grouped.kind;
     <div className="agent-ui-reasoning-body">
       {summary && <p>{summary}</p>}
       {content && <p>{content}</p>}
