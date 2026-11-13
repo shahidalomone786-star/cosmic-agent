@@ -582,8 +582,7 @@ export function ErenTranscriptView({
 
   const footerNode = (
     <div className="eren-transcript-footer">
-      {isPaused ? (
-      {terminalMode === "shell" && (
+      terminalMode === "shell" && (
         <div className="eren-terminal-banner" data-testid="terminal-mode-banner" style={{display: "block", background: "var(--color-rose-500, #f43f5e)", color: "white", padding: "8px 12px", marginBottom: "12px", fontSize: "12px", fontWeight: "500", borderRadius: "4px"}}>
           <span>Terminal: shell (trusted instance)</span>
         </div>
@@ -874,7 +873,8 @@ export function ErenPanel({
           events: [],
         };
 
-        if (base.events.some((ev) => ev.id === incoming.id)) {
+        const incomingDedupeKey = `${incoming.sessionId}:${incoming.sequence ?? incoming.id ?? 0}`;
+        if (base.events.some((ev) => `${ev.sessionId}:${ev.sequence ?? ev.id ?? 0}` === incomingDedupeKey)) {
           return base;
         }
 
