@@ -502,6 +502,10 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const serverConversationIdsRef = useRef<Set<string>>(new Set());
   const pendingConversationWritesRef = useRef<Map<string, Promise<void>>>(new Map());
   const executionEpochRef = useRef(0);
+  // clientRequestId kept stable for the lifetime of one Eren send attempt so a
+  // retry / double-fire of the same intent hits the server-side idempotency
+  // registry and returns the existing session instead of starting a duplicate.
+  const erenClientRequestIdRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const active = conversations.find((conversation) => conversation.id === activeId) ?? null;
@@ -1030,21 +1034,33 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       setErenStatus('running');
       setIsStartingEren(true);
       const targetConvId = erenConversationId || (active?.mode === 'eren' ? active.id : undefined);
+      const clientRequestId =
+        erenClientRequestIdRef.current ?? crypto.randomUUID();
+      erenClientRequestIdRef.current = clientRequestId;
 
       try {
-        const next = await apiJson<{ sessionId: string; conversationId: string; status: string }>('/api/eren/sessions', {
+        const next = await apiJson<{
+          sessionId: string;
+          conversationId: string;
+          status: string;
+          deduplicated?: boolean;
+          replayed?: boolean;
+          clientRequestId?: string;
+        }>('/api/eren/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             task: text,
             projectId,
             model: selectedModel.id,
+            clientRequestId,
             ...(targetConvId ? { conversationId: targetConvId } : {}),
           }),
         });
         if (!next.sessionId) throw new Error('Eren did not return a session.');
         if (executionEpoch !== executionEpochRef.current) return;
         setErenSessionId(next.sessionId);
+        erenClientRequestIdRef.current = null;
         if (next.conversationId) {
           setErenConversationId(next.conversationId);
           setActiveId(next.conversationId);

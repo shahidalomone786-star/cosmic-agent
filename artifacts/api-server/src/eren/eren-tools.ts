@@ -278,7 +278,86 @@ export const EREN_FUNCTION_DECLARATIONS = [
     },
   },
   {
-    name: "update_plan",
+    name:   {
+    name: "run_command",
+    description:
+      "Run a non-interactive shell command in the project workspace (terminal mode only). Uses a scrubbed environment (PATH, HOME=temp dir, LANG, CI=1, NODE_ENV only); timeout configurable (default 120s); kills process tree on timeout or Stop; returns exit code, duration, and head+tail of output capped at ~20 KB. A deny list (sudo, rm -rf /, curl|sh patterns) is only a speed bump; shell mode is not a sandbox and only usable on a single-user instance.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        command: {
+          type: "STRING",
+          description: "The shell command to execute.",
+        },
+        cwd: {
+          type: "STRING",
+          description: "Optional project-relative working directory (default: project root).",
+        },
+        timeout_ms: {
+          type: "INTEGER",
+          description: "Optional timeout in milliseconds (default 120000).",
+        },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "start_process",
+    description:
+      "Start a long-lived shell process in the project workspace (terminal mode only). Max 1 running process per project; the server picks a free port and passes it as PORT; stopped on Stop, session end or 15 min idle. Shell mode is not a sandbox; real multi-user hosting needs a per-run container.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: {
+          type: "STRING",
+          description: "A name for the process (display purpose).",
+        },
+        command: {
+          type: "STRING",
+          description: "The shell command to execute.",
+        },
+        cwd: {
+          type: "STRING",
+          description: "Optional project-relative working directory (default: project root).",
+        },
+      },
+      required: ["name", "command"],
+    },
+  },
+  {
+    name: "read_process_logs",
+    description:
+      "Read logs from a long-lived process started via start_process. Provides a tail of the process output log (default 50 lines).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: {
+          type: "STRING",
+          description: "The name of the process started via start_process.",
+        },
+        tail: {
+          type: "INTEGER",
+          description: "Number of last lines to return (default 50).",
+        },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "stop_process",
+    description:
+      "Stop a long-lived process started via start_process. Max 1 running process per project.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: {
+          type: "STRING",
+          description: "The name of the process to stop.",
+        },
+      },
+      required: ["name"],
+    },
+  },"update_plan",
     description:
       "Update the live plan checklist for this task. You must call this tool for any task that requires 3 or more steps. Provide short, concrete steps with their current status ('pending', 'in_progress', or 'completed').",
     parameters: {
@@ -1729,6 +1808,104 @@ export async function executeErenToolCall(input: {
           checkResult,
         );
         output = checkResult;
+        break;
+      }
+
+
+      case "run_command": {
+        const rawCommand = typeof args.command === "string" ? args.command.trim() : "";
+        if (!rawCommand) {
+          throw new Error("run_command requires a 'command' argument.");
+        }
+        if (process.env.EREN_TERMINAL_MODE?.trim().toLowerCase() !== "shell") {
+          throw new Error("run_command is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
+        }
+        if (commandMatchesDenyList(rawCommand)) {
+          throw new Error("Command matches the terminal deny list (sudo, rm -rf /, curl|sh, ...).");
+        }
+        const result = await runCommand({
+          userId: session.ownerId,
+          projectId: session.projectId,
+          command: rawCommand,
+          cwd: typeof args.cwd === "string" ? args.cwd : ".",
+          timeoutMs: typeof args.timeout_ms === "number" && args.timeout_ms > 0 ? args.timeout_ms : DEFAULT_COMMAND_TIMEOUT_MS,
+        });
+        onEvent?.(
+          "check_completed",
+          `run_command completed (exit ${result.exitCode}) (${result.durationMs}ms)`,
+          result,
+        );
+        output = result;
+        break;
+      }
+
+      case "start_process": {
+        const rawName = typeof args.name === "string" ? args.name.trim() : "";
+        const rawCommand = typeof args.command === "string" ? args.command.trim() : "";
+        if (!rawName) {
+          throw new Error("start_process requires a 'name' argument.");
+        }
+        if (!rawCommand) {
+          throw new Error("start_process requires a 'command' argument.");
+        }
+        if (process.env.EREN_TERMINAL_MODE?.trim().toLowerCase() !== "shell") {
+          throw new Error("start_process is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
+        }
+        if (commandMatchesDenyList(rawCommand)) {
+          throw new Error("Command matches the terminal deny list.");
+        }
+        const result = await startProcessWithPort({
+          userId: session.ownerId,
+          projectId: session.projectId,
+          name: rawName,
+          command: rawCommand,
+          cwd: typeof args.cwd === "string" ? args.cwd : ".",
+        });
+        onEvent?.(
+          "check_completed",
+          `start_process '${rawName}' started on port ${result.port}`,
+          result,
+        );
+        output = result;
+        break;
+      }
+
+      case "read_process_logs": {
+        const rawName = typeof args.name === "string" ? args.name.trim() : "";
+        if (!rawName) {
+          throw new Error("read_process_logs requires a 'name' argument.");
+        }
+        const result = await readProcessLogs({
+          userId: session.ownerId,
+          projectId: session.projectId,
+          name: rawName,
+          tail: typeof args.tail === "number" && args.tail > 0 ? args.tail : 50,
+        });
+        onEvent?.(
+          "check_completed",
+          `read_process_logs for '${rawName}': ${result.logs.length} lines`,
+          result,
+        );
+        output = result;
+        break;
+      }
+
+      case "stop_process": {
+        const rawName = typeof args.name === "string" ? args.name.trim() : "";
+        if (!rawName) {
+          throw new Error("stop_process requires a 'name' argument.");
+        }
+        const result = stopProcess({
+          userId: session.ownerId,
+          projectId: session.projectId,
+          name: rawName,
+        });
+        onEvent?.(
+          "check_completed",
+          `stop_process '${rawName}' stopped: ${result.stopped}`,
+          result,
+        );
+        output = result;
         break;
       }
 

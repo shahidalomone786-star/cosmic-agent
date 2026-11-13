@@ -7,6 +7,8 @@ import {
   ErenError,
   getErenSession,
   listErenSessions,
+  lookupClientSession,
+  registerClientSession,
   resumeErenSession,
   startErenSession,
   subscribeErenSessionEvents,
@@ -14,7 +16,14 @@ import {
   queueErenSteer,
   acquireProjectLock,
   releaseProjectLock,
-} from "../eren/eren-service";
+  runCommand,
+  startProcessWithPort,
+  readProcessLogs,
+  stopProcess,
+  stopProcessesForProject,
+  isShellTerminalMode,
+  getTerminalMode,
+} from "../eren/eren-terminal";
 import { EREN_BENCHMARK_MODELS, EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
 
 const router: IRouter = Router();
@@ -55,6 +64,11 @@ router.post("/eren/sessions", async (req, res) => {
           ? req.body.goal.trim()
           : "";
     const model = normalizeModel(req.body?.model);
+    const clientRequestId =
+      typeof req.body?.clientRequestId === "string" &&
+      req.body.clientRequestId.trim()
+        ? req.body.clientRequestId.trim()
+        : undefined;
 
     if (!task) {
       res.status(400).json({ error: "task (or goal) is required." });
@@ -108,6 +122,29 @@ router.post("/eren/sessions", async (req, res) => {
     }
 
 
+    // Idempotency: if this clientRequestId already produced a session, return it
+    // instead of starting a duplicate run (covers double submit / page resubmit).
+    if (clientRequestId) {
+      const existing = lookupClientSession(clientRequestId);
+      if (existing) {
+        const session = await getErenSession(userId, existing.sessionId);
+        if (session) {
+          res.status(200).json({
+            sessionId: session.id,
+            id: session.id,
+            conversationId: session.conversationId,
+            turnOrder: session.turnOrder,
+            status: session.status,
+            deduplicated: true,
+            replayed: true,
+            clientRequestId,
+            session,
+          });
+          return;
+        }
+      }
+    }
+
     // Enforce per-project run lock
     if (!acquireProjectLock(projectId, conversationId)) {
       res.status(409).json({
@@ -125,6 +162,7 @@ router.post("/eren/sessions", async (req, res) => {
       task,
       model,
       priorTurns,
+      clientRequestId,
     });
 
     await db
@@ -140,6 +178,7 @@ router.post("/eren/sessions", async (req, res) => {
       turnOrder,
       status: session.status,
       deduplicated,
+      clientRequestId,
       session,
     });
   } catch (error) {
@@ -382,6 +421,135 @@ router.post("/eren/sessions/:sessionId/steer", async (req, res) => {
 
   queueErenSteer(sessionId, instruction);
   res.status(200).json({ ok: true, queued: true, instruction });
+});
+
+// Require shell mode for all terminal routes.
+function requireShellMode(res: Response): boolean {
+  if (!isShellTerminalMode()) {
+    res.status(403).json({
+      error: "Terminal shell mode is not enabled. Set EREN_TERMINAL_MODE=shell.",
+      code: "terminal_mode_not_shell",
+    });
+    return false;
+  }
+  return true;
+}
+
+// POST /api/eren/terminal/run -> run a non-interactive shell command
+router.post("/eren/terminal/run", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  if (!requireShellMode(res)) return;
+
+  const projectId =
+    typeof req.body?.projectId === "string" && req.body.projectId.trim()
+      ? req.body.projectId.trim()
+      : "default";
+  const command =
+    typeof req.body?.command === "string" ? req.body.command : "";
+  const cwd =
+    typeof req.body?.cwd === "string" && req.body.cwd.trim()
+      ? req.body.cwd.trim()
+      : undefined;
+  const timeoutMs =
+    typeof req.body?.timeoutMs === "number" && Number.isFinite(req.body.timeoutMs)
+      ? req.body.timeoutMs
+      : undefined;
+
+  if (!command.trim()) {
+    res.status(400).json({ error: "command is required." });
+    return;
+  }
+
+  try {
+    const result = await runCommand({ userId, projectId, command, cwd, timeoutMs });
+    res.status(200).json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "run_command failed.";
+    res.status(400).json({ error: message, code: "run_command_failed" });
+  }
+});
+
+// POST /api/eren/terminal/start -> start a long-lived process (max 1 per project)
+router.post("/eren/terminal/start", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  if (!requireShellMode(res)) return;
+
+  const projectId =
+    typeof req.body?.projectId === "string" && req.body.projectId.trim()
+      ? req.body.projectId.trim()
+      : "default";
+  const name =
+    typeof req.body?.name === "string" && req.body.name.trim()
+      ? req.body.name.trim()
+      : `proc-${Date.now()}`;
+  const command =
+    typeof req.body?.command === "string" ? req.body.command : "";
+  const cwd =
+    typeof req.body?.cwd === "string" && req.body.cwd.trim()
+      ? req.body.cwd.trim()
+      : undefined;
+
+  if (!command.trim()) {
+    res.status(400).json({ error: "command is required." });
+    return;
+  }
+
+  try {
+    const result = await startProcessWithPort({
+      userId,
+      projectId,
+      name,
+      command,
+      cwd,
+    });
+    res.status(200).json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "start_process failed.";
+    res.status(400).json({ error: message, code: "start_process_failed" });
+  }
+});
+
+// GET /api/eren/terminal/logs/:name -> read process logs
+router.get("/eren/terminal/logs/:name", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  if (!requireShellMode(res)) return;
+
+  const projectId =
+    typeof req.query.projectId === "string" ? req.query.projectId : "default";
+  const name = req.params.name;
+  const tail =
+    typeof req.query.tail === "string" ? parseInt(req.query.tail, 10) : 50;
+
+  const logs = readProcessLogs({ userId, projectId, name, tail });
+  if (!logs) {
+    res.status(404).json({ error: "Process not found.", code: "process_not_found" });
+    return;
+  }
+  res.status(200).json(logs);
+});
+
+// POST /api/eren/terminal/stop/:name -> stop a long-lived process
+router.post("/eren/terminal/stop/:name", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  if (!requireShellMode(res)) return;
+
+  const projectId =
+    typeof req.body?.projectId === "string" && req.body.projectId.trim()
+      ? req.body.projectId.trim()
+      : "default";
+  const name = req.params.name;
+
+  const result = stopProcess({ userId, projectId, name });
+  res.status(200).json(result);
+});
+
+// GET /api/eren/terminal/mode -> report current terminal mode
+router.get("/eren/terminal/mode", (_req, res) => {
+  res.status(200).json({ mode: getTerminalMode(), shell: isShellTerminalMode() });
 });
 
 export default router;
