@@ -39,6 +39,7 @@ import {
   type GeminiPart,
 } from "./eren-types";
 import { undoRun } from "./eren-undo";
+import { stopProcessesForProject } from "./eren-terminal";
 
 export const EREN_FOLLOW_UP_CONTEXT_CAP_CHARS = 8000;
 
@@ -104,6 +105,17 @@ export const EREN_SYSTEM_PROMPT = [
   "9. SAFETY WALLS: Stay strictly inside the project workspace. Never access or modify .env, credentials, secrets, keys, or auth files. Never commit or push to git.",
   "10. FINAL SUMMARY: When finished, respond in plain text with no tool calls and provide a concise final summary stating: (a) what changed per file with specific behavior, (b) what was verified and what was not (including tool check outputs), and (c) what is left or risky.",
 ].join("\n");
+
+export function getErenSystemPrompt(): string {
+  const base = [EREN_SYSTEM_PROMPT];
+  if (isShellTerminalMode()) {
+    base.push(
+      "TERMINAL (shell mode): You may run project commands via run_command to install dependencies, run the test suite, run the build, start a dev server, and read logs. Prefer run_check for verification unless you need a custom command. Never use the terminal to read other projects, secrets, credentials, keys, or files outside the current workspace. All terminal commands run with a scrubbed, secret-free environment, are time-capped, kill-protected, and audited.",
+    );
+  }
+  return base.join("\n");
+}
+
 
 export const EREN_TOOLS_SPEC = [
   {
@@ -514,7 +526,7 @@ export async function runErenLoop(input: {
       try {
         turnResponse = await client.generateTurn({
           model: session.model,
-          systemInstruction: EREN_SYSTEM_PROMPT,
+          systemInstruction: getErenSystemPrompt(),
           tools: EREN_TOOLS_SPEC,
           contents: prunedContents,
           deadlineAt,
@@ -537,7 +549,7 @@ export async function runErenLoop(input: {
             try {
               turnResponse = await client.generateTurn({
                 model: session.model,
-                systemInstruction: EREN_SYSTEM_PROMPT,
+                systemInstruction: getErenSystemPrompt(),
                 tools: EREN_TOOLS_SPEC,
                 contents: prunedContents,
                 deadlineAt,
@@ -765,6 +777,8 @@ export async function runErenLoop(input: {
     return session;
   } finally {
     releaseProjectLock(session.projectId, session.conversationId);
+    // Stop any long-lived terminal process tied to this project when the run ends.
+    stopProcessesForProject(session.projectId);
   }
 }
 
@@ -821,6 +835,52 @@ export function createInitialErenSessionState(input: {
   return session;
 }
 
+// Idempotency registry for clientRequestId -> session.
+// Covers double submit / page resubmit where the first request already completed.
+// Entries expire after EREN_CLIENT_REQUEST_TTL_MS (default 10 minutes).
+export const EREN_CLIENT_REQUEST_TTL_MS = 10 * 60 * 1000;
+const clientSessionRegistry = new Map<string, {
+  sessionId: string;
+  ownerId: string;
+  projectId: string;
+  createdAt: number;
+}>();
+
+export function lookupClientSession(clientRequestId: string): {
+  sessionId: string;
+  ownerId: string;
+  projectId: string;
+} | undefined {
+  purgeExpiredClientSessions();
+  const entry = clientSessionRegistry.get(clientRequestId);
+  if (!entry) return undefined;
+  return { sessionId: entry.sessionId, ownerId: entry.ownerId, projectId: entry.projectId };
+}
+
+export function registerClientSession(
+  clientRequestId: string,
+  sessionId: string,
+  ownerId: string,
+  projectId: string,
+): void {
+  purgeExpiredClientSessions();
+  clientSessionRegistry.set(clientRequestId, {
+    sessionId,
+    ownerId,
+    projectId,
+    createdAt: Date.now(),
+  });
+}
+
+export function purgeExpiredClientSessions(): void {
+  const now = Date.now();
+  for (const [key, entry] of clientSessionRegistry.entries()) {
+    if (now - entry.createdAt > EREN_CLIENT_REQUEST_TTL_MS) {
+      clientSessionRegistry.delete(key);
+    }
+  }
+}
+
 export async function startErenSession(input: {
   ownerId: string;
   projectId?: string;
@@ -832,6 +892,7 @@ export async function startErenSession(input: {
   config?: ErenLoopConfig;
   skipRateLimit?: boolean;
   priorTurns?: ErenFollowUpContextTurn[];
+  clientRequestId?: string;
 }): Promise<{
   session: ErenSessionState;
   conversationId: string;
@@ -887,10 +948,18 @@ export async function startErenSession(input: {
   let createdFresh = false;
   const conversationId = input.conversationId?.trim() || randomUUID();
   const priorTurnsSummary = formatCompactPriorTurnsSummary(input.priorTurns);
+  const sessionId = input.clientRequestId ? randomUUID() : undefined;
+
+  // Register the client intent up-front so a concurrent duplicate request with
+  // the same clientRequestId finds this session instead of starting another.
+  if (input.clientRequestId && sessionId) {
+    registerClientSession(input.clientRequestId, sessionId, input.ownerId, projectId);
+  }
 
   const started = erenDeduplicator.start(dedupInput, async (onSessionReady) => {
     createdFresh = true;
     const session = createInitialErenSessionState({
+      id: sessionId,
       conversationId,
       turnOrder: input.turnOrder ?? 1,
       ownerId: input.ownerId,

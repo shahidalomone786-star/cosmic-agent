@@ -583,6 +583,11 @@ export function ErenTranscriptView({
   const footerNode = (
     <div className="eren-transcript-footer">
       {isPaused ? (
+      {terminalMode === "shell" && (
+        <div className="eren-terminal-banner" data-testid="terminal-mode-banner" style={{display: "block", background: "var(--color-rose-500, #f43f5e)", color: "white", padding: "8px 12px", marginBottom: "12px", fontSize: "12px", fontWeight: "500", borderRadius: "4px"}}>
+          <span>Terminal: shell (trusted instance)</span>
+        </div>
+      ) :
         <div className="eren-paused-banner" data-testid="status-eren-paused">
           <span className="eren-paused-label">
             <span>Paused: AI provider rate limit</span>
@@ -777,6 +782,12 @@ export function ErenPanel({
   const [stopPending, setStopPending] = useState(false);
   const [resumePending, setResumePending] = useState(false);
   const lastEventIdRef = useRef<number>(0);
+  // Dedup keyed by (sessionId, seq) so an event is rendered exactly once even
+  // when fetched via trace, streamed via SSE, or replayed after an SSE
+  // reconnect (Last-Event-ID).
+  const seenErenEventKeys = useRef<Set<string>>(new Set());
+  // Whether the server is running EREN_TERMINAL_MODE=shell; shown as a banner.
+  const [terminalMode, setTerminalMode] = useState<'shell' | 'checks' | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
 
@@ -806,6 +817,28 @@ export function ErenPanel({
     setUndoPending(false);
     setStopPending(false);
     lastEventIdRef.current = 0;
+    seenErenEventKeys.current.clear();
+
+    // Fetch terminal mode status from the server
+    void (async () => {
+      try {
+        const response = await fetch(
+          `${apiBase}/api/eren/terminal/mode`,
+          {
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+            credentials: "include",
+          },
+        );
+        if (response.ok) {
+          const data = (await response.json()) as { mode?: string; shell?: boolean };
+          setTerminalMode((data.shell === true || data.mode === "shell")
+            ? "shell"
+            : "checks");
+        }
+      } catch {
+        // ignore: terminal endpoint may not exist
+      }
+    })();
 
     if (!sessionId) {
       setTrace(null);
