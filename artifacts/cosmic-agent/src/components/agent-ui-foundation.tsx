@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
+  BookOpen,
   Brain,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,17 +12,316 @@ import {
   Clock3,
   Code2,
   Copy,
+  Eye,
   FileCode2,
+  FilePen,
+  FilePlus,
+  FlaskConical,
+  FolderOpen,
   GitCompareArrows,
+  History,
+  ListChecks,
   LoaderCircle,
   LockKeyhole,
   OctagonAlert,
+  PencilLine,
+  Play,
+  Search,
   ShieldCheck,
   Sparkles,
+  Square,
+  SquareTerminal,
   Terminal,
+  Timer,
+  Trash2,
+  Undo2,
   Wrench,
   X,
 } from 'lucide-react';
+
+export type IconKind =
+  | 'read'
+  | 'list'
+  | 'search'
+  | 'edit'
+  | 'create'
+  | 'delete'
+  | 'rename'
+  | 'command'
+  | 'process'
+  | 'plan'
+  | 'thinking'
+  | 'preview'
+  | 'screenshot'
+  | 'test'
+  | 'undo'
+  | 'checkpoint'
+  | 'error'
+  | 'done'
+  | 'stop'
+  | 'resume'
+  | 'time';
+
+// One canonical icon map. Thin rounded line style: 16 px, strokeWidth 1.5, currentColor.
+// All names verified against the installed lucide-react catalog. If SVGs with a
+// confirmed license are added later, they can be layered in through `localIconOverrides`.
+export const TOOL_ICONS: Record<IconKind, React.ElementType> = {
+  read: BookOpen,
+  list: FolderOpen,
+  search: Search,
+  edit: FilePen,
+  create: FilePlus,
+  delete: Trash2,
+  rename: PencilLine,
+  command: SquareTerminal,
+  process: Activity,
+  plan: ListChecks,
+  thinking: Brain,
+  preview: Eye,
+  screenshot: Camera,
+  test: FlaskConical,
+  undo: Undo2,
+  checkpoint: History,
+  error: CircleAlert,
+  done: CircleCheck,
+  stop: Square,
+  resume: Play,
+  time: Timer,
+};
+
+export function ToolIcon({
+  kind,
+  size = 16,
+  strokeWidth = 1.5,
+  className,
+  ...props
+}: {
+  kind: string;
+  size?: number;
+  strokeWidth?: number;
+  className?: string;
+}): JSX.Element {
+  const Icon = TOOL_ICONS[kind as IconKind];
+  if (!Icon) {
+    return (
+      <span
+        className={className ?? ''}
+        style={{ display: 'inline-block', width: size, height: size }}
+        aria-hidden="true"
+      >
+        {String(kind ?? '?').slice(0, 1).toUpperCase()}
+      </span>
+    );
+  }
+  return <Icon size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+}
+
+export function iconKindForTool(tool: string): IconKind | undefined {
+  const name = (tool ?? '').toLowerCase();
+  if (name.includes('read') || name === 'read_file') return 'read';
+  if (name.includes('list') || name.includes('ls')) return 'list';
+  if (name.includes('search') || name.includes('grep')) return 'search';
+  if (name.includes('edit') || name.includes('patch')) return 'edit';
+  if (name.includes('write') || name.includes('create') || name === 'new_file') return 'create';
+  if (name.includes('delete') || name.includes('remove') || name === 'rm') return 'delete';
+  if (name.includes('rename') || name.includes('move')) return 'rename';
+  if (name.includes('run') || name.includes('command') || name.includes('shell') || name.includes('terminal') || name === 'run_command') return 'command';
+  if (name.includes('process') || name.includes('proc')) return 'process';
+  if (name.includes('plan')) return 'plan';
+  if (name.includes('think') || name === 'thinking') return 'thinking';
+  if (name.includes('preview') || name === 'view') return 'preview';
+  if (name.includes('screenshot') || name === 'screenshot') return 'screenshot';
+  if (name.includes('test')) return 'test';
+  if (name.includes('undo')) return 'undo';
+  if (name.includes('checkpoint') || name === 'history') return 'checkpoint';
+  if (name.includes('error') || name === 'failed') return 'error';
+  if (name === 'done' || name === 'success') return 'done';
+  if (name === 'stop' || name === 'kill') return 'stop';
+  if (name === 'resume' || name === 'play') return 'resume';
+  if (name.includes('time') || name === 'timer') return 'time';
+  return undefined;
+}
+
+function formatDurationMs(durationMs?: number): string {
+  const ms = Number.isFinite(durationMs) ? durationMs : 0;
+  const totalSeconds = ms / 1000;
+  if (totalSeconds < 60) {
+    const seconds = Math.round(totalSeconds * 10) / 10;
+    return `${seconds}s`;
+  }
+  const totalSecondsRounded = Math.round(totalSeconds);
+  const minutes = Math.floor(totalSecondsRounded / 60);
+  const seconds = totalSecondsRounded % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+export function toolCallHumanLine(call: ToolCall): string {
+  const { kind, target, summary, durationMs, args, result, error, diffFile } = call;
+  const dur = durationMs != null ? ` ${formatDurationMs(durationMs)}` : '';
+  const withDur = (text: string) => text + dur;
+  const exitCode =
+    args != null && typeof args === 'object' && 'exitCode' in args
+      ? (args as { exitCode?: number }).exitCode
+      : result != null && typeof result === 'object' && 'exitCode' in result
+        ? (result as { exitCode?: number }).exitCode
+        : undefined;
+  const passed =
+    args != null && typeof args === 'object' && 'passed' in args
+      ? (args as { passed?: number }).passed
+      : result != null && typeof result === 'object' && 'passed' in result
+        ? (result as { passed?: number }).passed
+        : undefined;
+  switch (kind) {
+    case 'read': {
+      const lines = summary ?? (diffFile ? `${diffFile.addedLines ?? 0} lines` : '');
+      return withDur(target ? `Read ${target}` : 'Read file') + (lines ? ` (${lines})` : '');
+    }
+    case 'edit':
+      return withDur(
+        target ? `Edited ${target}` : 'Edited file',
+      ) + (diffFile ? ` +${diffFile.addedLines ?? 0} -${diffFile.removedLines ?? 0}` : '');
+    case 'create':
+      return withDur(target ? `Created ${target}` : 'Created file') + (summary ? ` (${summary})` : '');
+    case 'search':
+      return withDur(summary ? `Searched '${summary}'` : 'Search');
+    case 'command': {
+      const cmd = summary ?? (args != null && typeof args === 'object' && 'command' in args ? (args as { command?: string }).command : undefined) ?? verbOf(call) ?? 'command';
+      return withDur(`Ran \`${cmd}\``) + (exitCode != null ? ` exit ${exitCode}` : '') + (passed != null ? ` (${passed} passed)` : '');
+    }
+    case 'preview':
+      return withDur(summary ? `Viewed preview (${summary})` : 'Viewed preview');
+    case 'rename':
+      return withDur(target ? `Renamed ${target}` : 'Renamed') + (summary ? ` → ${summary}` : '');
+    case 'delete':
+      return withDur(target ? `Deleted ${target}` : 'Deleted');
+    case 'error':
+      return withDur(`Error: ${error ?? summary ?? 'Failed'}`);
+    default:
+      return withDur(summary ?? call.tool);
+  }
+}
+
+function verbOf(call: ToolCall): string {
+  return call.verb || call.tool;
+}
+
+export interface ToolCallViewProps {
+  call: ToolCall | ToolCallGroup;
+  open?: boolean;
+  onOpenFile?: (path: string) => void;
+  onCopy?: (text: string) => void;
+}
+
+// One ToolCallView per call. Collapsed shows the one-line human summary; expanded
+// shows the per-kind detail. A small "Raw" toggle renders the raw args/result for debugging.
+export function ToolCallView({
+  call,
+  open = false,
+  onOpenFile,
+  onCopy,
+}: ToolCallViewProps) {
+  const grouped = 'count' in call ? call : { ...call, count: 1, callIds: [call.id], equivalentCalls: [call] };
+  const human = toolCallHumanLine(grouped);
+  const [expanded, setExpanded] = useState(open);
+  const [raw, setRaw] = useState(false);
+  const iconKind = iconKindForTool(grouped.tool);
+  const isRunning = grouped.status === 'running';
+
+  return (
+    <details
+      className="agent-tool-call-view"
+      open={expanded}
+      onToggle={() => setExpanded((prev) => !prev)}
+      data-testid="agent-tool-call-view"
+    >
+      <summary className="agent-tool-call-summary" data-testid="agent-tool-call-summary">
+        <ToolIcon kind={iconKind ?? 'done'} size={13} strokeWidth={1.5} aria-hidden="true" />
+        <span className="agent-tool-call-line"><strong>{human}</strong></span>
+        {grouped.count > 1 && <span className="agent-tool-call-repeat" data-testid="agent-tool-call-repeat"> x {grouped.count}</span>}
+        {isRunning && <span className="agent-tool-call-status" data-testid="agent-tool-call-running"> · Running</span>}
+        {grouped.status === 'failed' && <span className="agent-tool-call-status" data-testid="agent-tool-call-failed"> · Failed</span>}
+      </summary>
+      <div className="agent-tool-call-body">
+        {raw ? (
+          <>
+            <pre className="agent-tool-call-raw" data-testid="agent-tool-call-raw">{formatJson(grouped.args ?? grouped.result ?? {})}</pre>
+            <button type="button" className="agent-tool-call-raw-toggle" onClick={() => setRaw(false)}>Hide raw</button>
+          </>
+        ) : (
+          <>
+            <ToolCallDetailPanel call={grouped} onOpenFile={onOpenFile} onCopy={onCopy} />
+            <button type="button" className="agent-tool-call-raw-toggle" onClick={() => setRaw(true)}>Show raw</button>
+          </>
+        )}
+      </div>
+    </details>
+  );
+}
+
+export interface ToolCallDetailPanelProps {
+  call: ToolCallGroup;
+  onOpenFile?: (path: string) => void;
+  onCopy?: (text: string) => void;
+}
+
+export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetailPanelProps) {
+  const { kind, target, diffFile, args, result, error, summary, timestamp } = call;
+  const command =
+    args != null && typeof args === 'object' && 'command' in args ? (args as { command?: string }).command : undefined;
+  return (
+    <div className="agent-tool-call-detail">
+      {target && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Target</span><FileLink path={target} onOpenFile={onOpenFile} /></div>
+      )}
+      {summary && <div className="agent-tool-call-field"><span className="agent-tool-call-label">Summary</span><span>{summary}</span></div>}
+      {timestamp && <div className="agent-tool-call-field"><span className="agent-tool-call-label">Time</span><time>{timestamp}</time></div>}
+      {kind === 'read' && diffFile && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Range</span><span>{`${diffFile.addedLines ?? 0} lines`}</span></div>
+      )}
+      {kind === 'search' && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Query</span><span>{summary ?? ''}</span></div>
+      )}
+      {kind === 'edit' && diffFile && (
+        <>
+          <div className="agent-tool-call-field"><span className="agent-tool-call-label">Change</span><span>{`+${diffFile.addedLines ?? 0} -${diffFile.removedLines ?? 0}`}</span></div>
+          <DiffView files={[diffFile]} scope="File edit" />
+        </>
+      )}
+      {(kind === 'read' || kind === 'create') && diffFile && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Preview</span><pre className="agent-tool-call-preview">{diffFile.diff ?? ''}</pre></div>
+      )}
+      {kind === 'command' && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Command</span><CommandRow command={command ?? ''} onCopy={onCopy} /></div>
+      )}
+      {error && <div className="agent-tool-call-field"><span className="agent-tool-call-label">Error</span><span className="agent-tool-call-error">{error}</span></div>}
+    </div>
+  );
+}
+
+function FileLink({ path, onOpenFile }: { path: string; onOpenFile?: (path: string) => void }) {
+  return (
+    <button
+      type="button"
+      className="agent-tool-call-file-link"
+      onClick={() => onOpenFile?.(path)}
+      disabled={!onOpenFile}
+      aria-label={path}
+      title={onOpenFile ? `Open ${path}` : undefined}
+    >
+      {path}
+    </button>
+  );
+}
+
+function CommandRow({ command, onCopy }: { command: string; onCopy?: (text: string) => void }) {
+  return (
+    <div className="agent-tool-call-command" data-testid="agent-tool-call-command">
+      <code>{command}</code>
+      {onCopy && <button type="button" className="agent-tool-call-copy" onClick={() => onCopy(command)} data-testid="agent-tool-call-copy">Copy</button>}
+    </div>
+  );
+}
+
 import { EditorState } from '@codemirror/state';
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { Decoration, EditorView, lineNumbers } from '@codemirror/view';
@@ -192,13 +493,12 @@ function formatJson(value: unknown): string {
   try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
 
-function toolIconFor(tool: string, size = 14): ReactNode {
+function toolIconFor(tool: string, size = 16): ReactNode {
+  const kind = iconKindForTool(tool);
+  if (kind) return <ToolIcon kind={kind} size={size} strokeWidth={1.5} aria-hidden="true" />;
   const normalized = tool.toLowerCase();
-  if (normalized.includes('read') || normalized.includes('file') || normalized.includes('search')) return <FileCode2 size={size} aria-hidden="true" />;
   if (normalized.includes('diff') || normalized.includes('change') || normalized.includes('patch')) return <GitCompareArrows size={size} aria-hidden="true" />;
-  if (normalized.includes('run') || normalized.includes('command') || normalized.includes('shell') || normalized.includes('terminal')) return <Terminal size={size} aria-hidden="true" />;
   if (normalized.includes('approve') || normalized.includes('permission') || normalized.includes('write')) return <ShieldCheck size={size} aria-hidden="true" />;
-  if (normalized.includes('plan') || normalized.includes('stage') || normalized.includes('task')) return <Activity size={size} aria-hidden="true" />;
   return <Wrench size={size} aria-hidden="true" />;
 }
 
