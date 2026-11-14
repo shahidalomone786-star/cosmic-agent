@@ -2,10 +2,11 @@ import { useState, type ReactNode } from 'react';
 import { Brain, Check, ChevronLeft, ChevronRight, Clipboard, ClipboardCheck, FileCode2, RotateCcw } from 'lucide-react';
 import {
   ApprovalCard,
-  DiffView,
   groupConsecutiveToolCalls,
   RunSummary,
+  ToolCallView,
   ToolGlyph,
+  iconKindForTool,
   type ApprovalState,
   type DiffFile,
   type RunSummaryProps,
@@ -209,55 +210,33 @@ function NarrativeReasoningView({ item }: { item: NarrativeReasoning }) {
   </details>;
 }
 
+function latestRunningCall(groupedCalls: ToolCallGroup[]): ToolCallGroup | undefined {
+  return [...groupedCalls].reverse().find((call) => call.status === 'running');
+}
+
 function ActionGroupLine({ call }: { call: ToolCallGroup }) {
-  const lineMain = (
-    <span className="narrative-action-line-main">
-      <ToolGlyph tool={call.tool} size={13} />
-      <span>
-        <strong>{call.label ?? call.tool}</strong>
-        {call.summary && <> — {renderInlineProse(call.summary)}</>}
-        {call.count > 1 && <span className="narrative-action-repeat" data-testid={`repeat-tool-call-${call.id}`}> x {call.count}</span>}
-        {call.status === 'running' && <> · In progress</>}
-        {call.status === 'failed' && <> · Stopped</>}
-        {call.status === 'cancelled' && <> · Cancelled</>}
-      </span>
-    </span>
-  );
-
-  if (call.diffFile) {
-    const added = call.diffFile.addedLines ?? 0;
-    const removed = call.diffFile.removedLines ?? 0;
-    return (
-      <details className="narrative-action-diff-details" data-testid={`details-action-diff-${call.id}`}>
-        <summary className="narrative-action-line narrative-action-line-diff" data-testid={`button-action-diff-${call.id}`}>
-          {lineMain}
-          <span className="narrative-action-diff-stat" aria-label={`+${added} -${removed} lines changed`}>
-            <span className="added">+{added}</span>
-            <span className="removed">-{removed}</span>
-          </span>
-        </summary>
-        <div className="narrative-action-diff-panel">
-          <DiffView files={[call.diffFile]} scope="File edit" />
-        </div>
-      </details>
-    );
-  }
-
-  return <p className="narrative-action-line">{lineMain}</p>;
+  return <ToolCallView call={call} />;
 }
 
 function ActionGroup({ item }: { item: NarrativeActions }) {
   const count = item.calls.length;
   const groupedCalls = groupConsecutiveToolCalls(item.calls);
-  return <details className="narrative-actions" data-testid={`details-narrative-actions-${item.id}`}>
-    <summary aria-label={`Show ${count} ${count === 1 ? 'action' : 'actions'}`}>
-      <span className="narrative-action-icons" aria-hidden="true">{item.calls.slice(0, 6).map((call, index) => <ToolGlyph key={`${call.id}-${index}`} tool={call.tool} size={14} />)}</span>
-      <span className="narrative-action-count">{count} {count === 1 ? 'action' : 'actions'}</span>
-    </summary>
-    <div className="narrative-action-list">
-      {groupedCalls.map((call) => <ActionGroupLine key={call.id} call={call} />)}
-    </div>
-  </details>;
+  const running = latestRunningCall(groupedCalls);
+  const peek = running ? running.label ?? running.tool : null;
+  return (
+    <details className="narrative-actions" data-testid={`details-narrative-actions-${item.id}`}>
+      <summary aria-label={`Show ${count} ${count === 1 ? 'action' : 'actions'}`} className="narrative-action-summary">
+        <span className="narrative-action-icons" aria-hidden="true">{groupedCalls.slice(0, 6).map((call) => (
+          <ToolIcon key={call.id} kind={iconKindForTool(call.tool) ?? 'time'} size={13} strokeWidth={1.5} aria-hidden="true" />
+        ))}</span>
+        <span className="narrative-action-count">{count} {count === 1 ? 'action' : 'actions'}</span>
+        {running && peek && <span className="narrative-action-peek">{peek}</span>}
+      </summary>
+      <div className="narrative-action-list">
+        {groupedCalls.map((call) => <ToolCallView key={call.id} call={call} />)}
+      </div>
+    </details>
+  );
 }
 
 function NarrativeEditTool({ item }: { item: NarrativeEdit }) {
