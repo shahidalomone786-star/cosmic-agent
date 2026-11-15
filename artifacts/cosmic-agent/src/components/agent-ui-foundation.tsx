@@ -517,7 +517,6 @@ export function ToolCallCard({ call, defaultExpanded = false, icon }: { call: To
       {summary && <p>{summary}</p>}
       {content && <p>{content}</p>}
     </div>
-  </details>;
 }
 
 function diffLineKind(line: string): 'added' | 'removed' | 'hunk' | 'context' {

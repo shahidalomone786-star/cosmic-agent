@@ -357,7 +357,8 @@ export const EREN_FUNCTION_DECLARATIONS = [
       },
       required: ["name"],
     },
-  },"update_plan",
+  {
+    name: "update_plan",
     description:
       "Update the live plan checklist for this task. You must call this tool for any task that requires 3 or more steps. Provide short, concrete steps with their current status ('pending', 'in_progress', or 'completed').",
     parameters: {

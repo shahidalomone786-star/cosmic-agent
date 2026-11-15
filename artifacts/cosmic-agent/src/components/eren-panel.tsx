@@ -747,7 +747,7 @@ export function ErenTranscriptView({
             </div>
           )}
         </div>
-      )}
+      )
     </div>
   );
 
