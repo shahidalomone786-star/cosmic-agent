@@ -1,8 +1,7 @@
-import { spawn, spawnSync } from "node:child_process";
-import { createReadStream, existsSync, promises as fs, statSync } from "node:fs";
-import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { existsSync, promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
-import path, { extname, join } from "node:path";
+import path, { join } from "node:path";
 import { redactIndependentAgentText } from "../independent-agent/security";
 import {
   commandMatchesDenyList,
@@ -32,10 +31,24 @@ import {
   writeWorkspaceFile,
 } from "../workspace/local-workspace";
 import {
-  createErenPreviewHttpHandler,
-  createErenPreviewToken,
-} from "./eren-preview";
-import type { ErenChangedFile, ErenLoopConfig, ErenPlanStep, ErenSessionState } from "./eren-types";
+  EREN_BROWSER_DEFAULT_TIMEOUT_MS,
+  EREN_DEFAULT_JPEG_QUALITY,
+  EREN_VIEWPORT_PRESETS,
+  resolveViewportSpec,
+  runErenBrowserWorker,
+  startEphemeralErenPreviewServer,
+  type ErenBrowserCheckWorkerResult,
+  type ErenBrowserScreenshotWorkerResult,
+  type ErenViewportSpec,
+} from "./eren-browser";
+import {
+  EREN_MAX_PREVIEW_SCREENSHOTS,
+  type ErenChangedFile,
+  type ErenLoopConfig,
+  type ErenPlanStep,
+  type ErenSessionState,
+  type ErenToolMediaAttachment,
+} from "./eren-types";
 import { recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
 import {
   EREN_7B_FUNCTION_DECLARATIONS,
@@ -422,18 +435,27 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "preview_screenshot",
     description:
-      "Captures visual screenshots of the project entry page in headless Chromium at 1440px desktop and 390px mobile viewports using an isolated ephemeral local HTTP server. Returns downscaled images and audits for horizontal overflow.",
+      "Capture visual screenshots in headless Chromium via the local preview server (default: desktop 1440x900 + mobile 390x844, attached as multimodal images; max 2 calls/run).",
     parameters: {
       type: "OBJECT",
       properties: {
         path: {
           type: "STRING",
-          description:
-            "Relative path to the entry HTML or web page to preview (default: index.html or first HTML file discovered).",
+          description: "Entry HTML path (default: index.html).",
+        },
+        viewport: {
+          type: "STRING",
+          enum: ["both", "desktop", "mobile", "tablet", "all"],
+          description: "Viewport preset(s) to capture (default: both).",
+        },
+        format: {
+          type: "STRING",
+          enum: ["jpeg", "png"],
+          description: "Image format (default: jpeg quality 85).",
         },
         timeout_ms: {
-          type: "NUMBER",
-          description: "Max render timeout in milliseconds (default: 15000, capped at 15000).",
+          type: "INTEGER",
+          description: "Timeout ms (default 25000, max 30000).",
         },
       },
     },
@@ -441,17 +463,22 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "preview_check",
     description:
-      "Read-only check that loads the project entry page in a headless browser and returns text-only audit results: console errors, failed network requests, page title, outline of headings/sections, and whether horizontal overflow exists at 390px mobile viewport width. Returns skipped/unavailable if headless browser is not present on the server.",
+      "Load entry page in headless Chromium and return text audit: console/page errors, failed requests, title, heading outline, and overflow check.",
     parameters: {
       type: "OBJECT",
       properties: {
         path: {
           type: "STRING",
-          description: "Optional project-relative HTML entry path (defaults to 'index.html').",
+          description: "Entry HTML path (default: index.html).",
+        },
+        viewport: {
+          type: "STRING",
+          enum: ["mobile", "tablet", "desktop"],
+          description: "Viewport preset (default: mobile 390x844).",
         },
         timeout_ms: {
           type: "INTEGER",
-          description: "Optional timeout in milliseconds (default 15000, max 30000).",
+          description: "Timeout ms (default 25000, max 30000).",
         },
       },
     },
@@ -971,76 +998,92 @@ const shared7bHelpers: ErenSharedToolHelpers = {
   runFixedProcess,
 };
 
-async function startEphemeralErenPreviewServer(input: {
-  ownerId: string;
-  projectId: string;
-  rootDir: string;
-  entryRelPath: string;
-}): Promise<{ port: number; url: string; close: () => Promise<void> }> {
-  const { token } = createErenPreviewToken({
-    ownerId: input.ownerId,
-    projectId: input.projectId,
-    ttlMs: 120_000,
-  });
-  const handler = createErenPreviewHttpHandler({
-    workspaceRootOverride: input.rootDir,
-  });
-  const srv = createServer((req, res) => {
-    const clientIp = req.socket.remoteAddress || "";
-    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(clientIp)) {
-      res.writeHead(403);
-      res.end("Forbidden");
-      return;
-    }
-    void handler(req, res).catch(() => {
-      if (!res.headersSent) res.writeHead(500);
-      res.end("Preview internal error");
-    });
-  });
+function resolvePreviewProjectDir(
+  workspaceOwnerId: string,
+  projectId: string,
+): Promise<string> {
+  const standardDir = workspacePath(workspaceOwnerId, projectId);
+  if (existsSync(standardDir)) {
+    return Promise.resolve(standardDir);
+  }
+  const testDir = join(tmpdir(), "eren-test-workspaces", workspaceOwnerId, projectId);
+  if (existsSync(testDir)) {
+    return Promise.resolve(testDir);
+  }
+  return ensureWorkspace(workspaceOwnerId, projectId);
+}
 
-  const port = await new Promise<number>((resolve, reject) => {
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (addr && typeof addr === "object") resolve(addr.port);
-      else reject(new Error("Failed to bind ephemeral preview port"));
-    });
-  });
-
-  const cleanRel = input.entryRelPath.replace(/^\/+/, "");
-  const url = `http://127.0.0.1:${port}/api/eren/preview/${encodeURIComponent(token)}/${cleanRel}`;
-  const close = () =>
-    new Promise<void>((resolve) => {
-      srv.close(() => resolve());
-    });
-  return { port, url, close };
+function resolveScreenshotViewportList(rawViewport: unknown): {
+  viewports: ErenViewportSpec[];
+  deviceLabel: string;
+} {
+  const normalized =
+    typeof rawViewport === "string" ? rawViewport.trim().toLowerCase() : "both";
+  if (normalized === "mobile") {
+    return { viewports: [{ ...EREN_VIEWPORT_PRESETS.mobile }], deviceLabel: "390px" };
+  }
+  if (normalized === "tablet") {
+    return { viewports: [{ ...EREN_VIEWPORT_PRESETS.tablet }], deviceLabel: "768px" };
+  }
+  if (normalized === "desktop") {
+    return { viewports: [{ ...EREN_VIEWPORT_PRESETS.desktop }], deviceLabel: "1440px" };
+  }
+  if (normalized === "all") {
+    return {
+      viewports: [
+        { ...EREN_VIEWPORT_PRESETS.desktop },
+        { ...EREN_VIEWPORT_PRESETS.tablet },
+        { ...EREN_VIEWPORT_PRESETS.mobile },
+      ],
+      deviceLabel: "390px",
+    };
+  }
+  // Default "both": desktop 1440x900 (scaled to max-width 1280px) + mobile 390x844
+  return {
+    viewports: [
+      { ...EREN_VIEWPORT_PRESETS.desktop },
+      { ...EREN_VIEWPORT_PRESETS.mobile },
+    ],
+    deviceLabel: "390px",
+  };
 }
 
 export async function executeErenPreviewCheck(input: {
   workspaceOwnerId: string;
   projectId: string;
   path?: string;
+  viewport?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  runner?: ErenLoopConfig["previewCheckRunner"];
 }): Promise<Record<string, unknown>> {
   const timeoutMs = Math.max(
     1_000,
-    Math.min(30_000, Math.floor(input.timeoutMs ?? 15_000)),
+    Math.min(30_000, Math.floor(input.timeoutMs ?? EREN_BROWSER_DEFAULT_TIMEOUT_MS)),
   );
-  const root = await ensureWorkspace(input.workspaceOwnerId, input.projectId);
-  const relPath = typeof input.path === "string" && input.path.trim() ? input.path.trim() : "index.html";
+  const viewportSpec = resolveViewportSpec({
+    preset: input.viewport,
+    fallback: "mobile",
+  });
+  const deviceLabel = `${viewportSpec.width}px`;
+  const root = await resolvePreviewProjectDir(input.workspaceOwnerId, input.projectId);
+  const relPath =
+    typeof input.path === "string" && input.path.trim()
+      ? input.path.trim()
+      : "index.html";
   const safePath = assertErenSafePath(relPath);
   const absPath = path.join(root, safePath);
 
-  // Check if file exists
   try {
     const stat = await fs.stat(absPath);
     if (!stat.isFile()) {
       return {
         ok: false,
         available: true,
-        device: "390px",
+        device: deviceLabel,
+        viewport: viewportSpec.label,
         entryPath: safePath,
+        previewServerUsed: true,
         error: `Entry file '${safePath}' is not a regular file.`,
       };
     }
@@ -1048,17 +1091,13 @@ export async function executeErenPreviewCheck(input: {
     return {
       ok: false,
       available: true,
-      device: "390px",
+      device: deviceLabel,
+      viewport: viewportSpec.label,
       entryPath: safePath,
+      previewServerUsed: true,
       error: `Entry file '${safePath}' does not exist in workspace.`,
     };
   }
-
-  // Check if python3 and google-chrome are available
-  const hasChrome = await fs
-    .stat("/usr/bin/google-chrome")
-    .then(() => true)
-    .catch(() => false);
 
   const previewSrv = await startEphemeralErenPreviewServer({
     ownerId: input.workspaceOwnerId,
@@ -1067,207 +1106,209 @@ export async function executeErenPreviewCheck(input: {
     entryRelPath: safePath,
   });
 
-  if (!hasChrome) {
-    await previewSrv.close();
+  try {
+    if (input.runner) {
+      const custom = await input.runner({
+        url: previewSrv.url,
+        viewport: viewportSpec.preset,
+        timeoutMs,
+        signal: input.signal,
+      });
+      return {
+        device: deviceLabel,
+        viewport: viewportSpec.label,
+        entryPath: safePath,
+        previewServerUsed: true,
+        ...custom,
+      };
+    }
+
+    const workerOut = await runErenBrowserWorker<ErenBrowserCheckWorkerResult>(
+      {
+        mode: "check",
+        url: previewSrv.url,
+        timeoutMs,
+        viewport: viewportSpec,
+      },
+      {
+        signal: input.signal,
+        timeoutMs,
+      },
+    );
+
+    if (workerOut.aborted) {
+      throw new DOMException("preview_check was cancelled.", "AbortError");
+    }
+
+    if (
+      !workerOut.resolution.executablePath ||
+      !workerOut.resolution.playwrightAvailable
+    ) {
+      return {
+        ok: true,
+        available: false,
+        skipped: true,
+        device: deviceLabel,
+        viewport: viewportSpec.label,
+        entryPath: safePath,
+        previewServerUsed: true,
+        consoleErrors: [],
+        console_errors: [],
+        consoleErrorCount: 0,
+        pageErrors: [],
+        pageErrorCount: 0,
+        failedRequests: [],
+        failed_requests: [],
+        failedRequestCount: 0,
+        horizontalOverflow: false,
+        horizontal_overflow_at_390px: false,
+        reason:
+          workerOut.resolution.reason ||
+          "NOT VERIFIED: Headless browser not available in container environment.",
+      };
+    }
+
+    if (workerOut.timedOut || !workerOut.result) {
+      return {
+        ok: false,
+        available: true,
+        timedOut: workerOut.timedOut,
+        device: deviceLabel,
+        viewport: viewportSpec.label,
+        entryPath: safePath,
+        previewServerUsed: true,
+        consoleErrors: [],
+        consoleErrorCount: 0,
+        pageErrors: [],
+        pageErrorCount: 0,
+        failedRequests: [],
+        failedRequestCount: 0,
+        executablePath: workerOut.resolution.executablePath,
+        durationMs: workerOut.durationMs,
+        error:
+          workerOut.stderr ||
+          `preview_check timed out after ${timeoutMs}ms.`,
+      };
+    }
+
+    const parsed = workerOut.result;
+    const consoleErrors = Array.isArray(parsed.consoleErrors) ? parsed.consoleErrors : [];
+    const pageErrors = Array.isArray(parsed.pageErrors) ? parsed.pageErrors : [];
+    const failedRequests = Array.isArray(parsed.failedRequests) ? parsed.failedRequests : [];
+    const horizontalOverflow = Boolean(parsed.horizontalOverflow);
+
     return {
-      ok: true,
-      available: false,
-      skipped: true,
-      device: "390px",
+      ok: Boolean(parsed.ok),
+      available: true,
+      device: deviceLabel,
+      viewport: viewportSpec.label,
       entryPath: safePath,
       previewServerUsed: true,
-      consoleErrors: [],
-      failedRequests: [],
-      horizontalOverflow: false,
-      reason: "Headless browser not available in container environment.",
+      pageTitle: parsed.pageTitle ?? "",
+      page_title: parsed.pageTitle ?? "",
+      consoleErrors,
+      console_errors: consoleErrors,
+      consoleErrorCount: consoleErrors.length,
+      pageErrors,
+      pageErrorCount: pageErrors.length,
+      failedRequests,
+      failed_requests: failedRequests,
+      failedRequestCount: failedRequests.length,
+      outline: Array.isArray(parsed.outline) ? parsed.outline : [],
+      horizontalOverflow,
+      horizontal_overflow_at_390px: horizontalOverflow,
+      scrollWidth: parsed.scrollWidth,
+      innerWidth: parsed.innerWidth,
+      domSummary: parsed.domSummary,
+      executablePath: workerOut.resolution.executablePath,
+      durationMs: workerOut.durationMs,
+      ...(parsed.error ? { error: parsed.error } : {}),
     };
-  }
-
-  const pythonScript = `
-import json, sys
-from playwright.sync_api import sync_playwright
-
-def run_preview(target_url, timeout_ms):
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path='/usr/bin/google-chrome', headless=True)
-            page = browser.new_page(viewport={'width': 390, 'height': 844})
-            console_errors = []
-            failed_requests = []
-            page.on('console', lambda msg: console_errors.append(msg.text) if msg.type == 'error' else None)
-            page.on('requestfailed', lambda req: failed_requests.append(req.url + ' (' + str(req.failure) + ')'))
-            page.goto(target_url, timeout=timeout_ms, wait_until='networkidle')
-            title = page.title()
-            headings = page.evaluate('''() => {
-                return Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, header, nav, section, footer, form')).map(el => {
-                    const tag = el.tagName.toLowerCase();
-                    const text = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\\\\s+/g, ' ').slice(0, 80);
-                    return tag + (text ? ': ' + text : '');
-                }).filter(Boolean);
-            }''')
-            has_overflow = page.evaluate('''() => {
-                return document.documentElement.scrollWidth > window.innerWidth || (document.body && document.body.scrollWidth > window.innerWidth);
-            }''')
-            browser.close()
-            return {
-                'ok': True,
-                'available': True,
-                'device': '390px',
-                'page_title': title,
-                'console_errors': console_errors,
-                'consoleErrors': console_errors,
-                'failed_requests': failed_requests,
-                'failedRequests': failed_requests,
-                'outline': headings[:40],
-                'horizontal_overflow_at_390px': bool(has_overflow),
-                'horizontalOverflow': bool(has_overflow),
-            }
-    except Exception as e:
-        return {
-            'ok': False,
-            'available': True,
-            'error': str(e)
-        }
-
-if __name__ == '__main__':
-    target_url = sys.argv[1]
-    timeout = int(sys.argv[2])
-    print(json.dumps(run_preview(target_url, timeout)))
-`;
-
-  try {
-    return await new Promise((resolve) => {
-      const child = spawn(
-        "python3",
-        ["-c", pythonScript, previewSrv.url, String(timeoutMs)],
-        {
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-
-      let stdout = "";
-      let stderr = "";
-      let timedOut = false;
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          child.kill("SIGKILL");
-        } catch { /* ignore */ }
-      }, timeoutMs + 3000);
-
-      const onAbort = () => {
-        try {
-          child.kill("SIGKILL");
-        } catch { /* ignore */ }
-      };
-      input.signal?.addEventListener("abort", onAbort, { once: true });
-
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-      });
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
-
-      child.once("close", () => {
-        clearTimeout(timer);
-        input.signal?.removeEventListener("abort", onAbort);
-        if (timedOut) {
-          resolve({
-            ok: false,
-            available: true,
-            device: "390px",
-            entryPath: safePath,
-            error: `preview_check timed out after ${timeoutMs}ms.`,
-          });
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
-          resolve({
-            device: "390px",
-            entryPath: safePath,
-            previewServerUsed: true,
-            ...parsed,
-          });
-        } catch {
-          resolve({
-            ok: false,
-            available: true,
-            device: "390px",
-            entryPath: safePath,
-            error: stderr.trim() || stdout.trim() || "preview_check failed to execute.",
-          });
-        }
-      });
-
-      child.once("error", (err) => {
-        clearTimeout(timer);
-        input.signal?.removeEventListener("abort", onAbort);
-        resolve({
-          ok: false,
-          available: false,
-          skipped: true,
-          device: "390px",
-          entryPath: safePath,
-          reason: `Could not launch preview runner: ${err.message}`,
-        });
-      });
-    });
   } finally {
     await previewSrv.close();
   }
 }
 
+export interface ErenPreviewScreenshotMetadata {
+  label: string;
+  viewport: string;
+  cssWidth: number;
+  cssHeight: number;
+  width: number;
+  height: number;
+  mimeType: "image/jpeg" | "image/png";
+  byteLength: number;
+  horizontalOverflow: boolean;
+}
+
+export interface ErenPreviewScreenshotResult {
+  ok: boolean;
+  available: boolean;
+  skipped?: boolean;
+  timedOut?: boolean;
+  device: string;
+  entryPath: string;
+  previewServerUsed: boolean;
+  pageTitle?: string;
+  consoleErrors: string[];
+  consoleErrorCount: number;
+  pageErrors: string[];
+  pageErrorCount: number;
+  failedRequests: string[];
+  failedRequestCount: number;
+  overflow390px: boolean;
+  horizontalOverflow: boolean;
+  screenshots: ErenPreviewScreenshotMetadata[];
+  media: ErenToolMediaAttachment[];
+  executablePath?: string | null;
+  durationMs?: number;
+  reason?: string;
+  notes?: string;
+  error?: string;
+}
 
 export async function executeErenPreviewScreenshot(input: {
   workspaceOwnerId: string;
   projectId: string;
   path?: string;
+  viewport?: string;
+  format?: "jpeg" | "png";
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<{
-  ok: boolean;
-  available: boolean;
-  device?: string;
-  entryPath?: string;
-  previewServerUsed?: boolean;
-  desktopScreenshotBase64?: string;
-  mobileScreenshotBase64?: string;
-  consoleErrors: string[];
-  failedRequests: string[];
-  overflow390px: boolean;
-  notes?: string;
-  error?: string;
-}> {
+  runner?: ErenLoopConfig["previewScreenshotRunner"];
+}): Promise<ErenPreviewScreenshotResult> {
   let safeRel = input.path ? assertErenSafePath(input.path) : "index.html";
-
-  // Check both standard local workspace and test workspace roots
-  const standardDir = workspacePath(input.workspaceOwnerId, input.projectId);
-  const testDir = join(tmpdir(), "eren-test-workspaces", input.workspaceOwnerId, input.projectId);
+  const { viewports, deviceLabel } = resolveScreenshotViewportList(input.viewport);
+  const format: "jpeg" | "png" = input.format === "png" ? "png" : "jpeg";
+  const timeoutMs = Math.max(
+    1_000,
+    Math.min(30_000, Math.floor(input.timeoutMs ?? EREN_BROWSER_DEFAULT_TIMEOUT_MS)),
+  );
 
   let projectDir = "";
-  if (existsSync(standardDir)) {
-    projectDir = standardDir;
-  } else if (existsSync(testDir)) {
-    projectDir = testDir;
-  } else {
-    try {
-      projectDir = await ensureWorkspace(input.workspaceOwnerId, input.projectId);
-    } catch {
-      projectDir = testDir;
-    }
+  try {
+    projectDir = await resolvePreviewProjectDir(input.workspaceOwnerId, input.projectId);
+  } catch {
+    projectDir = join(tmpdir(), "eren-test-workspaces", input.workspaceOwnerId, input.projectId);
   }
 
   if (!existsSync(projectDir)) {
     return {
       ok: false,
       available: false,
-      device: "390px",
+      device: deviceLabel,
+      entryPath: safeRel,
+      previewServerUsed: false,
       consoleErrors: [],
+      consoleErrorCount: 0,
+      pageErrors: [],
+      pageErrorCount: 0,
       failedRequests: [],
+      failedRequestCount: 0,
       overflow390px: false,
+      horizontalOverflow: false,
+      screenshots: [],
+      media: [],
       error: `Project workspace directory does not exist at '${projectDir}'.`,
     };
   }
@@ -1279,11 +1320,20 @@ export async function executeErenPreviewScreenshot(input: {
     if (!found) {
       return {
         ok: false,
-        available: false,
-        device: "390px",
+        available: true,
+        device: deviceLabel,
+        entryPath: safeRel,
+        previewServerUsed: false,
         consoleErrors: [],
+        consoleErrorCount: 0,
+        pageErrors: [],
+        pageErrorCount: 0,
         failedRequests: [],
+        failedRequestCount: 0,
         overflow390px: false,
+        horizontalOverflow: false,
+        screenshots: [],
+        media: [],
         error: `Entry page '${safeRel}' was not found in project workspace.`,
       };
     }
@@ -1297,117 +1347,190 @@ export async function executeErenPreviewScreenshot(input: {
     entryRelPath: safeRel,
   });
 
-  const runnerScript = `
-import sys, json, base64
-from playwright.sync_api import sync_playwright
-
-url = sys.argv[1]
-timeout_ms = int(sys.argv[2])
-result = {"consoleErrors": [], "failedRequests": [], "overflow390px": False}
-
-try:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
-        )
-        context = browser.new_context(
-            ignore_https_errors=True,
-            java_script_enabled=True,
-        )
-        def route_handler(route, request):
-            req_url = request.url
-            if not req_url.startswith("http://127.0.0.1") and not req_url.startswith("http://localhost"):
-                route.abort("blockedbyclient")
-            else:
-                route.continue_()
-        context.route("**/*", route_handler)
-        page = context.new_page()
-        page.on("console", lambda msg: result["consoleErrors"].append(msg.text) if msg.type == "error" else None)
-        page.on("requestfailed", lambda req: result["failedRequests"].append(req.url))
-
-        # Desktop 1440
-        page.set_viewport_size({"width": 1440, "height": 900})
-        page.goto(url, wait_until="load", timeout=timeout_ms)
-        page.wait_for_timeout(300)
-        d_bytes = page.screenshot(type="jpeg", quality=60)
-        result["desktopScreenshotBase64"] = base64.b64encode(d_bytes).decode("ascii")
-
-        # Mobile 390
-        page.set_viewport_size({"width": 390, "height": 844})
-        page.wait_for_timeout(200)
-        m_bytes = page.screenshot(type="jpeg", quality=60)
-        result["mobileScreenshotBase64"] = base64.b64encode(m_bytes).decode("ascii")
-
-        overflow = page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth")
-        result["overflow390px"] = bool(overflow)
-        browser.close()
-        result["ok"] = True
-        result["available"] = True
-except Exception as e:
-    result["ok"] = False
-    result["available"] = False
-    result["error"] = str(e)
-
-print(json.dumps(result))
-`;
-
   try {
-    const pythonProc = spawnSync("python3", ["-c", runnerScript, previewSrv.url, String(Math.min(input.timeoutMs ?? 15000, 15000))], {
-      encoding: "utf-8",
-      timeout: 20000,
-      signal: input.signal,
-    });
-
-    if (pythonProc.error || pythonProc.status !== 0) {
-      const textCheck = await executeErenPreviewCheck({
-        workspaceOwnerId: input.workspaceOwnerId,
-        projectId: input.projectId,
-        path: safeRel,
+    if (input.runner) {
+      const startedAt = Date.now();
+      const custom = await input.runner({
+        url: previewSrv.url,
+        entryPath: safeRel,
+        viewports: viewports.map((v) => v.preset),
+        format,
+        timeoutMs,
+        signal: input.signal,
       });
+      const rawShots = Array.isArray(custom.screenshots) ? custom.screenshots : [];
+      const media: ErenToolMediaAttachment[] = rawShots.map((shot) => ({
+        mimeType: shot.mimeType,
+        data: shot.dataBase64,
+        label: shot.label,
+        viewport: shot.viewport,
+        cssWidth: shot.cssWidth,
+        cssHeight: shot.cssHeight,
+        width: shot.width,
+        height: shot.height,
+        byteLength: shot.byteLength,
+        entryPath: safeRel,
+      }));
+      const screenshots: ErenPreviewScreenshotMetadata[] = rawShots.map((shot) => ({
+        label: shot.label,
+        viewport: shot.viewport,
+        cssWidth: shot.cssWidth,
+        cssHeight: shot.cssHeight,
+        width: shot.width,
+        height: shot.height,
+        mimeType: shot.mimeType,
+        byteLength: shot.byteLength,
+        horizontalOverflow: Boolean(shot.horizontalOverflow),
+      }));
+      const consoleErrors = Array.isArray(custom.consoleErrors) ? custom.consoleErrors : [];
+      const pageErrors = Array.isArray(custom.pageErrors) ? custom.pageErrors : [];
+      const failedRequests = Array.isArray(custom.failedRequests) ? custom.failedRequests : [];
       return {
-        ok: true,
-        available: false,
-        device: "390px",
+        ok: Boolean(custom.ok),
+        available: Boolean(custom.available),
+        device: deviceLabel,
         entryPath: safeRel,
         previewServerUsed: true,
-        consoleErrors: Array.isArray(textCheck.consoleErrors) ? (textCheck.consoleErrors as string[]) : [],
-        failedRequests: Array.isArray(textCheck.failedRequests) ? (textCheck.failedRequests as string[]) : [],
-        overflow390px: Boolean(textCheck.horizontalOverflow),
-        notes: "Headless Chromium screenshot unavailable; fell back to preview_check analysis.",
+        pageTitle: custom.pageTitle ?? "",
+        consoleErrors,
+        consoleErrorCount: consoleErrors.length,
+        pageErrors,
+        pageErrorCount: pageErrors.length,
+        failedRequests,
+        failedRequestCount: failedRequests.length,
+        overflow390px: Boolean(custom.overflow390px),
+        horizontalOverflow: Boolean(custom.horizontalOverflow ?? custom.overflow390px),
+        screenshots,
+        media,
+        durationMs: Date.now() - startedAt,
+        ...(custom.error ? { error: custom.error } : {}),
       };
     }
 
-    const parsed = JSON.parse(pythonProc.stdout.trim());
+    const workerOut = await runErenBrowserWorker<ErenBrowserScreenshotWorkerResult>(
+      {
+        mode: "screenshot",
+        url: previewSrv.url,
+        timeoutMs,
+        viewports,
+        format,
+        quality: EREN_DEFAULT_JPEG_QUALITY,
+      },
+      {
+        signal: input.signal,
+        timeoutMs,
+      },
+    );
+
+    if (workerOut.aborted) {
+      throw new DOMException("preview_screenshot was cancelled.", "AbortError");
+    }
+
+    if (
+      !workerOut.resolution.executablePath ||
+      !workerOut.resolution.playwrightAvailable
+    ) {
+      return {
+        ok: true,
+        available: false,
+        skipped: true,
+        device: deviceLabel,
+        entryPath: safeRel,
+        previewServerUsed: true,
+        consoleErrors: [],
+        consoleErrorCount: 0,
+        pageErrors: [],
+        pageErrorCount: 0,
+        failedRequests: [],
+        failedRequestCount: 0,
+        overflow390px: false,
+        horizontalOverflow: false,
+        screenshots: [],
+        media: [],
+        executablePath: null,
+        durationMs: workerOut.durationMs,
+        reason:
+          workerOut.resolution.reason ||
+          "NOT VERIFIED: Headless Chromium screenshot unavailable in container environment.",
+        notes: "Headless Chromium screenshot unavailable in container environment.",
+      };
+    }
+
+    if (workerOut.timedOut || !workerOut.result) {
+      return {
+        ok: false,
+        available: true,
+        timedOut: workerOut.timedOut,
+        device: deviceLabel,
+        entryPath: safeRel,
+        previewServerUsed: true,
+        consoleErrors: [],
+        consoleErrorCount: 0,
+        pageErrors: [],
+        pageErrorCount: 0,
+        failedRequests: [],
+        failedRequestCount: 0,
+        overflow390px: false,
+        horizontalOverflow: false,
+        screenshots: [],
+        media: [],
+        executablePath: workerOut.resolution.executablePath,
+        durationMs: workerOut.durationMs,
+        error:
+          workerOut.stderr ||
+          `preview_screenshot timed out after ${timeoutMs}ms.`,
+      };
+    }
+
+    const parsed = workerOut.result;
+    const rawShots = Array.isArray(parsed.screenshots) ? parsed.screenshots : [];
+    const media: ErenToolMediaAttachment[] = rawShots.map((shot) => ({
+      mimeType: shot.mimeType,
+      data: shot.dataBase64,
+      label: shot.label,
+      viewport: shot.viewport,
+      cssWidth: shot.cssWidth,
+      cssHeight: shot.cssHeight,
+      width: shot.width,
+      height: shot.height,
+      byteLength: shot.byteLength,
+      entryPath: safeRel,
+    }));
+    const screenshots: ErenPreviewScreenshotMetadata[] = rawShots.map((shot) => ({
+      label: shot.label,
+      viewport: shot.viewport,
+      cssWidth: shot.cssWidth,
+      cssHeight: shot.cssHeight,
+      width: shot.width,
+      height: shot.height,
+      mimeType: shot.mimeType,
+      byteLength: shot.byteLength,
+      horizontalOverflow: Boolean(shot.horizontalOverflow),
+    }));
+    const consoleErrors = Array.isArray(parsed.consoleErrors) ? parsed.consoleErrors : [];
+    const pageErrors = Array.isArray(parsed.pageErrors) ? parsed.pageErrors : [];
+    const failedRequests = Array.isArray(parsed.failedRequests) ? parsed.failedRequests : [];
+
     return {
       ok: Boolean(parsed.ok),
       available: Boolean(parsed.available),
-      device: "390px",
+      device: deviceLabel,
       entryPath: safeRel,
       previewServerUsed: true,
-      desktopScreenshotBase64: parsed.desktopScreenshotBase64,
-      mobileScreenshotBase64: parsed.mobileScreenshotBase64,
-      consoleErrors: parsed.consoleErrors || [],
-      failedRequests: parsed.failedRequests || [],
+      pageTitle: parsed.pageTitle ?? "",
+      consoleErrors,
+      consoleErrorCount: consoleErrors.length,
+      pageErrors,
+      pageErrorCount: pageErrors.length,
+      failedRequests,
+      failedRequestCount: failedRequests.length,
       overflow390px: Boolean(parsed.overflow390px),
-      error: parsed.error,
-    };
-  } catch (err: any) {
-    const textCheck = await executeErenPreviewCheck({
-      workspaceOwnerId: input.workspaceOwnerId,
-      projectId: input.projectId,
-      path: safeRel,
-    });
-    return {
-      ok: true,
-      available: false,
-      device: "390px",
-      entryPath: safeRel,
-      previewServerUsed: true,
-      consoleErrors: Array.isArray(textCheck.consoleErrors) ? (textCheck.consoleErrors as string[]) : [],
-      failedRequests: Array.isArray(textCheck.failedRequests) ? (textCheck.failedRequests as string[]) : [],
-      overflow390px: Boolean(textCheck.horizontalOverflow),
-      notes: `Preview screenshot error (${err?.message || "unknown"}); fell back to preview_check.`,
+      horizontalOverflow: Boolean(parsed.horizontalOverflow),
+      screenshots,
+      media,
+      executablePath: workerOut.resolution.executablePath,
+      durationMs: workerOut.durationMs,
+      ...(parsed.error ? { error: parsed.error } : {}),
     };
   } finally {
     await previewSrv.close();
@@ -1426,7 +1549,11 @@ export async function executeErenToolCall(input: {
     message: string,
     extra?: Record<string, unknown>,
   ) => void;
-}): Promise<{ ok: boolean; result: Record<string, unknown> }> {
+}): Promise<{
+  ok: boolean;
+  result: Record<string, unknown>;
+  media?: ErenToolMediaAttachment[];
+}> {
   const { session, readSet, toolName, args, config, signal, onEvent } = input;
   const isWrite = isMutatingTool(toolName);
 
@@ -1471,6 +1598,7 @@ export async function executeErenToolCall(input: {
 
   try {
     let output: Record<string, unknown>;
+    let mediaAttachments: ErenToolMediaAttachment[] = [];
 
     switch (toolName) {
       case "list_files": {
@@ -2082,35 +2210,53 @@ export async function executeErenToolCall(input: {
         break;
       }
 
-            case "preview_screenshot": {
-        const screenshotCount = session.events.filter(
-          (e) => e.type === "tool_started" && e.tool === "preview_screenshot"
-        ).length;
-        if (screenshotCount >= 2) {
+      case "preview_screenshot": {
+        const usedScreenshots = session.previewScreenshotCount ?? 0;
+        if (usedScreenshots >= EREN_MAX_PREVIEW_SCREENSHOTS) {
           output = {
             ok: false,
             available: true,
-            error: "Max preview_screenshot calls reached for this run (cap is 2). Use preview_check for further inspections.",
+            capReached: true,
+            limit: EREN_MAX_PREVIEW_SCREENSHOTS,
+            used: usedScreenshots,
+            error: `Max preview_screenshot calls reached for this run (cap is ${EREN_MAX_PREVIEW_SCREENSHOTS}). Use preview_check for further inspections.`,
           };
           break;
         }
+        // Increment synchronously BEFORE awaiting async capture so parallel calls also honor exact cap = 2.
+        session.previewScreenshotCount = usedScreenshots + 1;
+
         const rawPath = typeof args.path === "string" ? args.path.trim() : undefined;
+        const rawViewport = typeof args.viewport === "string" ? args.viewport.trim() : undefined;
+        const format: "jpeg" | "png" = args.format === "png" ? "png" : "jpeg";
         const timeoutMs =
           typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
             ? args.timeout_ms
             : undefined;
-        const result = await executeErenPreviewScreenshot({
+        const shotOutcome = await executeErenPreviewScreenshot({
           workspaceOwnerId: session.workspaceOwnerId,
           projectId: session.projectId,
           path: rawPath,
+          viewport: rawViewport,
+          format,
           timeoutMs,
           signal,
+          runner: config?.previewScreenshotRunner,
         });
-        output = result;
+        const { media, ...compactMetadata } = shotOutcome;
+        mediaAttachments = media;
+        output = {
+          ...compactMetadata,
+          used: session.previewScreenshotCount,
+          limit: EREN_MAX_PREVIEW_SCREENSHOTS,
+          attachedImageCount: media.length,
+        };
         break;
       }
+
       case "preview_check": {
         const rawPath = typeof args.path === "string" ? args.path.trim() : undefined;
+        const rawViewport = typeof args.viewport === "string" ? args.viewport.trim() : undefined;
         const timeoutMs =
           typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
             ? args.timeout_ms
@@ -2119,8 +2265,10 @@ export async function executeErenToolCall(input: {
           workspaceOwnerId: session.workspaceOwnerId,
           projectId: session.projectId,
           path: rawPath,
+          viewport: rawViewport,
           timeoutMs,
           signal,
+          runner: config?.previewCheckRunner,
         });
         output = result;
         break;
@@ -2250,13 +2398,25 @@ export async function executeErenToolCall(input: {
       }
 
       case "preview_interact": {
-        output = await executePreviewInteract({
+        const interactRes = await executePreviewInteract({
           session,
           args,
           config,
           signal,
           helpers: shared7bHelpers,
         });
+        const lifted = interactRes._mediaAttachments;
+        if (Array.isArray(lifted) && lifted.length > 0) {
+          mediaAttachments = lifted as ErenToolMediaAttachment[];
+          const rest = { ...interactRes };
+          delete rest._mediaAttachments;
+          output = {
+            ...rest,
+            attachedImageCount: mediaAttachments.length,
+          };
+        } else {
+          output = interactRes;
+        }
         break;
       }
 
@@ -2280,8 +2440,15 @@ export async function executeErenToolCall(input: {
       },
     });
 
-    return { ok: output.ok !== false, result: output };
+    return {
+      ok: output.ok !== false,
+      result: output,
+      ...(mediaAttachments.length > 0 ? { media: mediaAttachments } : {}),
+    };
   } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw error;
+    }
     const message = redactIndependentAgentText(
       error instanceof Error ? error.message : String(error),
     );

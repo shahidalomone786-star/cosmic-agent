@@ -1,8 +1,14 @@
 import { execFileSync, execSync } from "node:child_process";
 import { delimiter, resolve } from "node:path";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 
 rmSync("test-dist", { recursive: true, force: true });
+
+const esbuildCandidates = [
+  resolve("node_modules/.bin/esbuild"),
+  resolve("../../node_modules/.bin/esbuild"),
+];
+const localEsbuild = esbuildCandidates.find((candidate) => existsSync(candidate));
 
 const builds = [
   ["src/independent-agent/tools.ts", "independent-agent-tools.mjs", "esm"],
@@ -52,13 +58,18 @@ const builds = [
 ];
 
 for (const [entry, output, format] of builds) {
-  const args = ["exec", "esbuild", entry, "--bundle", "--platform=node", `--format=${format}`, `--outfile=test-dist/${output}`];
-  if (entry.includes("independent-agent/runtime-core")) args.push("--packages=external");
+  const esbuildArgs = [entry, "--bundle", "--platform=node", `--format=${format}`, `--outfile=test-dist/${output}`];
+  if (entry.includes("independent-agent/runtime-core")) esbuildArgs.push("--packages=external");
   if ((format === "cjs" && (entry.includes("ruflo-runtime") || entry.includes("ruflo-workflow") || entry.includes("ruflo-proposal") || entry.includes("proposal-apply") || entry.includes("local-proposal"))) || entry.includes("gemini-provider") || entry.includes("gemini-key-manager") || entry.includes("antigravity-provider") || entry.includes("gateway-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("src/eren/")) {
-    args.push("--external:pino", "--external:pino-pretty");
-    if (entry.includes("local-proposal") || entry.includes("ruflo-proposal") || entry.includes("src/eren/")) args.push("--external:pg", "--external:express");
+    esbuildArgs.push("--external:pino", "--external:pino-pretty");
+    if (entry.includes("local-proposal") || entry.includes("ruflo-proposal") || entry.includes("src/eren/")) esbuildArgs.push("--external:pg", "--external:express");
+    if (entry.includes("src/eren/")) esbuildArgs.push("--external:playwright-core");
   }
-  execFileSync("pnpm", args, { stdio: "inherit" });
+  if (localEsbuild) {
+    execFileSync(localEsbuild, esbuildArgs, { stdio: "inherit" });
+  } else {
+    execFileSync("npx", ["esbuild", ...esbuildArgs], { stdio: "inherit" });
+  }
 }
 
 const nodePath = [process.env.NODE_PATH, resolve("../../lib/db/node_modules")].filter(Boolean).join(delimiter);

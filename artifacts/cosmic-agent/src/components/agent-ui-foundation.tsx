@@ -601,17 +601,25 @@ export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetail
       ? resultRec.console_errors.length
       : undefined;
   const previewThumb =
-    typeof resultRec?.mobileScreenshotBase64 === 'string'
-      ? resultRec.mobileScreenshotBase64
-      : typeof resultRec?.desktopScreenshotBase64 === 'string'
-        ? resultRec.desktopScreenshotBase64
-        : undefined;
+    typeof resultRec?.previewThumbnailBase64 === 'string'
+      ? resultRec.previewThumbnailBase64
+      : typeof resultRec?.mobileScreenshotBase64 === 'string'
+        ? resultRec.mobileScreenshotBase64
+        : typeof resultRec?.desktopScreenshotBase64 === 'string'
+          ? resultRec.desktopScreenshotBase64
+          : undefined;
+  const previewThumbMime =
+    typeof resultRec?.previewThumbnailMimeType === 'string'
+      ? resultRec.previewThumbnailMimeType
+      : 'image/jpeg';
   const previewDevice =
     typeof argsRec?.device === 'string'
       ? argsRec.device
-      : typeof resultRec?.mobileScreenshotBase64 === 'string' || resultRec?.horizontal_overflow_at_390px !== undefined || resultRec?.overflow390px !== undefined
-        ? '390px'
-        : summary ?? 'desktop';
+      : typeof resultRec?.device === 'string'
+        ? resultRec.device
+        : typeof resultRec?.mobileScreenshotBase64 === 'string' || resultRec?.horizontal_overflow_at_390px !== undefined || resultRec?.overflow390px !== undefined
+          ? '390px'
+          : summary ?? 'desktop';
 
   const planSteps = Array.isArray(resultRec?.steps)
     ? (resultRec.steps as Array<{ description?: string; status?: string }>)
@@ -709,7 +717,7 @@ export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetail
           {previewThumb && (
             <div className="agent-tool-call-field">
               <span className="agent-tool-call-label">Thumbnail</span>
-              <img src={`data:image/jpeg;base64,${previewThumb}`} alt={`Preview ${previewDevice}`} style={{ maxWidth: 220, borderRadius: 6 }} />
+              <img src={`data:${previewThumbMime};base64,${previewThumb}`} alt={`Preview ${previewDevice}`} style={{ maxWidth: 220, borderRadius: 6 }} />
             </div>
           )}
         </>

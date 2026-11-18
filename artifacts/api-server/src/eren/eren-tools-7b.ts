@@ -1,6 +1,4 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import * as https from "node:https";
-import { spawnSync } from "node:child_process";
 import dns from "node:dns/promises";
 import { existsSync, promises as fs } from "node:fs";
 import { createRequire } from "node:module";
@@ -8,9 +6,21 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { redactIndependentAgentText } from "../independent-agent/security";
+import {
+  EREN_BROWSER_DEFAULT_TIMEOUT_MS,
+  EREN_DEFAULT_JPEG_QUALITY,
+  resolveViewportSpec,
+  runErenBrowserWorker,
+  startEphemeralErenPreviewServer,
+  type ErenBrowserInteractWorkerResult,
+} from "./eren-browser";
 import { defaultErenGeminiClient } from "./eren-gemini-client";
-import { createErenPreviewHttpHandler, createErenPreviewToken } from "./eren-preview";
-import type { ErenChangedFile, ErenLoopConfig, ErenSessionState } from "./eren-types";
+import type {
+  ErenChangedFile,
+  ErenLoopConfig,
+  ErenSessionState,
+  ErenToolMediaAttachment,
+} from "./eren-types";
 import { getUndoManifest, recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
 import {
   assertWorkspacePath,
@@ -216,6 +226,11 @@ export const EREN_7B_FUNCTION_DECLARATIONS = [
               text: { type: "STRING", description: "Text to type/assert." },
               key: { type: "STRING", description: "Key for press." },
               ms: { type: "INTEGER", description: "Wait duration ms." },
+              preset: {
+                type: "STRING",
+                enum: ["mobile", "tablet", "desktop"],
+                description: "Viewport preset.",
+              },
               width: { type: "INTEGER", description: "Viewport width." },
               height: { type: "INTEGER", description: "Viewport height." },
             },
@@ -1584,49 +1599,8 @@ export async function executeUpdateProjectNotes(input: {
 }
 
 // ============================================================================
-// 10. preview_interact(steps[], path?) - isolated browser test (max 15 steps)
+// 10. preview_interact(steps[], path?) - isolated non-blocking browser test (max 15 steps)
 // ============================================================================
-async function startLocalPreviewServer(input: {
-  ownerId: string;
-  projectId: string;
-  rootDir: string;
-  entryRelPath: string;
-}): Promise<{ url: string; close: () => Promise<void> }> {
-  const { token } = createErenPreviewToken({
-    ownerId: input.ownerId,
-    projectId: input.projectId,
-    ttlMs: 120_000,
-  });
-  const handler = createErenPreviewHttpHandler({ workspaceRootOverride: input.rootDir });
-  const srv = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const clientIp = req.socket.remoteAddress || "";
-    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(clientIp)) {
-      res.writeHead(403);
-      res.end("Forbidden");
-      return;
-    }
-    void handler(req, res).catch(() => {
-      if (!res.headersSent) res.writeHead(500);
-      res.end("Preview error");
-    });
-  });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (addr && typeof addr === "object") resolve(addr.port);
-      else reject(new Error("Failed to bind ephemeral preview port"));
-    });
-  });
-
-  const cleanRel = input.entryRelPath.replace(/^\/+/, "");
-  return {
-    url: `http://127.0.0.1:${port}/api/eren/preview/${encodeURIComponent(token)}/${cleanRel}`,
-    close: () => new Promise<void>((resolve) => srv.close(() => resolve())),
-  };
-}
-
 export async function executePreviewInteract(input: {
   session: ErenSessionState;
   args: Record<string, unknown>;
@@ -1684,19 +1658,24 @@ export async function executePreviewInteract(input: {
       ok: false,
       available: true,
       entryPath: safeRel,
+      previewServerUsed: true,
       error: `Entry file '${safeRel}' not found in project workspace.`,
     };
   }
   await assertWorkspacePath(rootDir, safeRel, false);
 
-  const previewSrv = await startLocalPreviewServer({
+  const previewSrv = await startEphemeralErenPreviewServer({
     ownerId: input.session.workspaceOwnerId,
     projectId: input.session.projectId,
     rootDir,
     entryRelPath: safeRel,
   });
 
-  const timeoutMs = 20_000;
+  const timeoutMs =
+    typeof input.args.timeout_ms === "number" && Number.isFinite(input.args.timeout_ms)
+      ? Math.max(1_000, Math.min(30_000, Math.floor(input.args.timeout_ms)))
+      : EREN_BROWSER_DEFAULT_TIMEOUT_MS;
+
   try {
     if (input.config?.previewInteractRunner) {
       const customOut = await input.config.previewInteractRunner({
@@ -1707,120 +1686,127 @@ export async function executePreviewInteract(input: {
       });
       return {
         entryPath: safeRel,
-        origin: new URL(previewSrv.url).origin,
+        previewServerUsed: true,
+        origin: previewSrv.origin,
         stepCount: steps.length,
         ...customOut,
       };
     }
 
-    // Check if python playwright + chromium exist in this environment
-    const hasPyPlaywright = spawnSync("python3", ["-c", "import playwright"], {
-      encoding: "utf8",
-      timeout: 3_000,
+    const initialViewport = resolveViewportSpec({
+      preset: input.args.viewport,
+      fallback: "desktop",
     });
-    const chromePath = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"].find((p) =>
-      existsSync(p),
+    const format: "jpeg" | "png" =
+      input.args.format === "png" ? "png" : "jpeg";
+
+    const workerOut = await runErenBrowserWorker<ErenBrowserInteractWorkerResult>(
+      {
+        mode: "interact",
+        url: previewSrv.url,
+        timeoutMs,
+        initialViewport,
+        steps,
+        format,
+        quality: EREN_DEFAULT_JPEG_QUALITY,
+      },
+      {
+        signal: input.signal,
+        timeoutMs,
+      },
     );
-    if (hasPyPlaywright.status !== 0 || !chromePath) {
+
+    if (workerOut.aborted) {
+      throw new DOMException("preview_interact was cancelled.", "AbortError");
+    }
+
+    if (
+      !workerOut.resolution.executablePath ||
+      !workerOut.resolution.playwrightAvailable
+    ) {
       return {
         ok: true,
         available: false,
         skipped: true,
         entryPath: safeRel,
+        previewServerUsed: true,
+        origin: previewSrv.origin,
         stepCount: steps.length,
-        reason: "NOT VERIFIED: Headless browser / Playwright is not available in this container environment.",
+        consoleErrors: [],
+        consoleErrorCount: 0,
+        pageErrors: [],
+        pageErrorCount: 0,
+        failedRequests: [],
+        failedRequestCount: 0,
+        reason:
+          workerOut.resolution.reason ||
+          "NOT VERIFIED: Headless browser / Playwright is not available in this container environment.",
       };
     }
 
-    const runnerPy = `
-import json, sys, base64
-from playwright.sync_api import sync_playwright
-
-url = sys.argv[1]
-steps = json.loads(sys.argv[2])
-timeout_ms = int(sys.argv[3])
-chrome_path = sys.argv[4]
-
-out = {"ok": True, "available": True, "stepResults": [], "consoleErrors": [], "failedRequests": [], "screenshots": []}
-try:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path=chrome_path, headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        context = browser.new_context(ignore_https_errors=True, java_script_enabled=True)
-        def route_handler(route, request):
-            u = request.url
-            if not u.startswith("http://127.0.0.1") and not u.startswith("http://localhost") and not u.startswith("data:") and not u.startswith("blob:"):
-                route.abort("blockedbyclient")
-            else:
-                route.continue_()
-        context.route("**/*", route_handler)
-        page = context.new_page()
-        page.set_viewport_size({"width": 1440, "height": 900})
-        page.on("console", lambda m: out["consoleErrors"].append(m.text[:240]) if m.type == "error" else None)
-        page.on("requestfailed", lambda r: out["failedRequests"].append(r.url))
-        page.goto(url, wait_until="load", timeout=timeout_ms)
-
-        shot_count = 0
-        for idx, st in enumerate(steps):
-            act = st["action"]
-            if act == "click":
-                page.click(st["selector"], timeout=5000)
-            elif act == "type":
-                if st.get("clear"):
-                    page.fill(st["selector"], "", timeout=5000)
-                page.fill(st["selector"], str(st.get("text", "")), timeout=5000)
-            elif act == "press":
-                if st.get("selector"):
-                    page.press(st["selector"], str(st["key"]), timeout=5000)
-                else:
-                    page.keyboard.press(str(st["key"]))
-            elif act == "wait_for":
-                if st.get("selector"):
-                    page.wait_for_selector(st["selector"], timeout=min(5000, int(st.get("ms") or 5000)))
-                else:
-                    page.wait_for_timeout(min(5000, max(50, int(st.get("ms") or 300))))
-            elif act == "assert_text":
-                expected = str(st.get("text", ""))
-                txt = page.inner_text(st["selector"]) if st.get("selector") else page.inner_text("body")
-                if expected not in txt:
-                    raise AssertionError(f"Expected text {expected!r} not found")
-            elif act == "set_viewport":
-                page.set_viewport_size({"width": max(320, min(1920, int(st.get("width") or 390))), "height": max(320, min(1920, int(st.get("height") or 844)))})
-            elif act == "screenshot" and shot_count < 2:
-                shot_count += 1
-                raw = page.screenshot(type="jpeg", quality=60)
-                out["screenshots"].append(base64.b64encode(raw).decode("ascii"))
-            out["stepResults"].append({"step": idx, "action": act, "ok": True})
-        out["bodyTextSnapshot"] = (page.inner_text("body") or "")[:1500]
-        browser.close()
-except Exception as e:
-    out["ok"] = False
-    out["error"] = str(e)
-
-print(json.dumps(out))
-`;
-
-    const proc = spawnSync(
-      "python3",
-      ["-c", runnerPy, previewSrv.url, JSON.stringify(steps), String(timeoutMs), chromePath],
-      { encoding: "utf8", timeout: 25_000, signal: input.signal },
-    );
-    if (proc.error || proc.status !== 0) {
+    if (workerOut.timedOut || !workerOut.result) {
       return {
-        ok: true,
-        available: false,
-        skipped: true,
+        ok: false,
+        available: true,
+        timedOut: workerOut.timedOut,
         entryPath: safeRel,
+        previewServerUsed: true,
+        origin: previewSrv.origin,
         stepCount: steps.length,
-        reason: `NOT VERIFIED: preview_interact failed to launch browser (${proc.stderr?.trim() || proc.error?.message || "exit " + proc.status}).`,
+        consoleErrors: [],
+        consoleErrorCount: 0,
+        pageErrors: [],
+        pageErrorCount: 0,
+        failedRequests: [],
+        failedRequestCount: 0,
+        executablePath: workerOut.resolution.executablePath,
+        durationMs: workerOut.durationMs,
+        error:
+          workerOut.stderr ||
+          `preview_interact failed to execute within ${timeoutMs}ms.`,
       };
     }
 
-    const parsed = JSON.parse(proc.stdout.trim()) as Record<string, unknown>;
-    return {
+    const parsed = workerOut.result;
+    const rawScreenshots = Array.isArray(parsed.screenshots) ? parsed.screenshots : [];
+    const mediaAttachments: ErenToolMediaAttachment[] = rawScreenshots.map((shot) => ({
+      mimeType: shot.mimeType,
+      data: shot.dataBase64,
+      label: shot.label,
+      viewport: shot.viewport,
+      cssWidth: shot.cssWidth,
+      cssHeight: shot.cssHeight,
+      width: shot.width,
+      height: shot.height,
+      byteLength: shot.byteLength,
       entryPath: safeRel,
-      origin: new URL(previewSrv.url).origin,
+    }));
+    const screenshotsMeta = rawScreenshots.map(({ dataBase64: _b64, ...meta }) => meta);
+    const consoleErrors = Array.isArray(parsed.consoleErrors) ? parsed.consoleErrors : [];
+    const pageErrors = Array.isArray(parsed.pageErrors) ? parsed.pageErrors : [];
+    const failedRequests = Array.isArray(parsed.failedRequests) ? parsed.failedRequests : [];
+
+    return {
+      ok: Boolean(parsed.ok),
+      available: true,
+      entryPath: safeRel,
+      previewServerUsed: true,
+      origin: previewSrv.origin,
       stepCount: steps.length,
-      ...parsed,
+      stepResults: Array.isArray(parsed.stepResults) ? parsed.stepResults : [],
+      consoleErrors,
+      consoleErrorCount: consoleErrors.length,
+      pageErrors,
+      pageErrorCount: pageErrors.length,
+      failedRequests,
+      failedRequestCount: failedRequests.length,
+      screenshots: screenshotsMeta,
+      bodyTextSnapshot: parsed.bodyTextSnapshot,
+      horizontalOverflow: Boolean(parsed.horizontalOverflow),
+      executablePath: workerOut.resolution.executablePath,
+      durationMs: workerOut.durationMs,
+      ...(parsed.error ? { error: parsed.error } : {}),
+      ...(mediaAttachments.length > 0 ? { _mediaAttachments: mediaAttachments } : {}),
     };
   } finally {
     await previewSrv.close();

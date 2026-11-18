@@ -12,6 +12,8 @@ export const EREN_FULL_TOOL_RESULTS_WINDOW = 6;
 export const EREN_MAX_EVENTS = 250;
 export const EREN_MAX_UNDO_FILES = 32;
 export const EREN_MAX_UNDO_BYTES = 2_000_000; // 2 MB cap outside workspace
+export const EREN_MAX_PREVIEW_SCREENSHOTS = 2;
+export const EREN_MAX_INLINE_IMAGES_IN_CONTEXT = 2;
 
 export type ErenStatus =
   | "queued"
@@ -123,10 +125,29 @@ export interface ErenUndoResult {
   undoneAt: string;
 }
 
+export interface GeminiInlineData {
+  mimeType: string;
+  data: string;
+}
+
+export interface ErenToolMediaAttachment {
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
+  data: string;
+  label: string;
+  viewport?: string;
+  cssWidth?: number;
+  cssHeight?: number;
+  width?: number;
+  height?: number;
+  byteLength?: number;
+  entryPath?: string;
+}
+
 export interface GeminiPart {
   text?: string;
   thought?: boolean;
   thoughtSignature?: string;
+  inlineData?: GeminiInlineData;
   functionCall?: {
     id?: string;
     name: string;
@@ -197,6 +218,7 @@ export interface ErenLoopConfig {
   maxTurns?: number;
   maxRuntimeMs?: number;
   fullToolResultsWindow?: number;
+  maxInlineImagesInContext?: number;
   maxUndoFiles?: number;
   maxUndoBytes?: number;
   checkTimeoutMs?: number;
@@ -205,6 +227,42 @@ export interface ErenLoopConfig {
     model: string;
     signal?: AbortSignal;
   }) => Promise<ErenWebSearchResult>;
+  previewCheckRunner?: (input: {
+    url: string;
+    viewport: string;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }) => Promise<Record<string, unknown>>;
+  previewScreenshotRunner?: (input: {
+    url: string;
+    entryPath: string;
+    viewports: string[];
+    format: "jpeg" | "png";
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }) => Promise<{
+    ok: boolean;
+    available: boolean;
+    pageTitle?: string;
+    consoleErrors?: string[];
+    pageErrors?: string[];
+    failedRequests?: string[];
+    overflow390px?: boolean;
+    horizontalOverflow?: boolean;
+    screenshots?: Array<{
+      label: string;
+      viewport: string;
+      cssWidth: number;
+      cssHeight: number;
+      width: number;
+      height: number;
+      mimeType: "image/jpeg" | "image/png";
+      byteLength: number;
+      dataBase64: string;
+      horizontalOverflow?: boolean;
+    }>;
+    error?: string;
+  }>;
   previewInteractRunner?: (input: {
     url: string;
     steps: Array<Record<string, unknown>>;
@@ -246,6 +304,7 @@ export interface ErenSessionState {
   askedUserCount?: number;
   webFetchCount?: number;
   webSearchCount?: number;
+  previewScreenshotCount?: number;
   canUndo: boolean;
   summary?: string;
   error?: string;
