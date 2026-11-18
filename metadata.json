@@ -1,6 +1,6 @@
 {
-  "name": "Pix — Cosmic Agent",
-  "description": "Pix is a private, reviewable coding workspace for understanding repositories, planning changes, and approving agent-generated updates.",
+  "name": "Remix RepoSync AI",
+  "description": "Seamlessly sync, install, and manage large GitHub repositories with automated dependency handling for flawless AI development environments.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
