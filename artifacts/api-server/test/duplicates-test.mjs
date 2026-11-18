@@ -1,126 +1,215 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import { rmSync } from 'node:fs';
 import { test } from 'node:test';
+import express from 'express';
 
-// Mock the necessary imports for duplicate testing
-// We'll test the logic directly
+import {
+  ensureWorkspace,
+  writeWorkspaceFile,
+} from '../test-dist/local-workspace.mjs';
+import {
+  startErenSession,
+  clearClientSessionRegistryForTest,
+  clearMemoryErenSessionForTest,
+  erenRouter,
+} from '../test-dist/eren.mjs';
 
-test('clientRequestId dedup: first request creates session, second returns existing', () => {
-  // Simulate the server-side idempotency logic
-  const clientSessionRegistry = new Map();
-  const EREN_CLIENT_REQUEST_TTL_MS = 10 * 60 * 1000;
+async function createWorkspace(ownerId, projectId) {
+  const rootDir = await ensureWorkspace(ownerId, projectId);
+  await writeWorkspaceFile(ownerId, projectId, 'src/index.ts', 'export const ok = true;\n');
+  return rootDir;
+}
 
-  function lookupClientSession(clientRequestId) {
-    // Purge expired
-    const now = Date.now();
-    for (const [key, entry] of clientSessionRegistry.entries()) {
-      if (now - entry.createdAt > EREN_CLIENT_REQUEST_TTL_MS) {
-        clientSessionRegistry.delete(key);
-      }
-    }
-    return clientSessionRegistry.get(clientRequestId);
-  }
+function createExpressApp(ownerId) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.authUser = { id: ownerId, email: 'test@example.com', name: 'Tester', avatarUrl: null };
+    next();
+  });
+  app.use('/api', erenRouter);
+  return app;
+}
 
-  function registerClientSession(clientRequestId, sessionId, ownerId, projectId) {
-    clientSessionRegistry.set(clientRequestId, {
-      sessionId, ownerId, projectId, createdAt: Date.now(),
+test('REAL routes + FIXTURE clientRequestId: double-click concurrent POST /api/eren/sessions creates 1 session & 0 duplicates', async () => {
+  clearClientSessionRegistryForTest();
+  const ownerId = `dup-http-${randomUUID().slice(0, 8)}`;
+  const projectId = `dup-proj-${randomUUID().slice(0, 6)}`;
+  const rootDir = await createWorkspace(ownerId, projectId);
+  const app = createExpressApp(ownerId);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+  const clientRequestId = `click-${randomUUID()}`;
+
+  try {
+    const [res1, res2] = await Promise.all([
+      fetch(`${baseUrl}/eren/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId, task: 'Fix bug once', clientRequestId }),
+      }),
+      fetch(`${baseUrl}/eren/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId, task: 'Fix bug once', clientRequestId }),
+      }),
+    ]);
+
+    const body1 = await res1.json();
+    const body2 = await res2.json();
+    assert.ok([200, 202].includes(res1.status), `unexpected status1 ${res1.status}`);
+    assert.ok([200, 202].includes(res2.status), `unexpected status2 ${res2.status}`);
+    assert.equal(body1.sessionId, body2.sessionId, 'Double-click must return identical sessionId');
+
+    // One of the concurrent calls returns 202 (new), the other 200 (deduplicated: true)
+    const dedupFlags = [Boolean(body1.deduplicated), Boolean(body2.deduplicated)].sort();
+    assert.deepEqual(dedupFlags, [false, true]);
+
+    // A third retry after completion with the same clientRequestId still returns the same sessionId
+    const res3 = await fetch(`${baseUrl}/eren/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId, task: 'Fix bug once', clientRequestId }),
     });
+    const body3 = await res3.json();
+    assert.equal(res3.status, 200);
+    assert.equal(body3.sessionId, body1.sessionId);
+    assert.equal(body3.deduplicated, true);
+
+    // List sessions verifies only 1 session exists for this project
+    const listRes = await fetch(`${baseUrl}/eren/sessions?projectId=${encodeURIComponent(projectId)}`);
+    const listBody = await listRes.json();
+    assert.equal(listBody.sessions.length, 1, 'Expected exactly 1 stored session');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(rootDir, { recursive: true, force: true });
   }
-
-  // First request
-  const requestId = 'req-' + Date.now();
-  registerClientSession(requestId, 'session-123', 'user-1', 'proj-1');
-
-  // Lookup should find it
-  const existing = lookupClientSession(requestId);
-  assert.ok(existing, 'First request should register the session');
-  assert.strictEqual(existing.sessionId, 'session-123');
-
-  // Second request with same ID should also find it
-  const existing2 = lookupClientSession(requestId);
-  assert.ok(existing2, 'Second request should also find the session');
-  assert.strictEqual(existing2.sessionId, 'session-123');
 });
 
-test('SSE event dedup by (sessionId, seq)', () => {
-  // Simulate the dedup logic in ErenPanel
-  const seenErenEventKeys = new Set();
-  const sessionId = 'eren-session-01';
+test('FIXTURE provider + REAL SSE route: monotonic seq on all events and Last-Event-ID reconnect replays zero repeated events', async () => {
+  clearClientSessionRegistryForTest();
+  const ownerId = `dup-sse-${randomUUID().slice(0, 8)}`;
+  const projectId = `dup-sse-proj-${randomUUID().slice(0, 6)}`;
+  const rootDir = await createWorkspace(ownerId, projectId);
 
-  function mergeIncomingEvent(incoming) {
-    const seq = incoming.sequence ?? incoming.id ?? 0;
-    const dedupeKey = `${sessionId}:${seq}`;
-    if (seenErenEventKeys.has(dedupeKey)) {
-      return { skipped: true };
-    }
-    seenErenEventKeys.add(dedupeKey);
-    return { skipped: false, key: dedupeKey };
-  }
-
-  // First event with seq 1
-  const ev1 = { id: 1, sequence: 1, type: 'tool_started', toolName: 'read_file' };
-  const result1 = mergeIncomingEvent(ev1);
-  assert.strictEqual(result1.skipped, false, 'First event should not be skipped');
-
-  // Second event with same seq 1 should be skipped
-  const result2 = mergeIncomingEvent(ev1);
-  assert.strictEqual(result2.skipped, true, 'Duplicate seq should be skipped');
-
-  // Event with different seq 2 should not be skipped
-  const ev2 = { id: 2, sequence: 2, type: 'tool_completed', toolName: 'read_file' };
-  const result3 = mergeIncomingEvent(ev2);
-  assert.strictEqual(result3.skipped, false, 'Different seq should not be skipped');
-});
-
-test('terminal mode env scrubbing', () => {
-  // Verify the buildShellEnv function creates a scrubbed env
-  const cleanEnv = {
-    CI: '1',
-    NODE_ENV: 'development',
-    PATH: '/usr/local/bin:/usr/bin:/bin',
-    LANG: 'C.UTF-8',
-    HOME: '/tmp/test-home-12345',
+  let turn = 0;
+  const mockClient = {
+    async generateTurn() {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          content: {
+            role: 'model',
+            parts: [
+              { text: 'I will read src/index.ts.' },
+              { functionCall: { id: 'c1', name: 'read_file', args: { path: 'src/index.ts' } } },
+            ],
+          },
+          usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+        };
+      }
+      return {
+        content: {
+          role: 'model',
+          parts: [{ text: 'Done reading src/index.ts.' }],
+        },
+        usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
+      };
+    },
   };
 
-  // Verify required keys exist
-  assert.strictEqual(cleanEnv.CI, '1', 'CI should be set');
-  assert.strictEqual(cleanEnv.NODE_ENV, 'development', 'NODE_ENV should be set');
-  assert.strictEqual(cleanEnv.PATH, '/usr/local/bin:/usr/bin:/bin', 'PATH should be set');
-  assert.strictEqual(cleanEnv.LANG, 'C.UTF-8', 'LANG should be set');
-  assert.ok(!cleanEnv.API_KEY, 'API_KEY should NOT be in env');
-  assert.ok(!cleanEnv.DATABASE_URL, 'DATABASE_URL should NOT be in env');
-  assert.ok(!cleanEnv.HOME_DIR, 'HOME_DIR should NOT be in env (old HOME)');
+  const app = createExpressApp(ownerId);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+
+  try {
+    const clientRequestId = `sse-req-${randomUUID()}`;
+    const [s1, s2] = await Promise.all([
+      startErenSession({
+        ownerId,
+        projectId,
+        task: 'Read index',
+        clientRequestId,
+        modelClient: mockClient,
+        skipRateLimit: true,
+      }),
+      startErenSession({
+        ownerId,
+        projectId,
+        task: 'Read index',
+        clientRequestId,
+        modelClient: mockClient,
+        skipRateLimit: true,
+      }),
+    ]);
+
+    assert.equal(s1.session.id, s2.session.id);
+    assert.equal(s2.deduplicated, true);
+    const finished = await s1.completionPromise;
+    assert.equal(finished.status, 'completed');
+    assert.ok(finished.events.length >= 4, 'Expected multiple trace events');
+
+    // Verify monotonic seq & sequence starting at 1 with no gaps or duplicates
+    const seqs = finished.events.map((ev) => ev.seq);
+    for (let i = 0; i < seqs.length; i += 1) {
+      assert.equal(seqs[i], i + 1, `Expected monotonic seq ${i + 1}, got ${seqs[i]}`);
+      assert.equal(finished.events[i].sequence, seqs[i]);
+    }
+
+    // Reconnect via HTTP SSE endpoint with Last-Event-ID = 2
+    const ac = new AbortController();
+    const sseResp = await fetch(`${baseUrl}/eren/sessions/${finished.id}/events`, {
+      headers: {
+        Accept: 'text/event-stream',
+        'Last-Event-ID': '2',
+      },
+      signal: ac.signal,
+    });
+    assert.equal(sseResp.status, 200);
+    const reader = sseResp.body.getReader();
+    const decoder = new TextDecoder();
+    let collected = '';
+    const timer = setTimeout(() => ac.abort(), 250);
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        collected += decoder.decode(value, { stream: true });
+      }
+    } catch {
+      // expected abort after replay completes
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const replayedEvents = collected
+      .split('\n\n')
+      .map((frame) => frame.split('\n').find((l) => l.startsWith('data:')))
+      .filter(Boolean)
+      .map((line) => JSON.parse(line.slice(5).trim()));
+
+    assert.equal(replayedEvents.length, finished.events.length - 2, 'Last-Event-ID=2 must skip seq 1 and 2');
+    assert.ok(replayedEvents.every((ev) => ev.seq > 2), 'Replayed events must all have seq > 2');
+    clearMemoryErenSessionForTest(finished.id);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(rootDir, { recursive: true, force: true });
+  }
 });
 
-test('terminal mode output capping', () => {
-  const MAX_COMMAND_OUTPUT_BYTES = 20_000;
+test('Frontend source guards prevent double-submit and duplicate user bubbles', () => {
+  const appSource = fs.readFileSync(new URL('../../cosmic-agent/src/App.tsx', import.meta.url), 'utf8');
+  assert.match(appSource, /erenSendInFlightRef\.current/);
+  assert.match(appSource, /erenClientRequestIdRef\.current/);
 
-  function capCommandOutput(text) {
-    const byteLength = Buffer.byteLength(text, 'utf8');
-    if (byteLength <= MAX_COMMAND_OUTPUT_BYTES) {
-      return { output: text, truncated: false };
-    }
-    const half = Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2);
-    const head = text.slice(0, half);
-    const tail = text.slice(byteLength > 0 ? -half : 0);
-    return {
-      output:
-        `${head}\n\n[... output truncated: ${byteLength} bytes total, showing head + tail capped at about ${MAX_COMMAND_OUTPUT_BYTES} bytes ...]\n\n` +
-        tail,
-      truncated: true,
-    };
-  }
-
-  // Test within cap
-  const smallOutput = 'Hello world';
-  const result1 = capCommandOutput(smallOutput);
-  assert.strictEqual(result1.truncated, false, 'Small output should not be truncated');
-  assert.strictEqual(result1.output, smallOutput, 'Small output should pass through');
-
-  // Test over cap - create a string over 20KB
-  const longString = 'A'.repeat(30_000);
-  const result2 = capCommandOutput(longString);
-  assert.strictEqual(result2.truncated, true, 'Large output should be truncated');
-  assert.ok(result2.output.length < 30_000, 'Truncated output should be smaller');
-  // Should have head + tail + middle marker
-  assert.ok(result2.output.includes('[... output truncated'), 'Should have truncation marker');
+  const panelSource = fs.readFileSync(new URL('../../cosmic-agent/src/components/eren-panel.tsx', import.meta.url), 'utf8');
+  assert.match(panelSource, /seenErenEventKeys/);
+  assert.match(panelSource, /Last-Event-ID/);
+  assert.match(panelSource, /dedupeErenEvents/);
 });

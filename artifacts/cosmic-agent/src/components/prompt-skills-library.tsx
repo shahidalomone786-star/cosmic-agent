@@ -1,29 +1,5 @@
 import { useEffect, useState, useMemo, useRef, type FormEvent } from "react";
-import {
-  Sparkles,
-  BookOpen,
-  Wrench,
-  Search,
-  X,
-  Star,
-  Check,
-  ExternalLink,
-  ChevronRight,
-  ShieldCheck,
-  AlertTriangle,
-  Clock,
-  Layers,
-  Tag,
-  ArrowRight,
-  Copy,
-  Info,
-  SlidersHorizontal,
-  Bookmark,
-  Terminal,
-  Code2,
-  FileText,
-  RotateCcw,
-} from "lucide-react";
+import { AnimatedIcon, AppIcon } from "../icons";
 import { withSessionInit } from "@/lib/session-token";
 
 export interface PromptItem {
@@ -288,7 +264,7 @@ export function PromptSkillsLibrary({
         <div className="library-dialog-head">
           <div className="library-dialog-title">
             <div className="library-dialog-icon">
-              <Sparkles size={18} />
+              <AppIcon name="chrome.sparkles" size={18} />
             </div>
             <div>
               <span className="repo-kicker">Curated AI Engineering Library</span>
@@ -297,7 +273,7 @@ export function PromptSkillsLibrary({
           </div>
           <div className="library-dialog-top-actions">
             <span className="library-badge-source">
-              <BookOpen size={12} /> 270+ Prompts · 450+ Skills
+              <AppIcon name="tools.read" size={12} /> 270+ Prompts · 450+ Skills
             </span>
             <button
               className="icon-button"
@@ -305,7 +281,7 @@ export function PromptSkillsLibrary({
               onClick={onClose}
               aria-label="Close Library"
             >
-              <X size={17} />
+              <AppIcon name="chrome.close" size={17} />
             </button>
           </div>
         </div>
@@ -323,7 +299,7 @@ export function PromptSkillsLibrary({
                 setSearch("");
               }}
             >
-              <FileText size={14} />
+              <AppIcon name="chrome.fileText" size={14} />
               <span>Prompts</span>
               <span className="library-tab-count">276</span>
             </button>
@@ -337,7 +313,7 @@ export function PromptSkillsLibrary({
                 setSearch("");
               }}
             >
-              <Wrench size={14} />
+              <AppIcon name="roles.fixer" size={14} />
               <span>Agent Skills</span>
               <span className="library-tab-count">457</span>
             </button>
@@ -351,7 +327,7 @@ export function PromptSkillsLibrary({
                 setSearch("");
               }}
             >
-              <Bookmark size={14} />
+              <AppIcon name="chrome.bookmark" size={14} />
               <span>Saved &amp; Recent</span>
               {(savedState.favoritePromptIds.length > 0 || savedState.favoriteSkillIds.length > 0) && (
                 <span className="library-tab-count active">
@@ -363,7 +339,7 @@ export function PromptSkillsLibrary({
 
           {/* Search box */}
           <div className="library-search-box">
-            <Search size={14} className="search-icon" />
+            <AppIcon name="chrome.search" size={14} className="search-icon" />
             <input
               type="text"
               placeholder={
@@ -384,7 +360,7 @@ export function PromptSkillsLibrary({
                 onClick={() => setSearch("")}
                 aria-label="Clear search"
               >
-                <X size={13} />
+                <AppIcon name="chrome.close" size={13} />
               </button>
             )}
             <kbd className="library-kbd-hint">Esc</kbd>
@@ -456,14 +432,14 @@ export function PromptSkillsLibrary({
                 className={`compat-pill compat-green ${skillCompatibilityFilter === "compatible" ? "active" : ""}`}
                 onClick={() => setSkillCompatibilityFilter("compatible")}
               >
-                <ShieldCheck size={12} /> Standard Workspace Compatible
+                <AppIcon name="chrome.shield" size={12} /> Standard Workspace Compatible
               </button>
               <button
                 type="button"
                 className={`compat-pill compat-amber ${skillCompatibilityFilter === "requires-dependencies" ? "active" : ""}`}
                 onClick={() => setSkillCompatibilityFilter("requires-dependencies")}
               >
-                <AlertTriangle size={12} /> Requires External Tools
+                <AppIcon name="states.warning" size={12} /> Requires External Tools
               </button>
             </div>
           </div>
@@ -476,12 +452,12 @@ export function PromptSkillsLibrary({
             <div className="library-grid">
               {loading ? (
                 <div className="library-empty-state">
-                  <div className="library-spinner" />
+                  <AnimatedIcon name="chrome.search" state="running" mode="loop" size={24} />
                   <p>Searching prompts catalog...</p>
                 </div>
               ) : prompts.length === 0 ? (
                 <div className="library-empty-state">
-                  <Search size={28} />
+                  <AppIcon name="chrome.search" size={28} />
                   <h3>No prompts matched your search</h3>
                   <p>Try searching for different keywords like "react", "bug", "audit", or "design".</p>
                   <button
@@ -510,7 +486,7 @@ export function PromptSkillsLibrary({
                           onClick={() => handleToggleFavorite("prompt", p.id)}
                           aria-label={isFav ? "Remove favorite" : "Add to favorites"}
                         >
-                          <Star size={14} fill={isFav ? "currentColor" : "none"} />
+                          <AppIcon name="chrome.star" size={14} fill={isFav ? "currentColor" : "none"} />
                         </button>
                       </div>
 
@@ -541,11 +517,11 @@ export function PromptSkillsLibrary({
                         >
                           {isAttached ? (
                             <>
-                              <Check size={13} /> Attached
+                              <AppIcon name="chrome.check" size={13} /> Attached
                             </>
                           ) : (
                             <>
-                              <Sparkles size={13} /> Attach to Chat
+                              <AppIcon name="chrome.sparkles" size={13} /> Attach to Chat
                             </>
                           )}
                         </button>
@@ -562,12 +538,12 @@ export function PromptSkillsLibrary({
             <div className="library-grid">
               {loading ? (
                 <div className="library-empty-state">
-                  <div className="library-spinner" />
+                  <AnimatedIcon name="chrome.search" state="running" mode="loop" size={24} />
                   <p>Searching agent skills catalog...</p>
                 </div>
               ) : skills.length === 0 ? (
                 <div className="library-empty-state">
-                  <Search size={28} />
+                  <AppIcon name="chrome.search" size={28} />
                   <h3>No skills matched your search</h3>
                   <p>Try searching for skills like "anti-ui-slop", "playwright", "review", or "testing".</p>
                   <button
@@ -603,11 +579,11 @@ export function PromptSkillsLibrary({
                           >
                             {isCompatible ? (
                               <>
-                                <ShieldCheck size={11} /> Compatible
+                                <AppIcon name="chrome.shield" size={11} /> Compatible
                               </>
                             ) : (
                               <>
-                                <AlertTriangle size={11} /> Requires Tools
+                                <AppIcon name="states.warning" size={11} /> Requires Tools
                               </>
                             )}
                           </span>
@@ -617,7 +593,7 @@ export function PromptSkillsLibrary({
                             onClick={() => handleToggleFavorite("skill", s.id)}
                             aria-label={isFav ? "Remove favorite" : "Add to favorites"}
                           >
-                            <Star size={14} fill={isFav ? "currentColor" : "none"} />
+                            <AppIcon name="chrome.star" size={14} fill={isFav ? "currentColor" : "none"} />
                           </button>
                         </div>
                       </div>
@@ -634,7 +610,7 @@ export function PromptSkillsLibrary({
 
                       {!isCompatible && s.requiredTools.length > 0 && (
                         <div className="card-deps-notice">
-                          <AlertTriangle size={11} />
+                          <AppIcon name="states.warning" size={11} />
                           <span>Requires: {s.requiredTools[0]}</span>
                         </div>
                       )}
@@ -659,11 +635,11 @@ export function PromptSkillsLibrary({
                         >
                           {isSelected ? (
                             <>
-                              <Check size={13} /> Active in Chat
+                              <AppIcon name="chrome.check" size={13} /> Active in Chat
                             </>
                           ) : (
                             <>
-                              <Wrench size={13} /> Add Skill to Chat
+                              <AppIcon name="roles.fixer" size={13} /> Add Skill to Chat
                             </>
                           )}
                         </button>
@@ -681,7 +657,7 @@ export function PromptSkillsLibrary({
               {/* Favorites Section */}
               <div className="saved-section">
                 <div className="saved-section-head">
-                  <Star size={16} className="text-amber-400" fill="currentColor" />
+                  <AppIcon name="chrome.star" size={16} className="text-amber-400" fill="currentColor" />
                   <h3>Favorite Prompts &amp; Skills</h3>
                 </div>
 
@@ -693,27 +669,27 @@ export function PromptSkillsLibrary({
                   <div className="saved-chips-grid">
                     {savedState.favoritePromptIds.map((id) => (
                       <div key={id} className="saved-chip prompt">
-                        <FileText size={13} />
+                        <AppIcon name="chrome.fileText" size={13} />
                         <span>{id.replace(/^prompt-/, "").replace(/-/g, " ")}</span>
                         <button
                           type="button"
                           onClick={() => handleToggleFavorite("prompt", id)}
                           title="Remove favorite"
                         >
-                          <X size={12} />
+                          <AppIcon name="chrome.close" size={12} />
                         </button>
                       </div>
                     ))}
                     {savedState.favoriteSkillIds.map((id) => (
                       <div key={id} className="saved-chip skill">
-                        <Wrench size={13} />
+                        <AppIcon name="roles.fixer" size={13} />
                         <span>{id.replace(/^skill-/, "")}</span>
                         <button
                           type="button"
                           onClick={() => handleToggleFavorite("skill", id)}
                           title="Remove favorite"
                         >
-                          <X size={12} />
+                          <AppIcon name="chrome.close" size={12} />
                         </button>
                       </div>
                     ))}
@@ -724,7 +700,7 @@ export function PromptSkillsLibrary({
               {/* Recents Section */}
               <div className="saved-section">
                 <div className="saved-section-head">
-                  <Clock size={16} className="text-zinc-400" />
+                  <AppIcon name="chrome.clock" size={16} className="text-zinc-400" />
                   <h3>Recently Used in Conversations</h3>
                 </div>
 
@@ -736,13 +712,13 @@ export function PromptSkillsLibrary({
                   <div className="saved-chips-grid">
                     {savedState.recentPromptIds.map((id) => (
                       <div key={`recent-${id}`} className="saved-chip prompt">
-                        <FileText size={13} />
+                        <AppIcon name="chrome.fileText" size={13} />
                         <span>{id.replace(/^prompt-/, "").replace(/-/g, " ")}</span>
                       </div>
                     ))}
                     {savedState.recentSkillIds.map((id) => (
                       <div key={`recent-${id}`} className="saved-chip skill">
-                        <Wrench size={13} />
+                        <AppIcon name="roles.fixer" size={13} />
                         <span>{id.replace(/^skill-/, "")}</span>
                       </div>
                     ))}
@@ -757,11 +733,11 @@ export function PromptSkillsLibrary({
         <div className="library-dialog-footer">
           <div className="footer-badges">
             <span className="footer-status-pill">
-              <ShieldCheck size={13} /> Strict Sandbox &amp; Subordinate Guidance Policy
+              <AppIcon name="chrome.shield" size={13} /> Strict Sandbox &amp; Subordinate Guidance Policy
             </span>
             {selectedSkillIds.length > 0 && (
               <span className="footer-active-skills">
-                <Wrench size={12} /> {selectedSkillIds.length} Skill{selectedSkillIds.length === 1 ? "" : "s"} attached to current conversation
+                <AppIcon name="roles.fixer" size={12} /> {selectedSkillIds.length} Skill{selectedSkillIds.length === 1 ? "" : "s"} attached to current conversation
               </span>
             )}
           </div>
@@ -791,7 +767,7 @@ export function PromptSkillsLibrary({
                 onClick={() => setActivePreviewPrompt(null)}
                 aria-label="Close Preview"
               >
-                <X size={16} />
+                <AppIcon name="chrome.close" size={16} />
               </button>
             </div>
 
@@ -812,7 +788,7 @@ export function PromptSkillsLibrary({
                 className="preview-copy-btn"
                 onClick={() => handleCopy(activePreviewPrompt.content)}
               >
-                {copiedContent ? <Check size={14} /> : <Copy size={14} />}
+                {copiedContent ? <AppIcon name="chrome.check" size={14} /> : <AppIcon name="chrome.copy" size={14} />}
                 {copiedContent ? "Copied!" : "Copy Text"}
               </button>
               <button
@@ -823,7 +799,7 @@ export function PromptSkillsLibrary({
                   setActivePreviewPrompt(null);
                 }}
               >
-                <Sparkles size={14} /> Attach to Chat
+                <AppIcon name="chrome.sparkles" size={14} /> Attach to Chat
               </button>
             </div>
           </div>
@@ -852,7 +828,7 @@ export function PromptSkillsLibrary({
                 onClick={() => setActivePreviewSkill(null)}
                 aria-label="Close Preview"
               >
-                <X size={16} />
+                <AppIcon name="chrome.close" size={16} />
               </button>
             </div>
 
@@ -867,11 +843,11 @@ export function PromptSkillsLibrary({
                 >
                   {activePreviewSkill.skill.compatibilityStatus === "compatible" ? (
                     <>
-                      <ShieldCheck size={12} /> Standard Workspace Compatible
+                      <AppIcon name="chrome.shield" size={12} /> Standard Workspace Compatible
                     </>
                   ) : (
                     <>
-                      <AlertTriangle size={12} /> Requires External Runtime
+                      <AppIcon name="states.warning" size={12} /> Requires External Runtime
                     </>
                   )}
                 </span>
@@ -881,7 +857,7 @@ export function PromptSkillsLibrary({
 
               {activePreviewSkill.skill.requiredTools.length > 0 && (
                 <div className="preview-warning-banner">
-                  <AlertTriangle size={15} />
+                  <AppIcon name="states.warning" size={15} />
                   <div>
                     <strong>Required Tools / External Dependencies:</strong>
                     <p>{activePreviewSkill.skill.requiredTools.join(", ")}</p>
@@ -893,7 +869,7 @@ export function PromptSkillsLibrary({
               )}
 
               <div className="preview-instructions-title">
-                <FileText size={14} /> Verified SKILL.md Instructions:
+                <AppIcon name="chrome.fileText" size={14} /> Verified SKILL.md Instructions:
               </div>
               <div className="preview-text-container">
                 <pre>{activePreviewSkill.content}</pre>
@@ -918,7 +894,7 @@ export function PromptSkillsLibrary({
                 className="preview-copy-btn"
                 onClick={() => handleCopy(activePreviewSkill.content)}
               >
-                {copiedContent ? <Check size={14} /> : <Copy size={14} />}
+                {copiedContent ? <AppIcon name="chrome.check" size={14} /> : <AppIcon name="chrome.copy" size={14} />}
                 {copiedContent ? "Copied" : "Copy Instructions"}
               </button>
               <button
@@ -932,11 +908,11 @@ export function PromptSkillsLibrary({
                 {selectedSkillIds.includes(activePreviewSkill.skill.id) ||
                 selectedSkillIds.includes(activePreviewSkill.skill.slug) ? (
                   <>
-                    <Check size={14} /> Remove from Chat
+                    <AppIcon name="chrome.check" size={14} /> Remove from Chat
                   </>
                 ) : (
                   <>
-                    <Wrench size={14} /> Add Skill to Chat
+                    <AppIcon name="roles.fixer" size={14} /> Add Skill to Chat
                   </>
                 )}
               </button>

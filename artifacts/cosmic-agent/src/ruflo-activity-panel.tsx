@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { CircleAlert, ShieldCheck } from 'lucide-react';
+import { AppIcon } from './icons';
 import type { ChangeProposal } from '@workspace/api-client-react';
 import { NarrativeRun, type NarrativeItem } from './components/narrative-run';
 import type { Stage, ToolCall } from './components/agent-ui-foundation';
@@ -280,13 +280,13 @@ export function RufloActivityPanel({ session, connection, projectName = 'Current
   items.push({
     kind: 'custom',
     id: `${current.id}-safety`,
-    content: <p className="narrative-beat" data-testid="status-ruflo-approval"><ShieldCheck size={13} aria-hidden="true" /> {approvalMessage}</p>,
+    content: <p className="narrative-beat" data-testid="status-ruflo-approval"><AppIcon name="chrome.shield" size={13} /> {approvalMessage}</p>,
   });
   if (current.error) {
     items.push({
       kind: 'custom',
       id: `${current.id}-error`,
-      content: <p className="narrative-beat" role="alert"><CircleAlert size={13} aria-hidden="true" /> {current.error.code}: {current.error.message}</p>,
+      content: <p className="narrative-beat" role="alert"><AppIcon name="states.error" size={13} /> {current.error.code}: {current.error.message}</p>,
     });
   }
   const proposalSummary = current.proposal?.finalSummary?.length

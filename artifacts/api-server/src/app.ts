@@ -80,8 +80,8 @@ app.use((req, res, next) => {
   }
   urlencodedParser(req, res, next);
 });
-app.use(authMiddleware);
-app.use((req, res, next) => {
+app.use("/api", authMiddleware);
+app.use("/api", (req, res, next) => {
   if (
     !req.authUser ||
     req.path.startsWith("/health") ||
@@ -107,8 +107,13 @@ app.use((req, res, next) => {
 
 app.use("/api", router);
 
+let devFrontendMiddleware: express.RequestHandler | null = null;
+export function setDevFrontendMiddleware(mw: express.RequestHandler): void {
+  devFrontendMiddleware = mw;
+}
+
 const publicDir = path.resolve(process.cwd(), "artifacts/cosmic-agent/dist/public");
-if (fs.existsSync(publicDir)) {
+if (process.env.NODE_ENV === "production" && fs.existsSync(publicDir)) {
   app.use(express.static(publicDir));
   app.get("/{*path}", (req, res, next) => {
     if (req.path.startsWith("/api")) {
@@ -116,6 +121,14 @@ if (fs.existsSync(publicDir)) {
       return;
     }
     res.sendFile(path.join(publicDir, "index.html"));
+  });
+} else {
+  app.use((req, res, next) => {
+    if (devFrontendMiddleware && !req.path.startsWith("/api")) {
+      devFrontendMiddleware(req, res, next);
+      return;
+    }
+    next();
   });
 }
 

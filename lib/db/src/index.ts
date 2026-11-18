@@ -170,7 +170,16 @@ function evalWhere(
     const hasAnd = chunks.some(
       (c: any) => c && Array.isArray(c.value) && c.value.some((s: string) => / and /i.test(s)),
     );
+    const hasOr = chunks.some(
+      (c: any) => c && Array.isArray(c.value) && c.value.some((s: string) => / or /i.test(s)),
+    );
     if (hasAnd && subSqls.length > 0) {
+      return subSqls.every((sub: any) => evalWhere(row, sub, table, joinedMap));
+    }
+    if (hasOr && subSqls.length > 0) {
+      return subSqls.some((sub: any) => evalWhere(row, sub, table, joinedMap));
+    }
+    if (subSqls.length > 0) {
       return subSqls.every((sub: any) => evalWhere(row, sub, table, joinedMap));
     }
     const flat = extractConditionTokens(cond);
@@ -375,10 +384,27 @@ function createMockDb(): NodePgDatabase<typeof schema> {
               throw err;
             }
           }
+          if (tableName === "eren_client_requests") {
+            const dup = rows.find(
+              (r) => r.userId === item.userId && r.clientRequestId === item.clientRequestId,
+            );
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_client_requests_user_client_request_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
           const existingIdx = rows.findIndex(
             (r) =>
               (item.id && r.id === item.id) ||
               (item.jti && r.jti === item.jti) ||
+              (tableName === "eren_client_requests" &&
+                item.userId &&
+                item.clientRequestId &&
+                r.userId === item.userId &&
+                r.clientRequestId === item.clientRequestId) ||
               (tableName === "workspace_files" &&
                 item.userId &&
                 r.userId === item.userId &&

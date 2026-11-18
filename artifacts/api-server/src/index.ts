@@ -1,6 +1,7 @@
 import { recoverInterruptedErenSessionsOnStartup } from "./eren/eren-service";
+import path from "node:path";
 import type net from "node:net";
-import app from "./app";
+import app, { setDevFrontendMiddleware } from "./app";
 import { logger } from "./lib/logger";
 import {
   proxyWebSocketUpgradeToCodeServer,
@@ -32,6 +33,26 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     }
   }
   return result;
+}
+
+if (process.env.NODE_ENV !== "production") {
+  const viteModuleName = "vite";
+  const vitePkg = (await import(viteModuleName)) as {
+    createServer: (opts: Record<string, unknown>) => Promise<{
+      middlewares: Parameters<typeof setDevFrontendMiddleware>[0];
+      close: () => Promise<void>;
+    }>;
+  };
+  const vite = await vitePkg.createServer({
+    configFile: path.resolve(process.cwd(), "artifacts/cosmic-agent/vite.config.ts"),
+    server: {
+      middlewareMode: true,
+      hmr: false,
+      watch: null,
+    },
+    appType: "spa",
+  });
+  setDevFrontendMiddleware(vite.middlewares);
 }
 
 const server = app.listen(port, "0.0.0.0", (err) => {

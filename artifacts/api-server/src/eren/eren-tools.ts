@@ -1,7 +1,18 @@
-import { spawn } from "node:child_process";
-import { promises as fs } from "node:fs";
-import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createReadStream, existsSync, promises as fs, statSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import path, { extname, join } from "node:path";
 import { redactIndependentAgentText } from "../independent-agent/security";
+import {
+  commandMatchesDenyList,
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  isShellTerminalMode,
+  readProcessLogs,
+  runCommand,
+  startProcessWithPort,
+  stopProcess,
+} from "./eren-terminal";
 import {
   canReadWorkspace,
   canWriteWorkspace,
@@ -17,10 +28,31 @@ import {
   renameWorkspacePath,
   safeWorkspaceRelative,
   searchWorkspace,
+  workspacePath,
   writeWorkspaceFile,
 } from "../workspace/local-workspace";
+import {
+  createErenPreviewHttpHandler,
+  createErenPreviewToken,
+} from "./eren-preview";
 import type { ErenChangedFile, ErenLoopConfig, ErenPlanStep, ErenSessionState } from "./eren-types";
 import { recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
+import {
+  EREN_7B_FUNCTION_DECLARATIONS,
+  EREN_MAX_ASK_USER_CALLS,
+  executeCodeOutline,
+  executeFindReferences,
+  executeGetDiagnostics,
+  executeGitInspect,
+  executeMultiEdit,
+  executePreviewInteract,
+  executeReviewChanges,
+  executeUpdateProjectNotes,
+  executeWebFetch,
+  executeWebSearch,
+  isEren7bMutatingTool,
+  type ErenSharedToolHelpers,
+} from "./eren-tools-7b";
 
 const MAX_READ_BYTES_DEFAULT = 32_000;
 const MAX_READ_BYTES_HARD = 120_000;
@@ -278,7 +310,6 @@ export const EREN_FUNCTION_DECLARATIONS = [
     },
   },
   {
-    name:   {
     name: "run_command",
     description:
       "Run a non-interactive shell command in the project workspace (terminal mode only). Uses a scrubbed environment (PATH, HOME=temp dir, LANG, CI=1, NODE_ENV only); timeout configurable (default 120s); kills process tree on timeout or Stop; returns exit code, duration, and head+tail of output capped at ~20 KB. A deny list (sudo, rm -rf /, curl|sh patterns) is only a speed bump; shell mode is not a sandbox and only usable on a single-user instance.",
@@ -357,6 +388,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
       },
       required: ["name"],
     },
+  },
   {
     name: "update_plan",
     description:
@@ -424,7 +456,22 @@ export const EREN_FUNCTION_DECLARATIONS = [
       },
     },
   },
+  ...EREN_7B_FUNCTION_DECLARATIONS,
 ] as const;
+
+const SHELL_ONLY_TOOL_NAMES = new Set([
+  "run_command",
+  "start_process",
+  "read_process_logs",
+  "stop_process",
+]);
+
+export function getErenFunctionDeclarations() {
+  if (isShellTerminalMode()) {
+    return [...EREN_FUNCTION_DECLARATIONS];
+  }
+  return EREN_FUNCTION_DECLARATIONS.filter((decl) => !SHELL_ONLY_TOOL_NAMES.has(decl.name));
+}
 
 export function assertErenSafePath(input: unknown): string {
   if (typeof input !== "string" || !input.trim()) {
@@ -906,8 +953,67 @@ export function isMutatingTool(toolName: string): boolean {
     toolName === "edit_file" ||
     toolName === "write_file" ||
     toolName === "delete_file" ||
-    toolName === "rename_file"
+    toolName === "rename_file" ||
+    isEren7bMutatingTool(toolName)
   );
+}
+
+const shared7bHelpers: ErenSharedToolHelpers = {
+  protectedPathPattern: PROTECTED_PATH_PATTERN,
+  assertErenSafePath,
+  assertNotBinaryFile,
+  fileExistsOnDisk,
+  countOccurrences,
+  findNearestMatchingLines,
+  buildUnifiedDiff,
+  recordChangedFileOnSession,
+  buildSecretFreeCheckEnv,
+  runFixedProcess,
+};
+
+async function startEphemeralErenPreviewServer(input: {
+  ownerId: string;
+  projectId: string;
+  rootDir: string;
+  entryRelPath: string;
+}): Promise<{ port: number; url: string; close: () => Promise<void> }> {
+  const { token } = createErenPreviewToken({
+    ownerId: input.ownerId,
+    projectId: input.projectId,
+    ttlMs: 120_000,
+  });
+  const handler = createErenPreviewHttpHandler({
+    workspaceRootOverride: input.rootDir,
+  });
+  const srv = createServer((req, res) => {
+    const clientIp = req.socket.remoteAddress || "";
+    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(clientIp)) {
+      res.writeHead(403);
+      res.end("Forbidden");
+      return;
+    }
+    void handler(req, res).catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end("Preview internal error");
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (addr && typeof addr === "object") resolve(addr.port);
+      else reject(new Error("Failed to bind ephemeral preview port"));
+    });
+  });
+
+  const cleanRel = input.entryRelPath.replace(/^\/+/, "");
+  const url = `http://127.0.0.1:${port}/api/eren/preview/${encodeURIComponent(token)}/${cleanRel}`;
+  const close = () =>
+    new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+    });
+  return { port, url, close };
 }
 
 export async function executeErenPreviewCheck(input: {
@@ -933,6 +1039,8 @@ export async function executeErenPreviewCheck(input: {
       return {
         ok: false,
         available: true,
+        device: "390px",
+        entryPath: safePath,
         error: `Entry file '${safePath}' is not a regular file.`,
       };
     }
@@ -940,6 +1048,8 @@ export async function executeErenPreviewCheck(input: {
     return {
       ok: false,
       available: true,
+      device: "390px",
+      entryPath: safePath,
       error: `Entry file '${safePath}' does not exist in workspace.`,
     };
   }
@@ -950,11 +1060,25 @@ export async function executeErenPreviewCheck(input: {
     .then(() => true)
     .catch(() => false);
 
+  const previewSrv = await startEphemeralErenPreviewServer({
+    ownerId: input.workspaceOwnerId,
+    projectId: input.projectId,
+    rootDir: root,
+    entryRelPath: safePath,
+  });
+
   if (!hasChrome) {
+    await previewSrv.close();
     return {
       ok: true,
       available: false,
       skipped: true,
+      device: "390px",
+      entryPath: safePath,
+      previewServerUsed: true,
+      consoleErrors: [],
+      failedRequests: [],
+      horizontalOverflow: false,
       reason: "Headless browser not available in container environment.",
     };
   }
@@ -963,7 +1087,7 @@ export async function executeErenPreviewCheck(input: {
 import json, sys
 from playwright.sync_api import sync_playwright
 
-def run_preview(target_file, timeout_ms):
+def run_preview(target_url, timeout_ms):
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path='/usr/bin/google-chrome', headless=True)
@@ -972,7 +1096,7 @@ def run_preview(target_file, timeout_ms):
             failed_requests = []
             page.on('console', lambda msg: console_errors.append(msg.text) if msg.type == 'error' else None)
             page.on('requestfailed', lambda req: failed_requests.append(req.url + ' (' + str(req.failure) + ')'))
-            page.goto('file://' + target_file, timeout=timeout_ms, wait_until='networkidle')
+            page.goto(target_url, timeout=timeout_ms, wait_until='networkidle')
             title = page.title()
             headings = page.evaluate('''() => {
                 return Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, header, nav, section, footer, form')).map(el => {
@@ -988,11 +1112,15 @@ def run_preview(target_file, timeout_ms):
             return {
                 'ok': True,
                 'available': True,
+                'device': '390px',
                 'page_title': title,
                 'console_errors': console_errors,
+                'consoleErrors': console_errors,
                 'failed_requests': failed_requests,
+                'failedRequests': failed_requests,
                 'outline': headings[:40],
                 'horizontal_overflow_at_390px': bool(has_overflow),
+                'horizontalOverflow': bool(has_overflow),
             }
     except Exception as e:
         return {
@@ -1002,79 +1130,94 @@ def run_preview(target_file, timeout_ms):
         }
 
 if __name__ == '__main__':
-    file_path = sys.argv[1]
+    target_url = sys.argv[1]
     timeout = int(sys.argv[2])
-    print(json.dumps(run_preview(file_path, timeout)))
+    print(json.dumps(run_preview(target_url, timeout)))
 `;
 
-  return new Promise((resolve) => {
-    const child = spawn(
-      "python3",
-      ["-c", pythonScript, absPath, String(timeoutMs)],
-      {
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+  try {
+    return await new Promise((resolve) => {
+      const child = spawn(
+        "python3",
+        ["-c", pythonScript, previewSrv.url, String(timeoutMs)],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
 
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill("SIGKILL");
-      } catch { /* ignore */ }
-    }, timeoutMs + 3000);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch { /* ignore */ }
+      }, timeoutMs + 3000);
 
-    const onAbort = () => {
-      try {
-        child.kill("SIGKILL");
-      } catch { /* ignore */ }
-    };
-    input.signal?.addEventListener("abort", onAbort, { once: true });
+      const onAbort = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch { /* ignore */ }
+      };
+      input.signal?.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
 
-    child.once("close", () => {
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onAbort);
-      if (timedOut) {
+      child.once("close", () => {
+        clearTimeout(timer);
+        input.signal?.removeEventListener("abort", onAbort);
+        if (timedOut) {
+          resolve({
+            ok: false,
+            available: true,
+            device: "390px",
+            entryPath: safePath,
+            error: `preview_check timed out after ${timeoutMs}ms.`,
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+          resolve({
+            device: "390px",
+            entryPath: safePath,
+            previewServerUsed: true,
+            ...parsed,
+          });
+        } catch {
+          resolve({
+            ok: false,
+            available: true,
+            device: "390px",
+            entryPath: safePath,
+            error: stderr.trim() || stdout.trim() || "preview_check failed to execute.",
+          });
+        }
+      });
+
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        input.signal?.removeEventListener("abort", onAbort);
         resolve({
           ok: false,
-          available: true,
-          error: `preview_check timed out after ${timeoutMs}ms.`,
+          available: false,
+          skipped: true,
+          device: "390px",
+          entryPath: safePath,
+          reason: `Could not launch preview runner: ${err.message}`,
         });
-        return;
-      }
-      try {
-        const parsed = JSON.parse(stdout.trim());
-        resolve(parsed);
-      } catch {
-        resolve({
-          ok: false,
-          available: true,
-          error: stderr.trim() || stdout.trim() || "preview_check failed to execute.",
-        });
-      }
-    });
-
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onAbort);
-      resolve({
-        ok: false,
-        available: false,
-        skipped: true,
-        reason: `Could not launch preview runner: ${err.message}`,
       });
     });
-  });
+  } finally {
+    await previewSrv.close();
+  }
 }
 
 
@@ -1087,7 +1230,9 @@ export async function executeErenPreviewScreenshot(input: {
 }): Promise<{
   ok: boolean;
   available: boolean;
+  device?: string;
   entryPath?: string;
+  previewServerUsed?: boolean;
   desktopScreenshotBase64?: string;
   mobileScreenshotBase64?: string;
   consoleErrors: string[];
@@ -1096,7 +1241,7 @@ export async function executeErenPreviewScreenshot(input: {
   notes?: string;
   error?: string;
 }> {
-  const safeRel = input.path ? assertErenSafePath(input.path) : "index.html";
+  let safeRel = input.path ? assertErenSafePath(input.path) : "index.html";
 
   // Check both standard local workspace and test workspace roots
   const standardDir = workspacePath(input.workspaceOwnerId, input.projectId);
@@ -1119,6 +1264,7 @@ export async function executeErenPreviewScreenshot(input: {
     return {
       ok: false,
       available: false,
+      device: "390px",
       consoleErrors: [],
       failedRequests: [],
       overflow390px: false,
@@ -1134,63 +1280,23 @@ export async function executeErenPreviewScreenshot(input: {
       return {
         ok: false,
         available: false,
+        device: "390px",
         consoleErrors: [],
         failedRequests: [],
         overflow390px: false,
         error: `Entry page '${safeRel}' was not found in project workspace.`,
       };
     }
+    safeRel = found;
   }
 
-  // Create an ephemeral HTTP server strictly confined to the projectDir
-  const port = await new Promise<number>((resolve, reject) => {
-    const srv = createServer((req, res) => {
-      const clientIp = req.socket.remoteAddress || "";
-      if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(clientIp)) {
-        res.writeHead(403);
-        res.end("Forbidden");
-        return;
-      }
-      try {
-        const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-        let reqPath = decodeURIComponent(parsedUrl.pathname);
-        if (reqPath === "/" || !reqPath) reqPath = `/${safeRel}`;
-        const target = resolve(projectDir, `.${reqPath}`);
-        if (!target.startsWith(resolve(projectDir))) {
-          res.writeHead(403);
-          res.end("Access Denied");
-          return;
-        }
-        if (!existsSync(target) || statSync(target).isDirectory()) {
-          res.writeHead(404);
-          res.end("Not Found");
-          return;
-        }
-        const ext = extname(target).toLowerCase();
-        const contentTypes: Record<string, string> = {
-          ".html": "text/html; charset=utf-8",
-          ".css": "text/css; charset=utf-8",
-          ".js": "application/javascript; charset=utf-8",
-          ".svg": "image/svg+xml",
-          ".json": "application/json",
-          ".png": "image/png",
-          ".jpg": "image/jpeg",
-        };
-        res.writeHead(200, { "Content-Type": contentTypes[ext] || "application/octet-stream" });
-        createReadStream(target).pipe(res);
-      } catch {
-        res.writeHead(500);
-        res.end("Internal error");
-      }
-    });
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (addr && typeof addr === "object") resolve(addr.port);
-      else reject(new Error("Failed to get port"));
-    });
+  const previewSrv = await startEphemeralErenPreviewServer({
+    ownerId: input.workspaceOwnerId,
+    projectId: input.projectId,
+    rootDir: projectDir,
+    entryRelPath: safeRel,
   });
 
-  const url = `http://127.0.0.1:${port}/${safeRel.replace(/^\/+/, "")}`;
   const runnerScript = `
 import sys, json, base64
 from playwright.sync_api import sync_playwright
@@ -1247,7 +1353,7 @@ print(json.dumps(result))
 `;
 
   try {
-    const pythonProc = spawnSync("python3", ["-c", runnerScript, url, String(Math.min(input.timeoutMs ?? 15000, 15000))], {
+    const pythonProc = spawnSync("python3", ["-c", runnerScript, previewSrv.url, String(Math.min(input.timeoutMs ?? 15000, 15000))], {
       encoding: "utf-8",
       timeout: 20000,
       signal: input.signal,
@@ -1262,10 +1368,12 @@ print(json.dumps(result))
       return {
         ok: true,
         available: false,
+        device: "390px",
         entryPath: safeRel,
-        consoleErrors: textCheck.consoleErrors || [],
-        failedRequests: textCheck.failedRequests || [],
-        overflow390px: textCheck.horizontalOverflow || false,
+        previewServerUsed: true,
+        consoleErrors: Array.isArray(textCheck.consoleErrors) ? (textCheck.consoleErrors as string[]) : [],
+        failedRequests: Array.isArray(textCheck.failedRequests) ? (textCheck.failedRequests as string[]) : [],
+        overflow390px: Boolean(textCheck.horizontalOverflow),
         notes: "Headless Chromium screenshot unavailable; fell back to preview_check analysis.",
       };
     }
@@ -1274,7 +1382,9 @@ print(json.dumps(result))
     return {
       ok: Boolean(parsed.ok),
       available: Boolean(parsed.available),
+      device: "390px",
       entryPath: safeRel,
+      previewServerUsed: true,
       desktopScreenshotBase64: parsed.desktopScreenshotBase64,
       mobileScreenshotBase64: parsed.mobileScreenshotBase64,
       consoleErrors: parsed.consoleErrors || [],
@@ -1291,12 +1401,16 @@ print(json.dumps(result))
     return {
       ok: true,
       available: false,
+      device: "390px",
       entryPath: safeRel,
-      consoleErrors: textCheck.consoleErrors || [],
-      failedRequests: textCheck.failedRequests || [],
-      overflow390px: textCheck.horizontalOverflow || false,
+      previewServerUsed: true,
+      consoleErrors: Array.isArray(textCheck.consoleErrors) ? (textCheck.consoleErrors as string[]) : [],
+      failedRequests: Array.isArray(textCheck.failedRequests) ? (textCheck.failedRequests as string[]) : [],
+      overflow390px: Boolean(textCheck.horizontalOverflow),
       notes: `Preview screenshot error (${err?.message || "unknown"}); fell back to preview_check.`,
     };
+  } finally {
+    await previewSrv.close();
   }
 }
 
@@ -1638,6 +1752,8 @@ export async function executeErenToolCall(input: {
           path: safePath,
           operation: exists ? "overwritten" : "created",
           size: Buffer.byteLength(content, "utf8"),
+          linesCount: content.split("\n").length,
+          firstLines: content.split("\n").slice(0, 12).join("\n"),
           addedLines: diffMeta.addedLines,
           removedLines: diffMeta.removedLines,
         };
@@ -1818,7 +1934,7 @@ export async function executeErenToolCall(input: {
         if (!rawCommand) {
           throw new Error("run_command requires a 'command' argument.");
         }
-        if (process.env.EREN_TERMINAL_MODE?.trim().toLowerCase() !== "shell") {
+        if (!isShellTerminalMode()) {
           throw new Error("run_command is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
         }
         if (commandMatchesDenyList(rawCommand)) {
@@ -1830,13 +1946,15 @@ export async function executeErenToolCall(input: {
           command: rawCommand,
           cwd: typeof args.cwd === "string" ? args.cwd : ".",
           timeoutMs: typeof args.timeout_ms === "number" && args.timeout_ms > 0 ? args.timeout_ms : DEFAULT_COMMAND_TIMEOUT_MS,
+          signal,
         });
+        const payload = { ...result };
         onEvent?.(
           "check_completed",
           `run_command completed (exit ${result.exitCode}) (${result.durationMs}ms)`,
-          result,
+          payload,
         );
-        output = result;
+        output = payload;
         break;
       }
 
@@ -1849,7 +1967,7 @@ export async function executeErenToolCall(input: {
         if (!rawCommand) {
           throw new Error("start_process requires a 'command' argument.");
         }
-        if (process.env.EREN_TERMINAL_MODE?.trim().toLowerCase() !== "shell") {
+        if (!isShellTerminalMode()) {
           throw new Error("start_process is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
         }
         if (commandMatchesDenyList(rawCommand)) {
@@ -1862,36 +1980,50 @@ export async function executeErenToolCall(input: {
           command: rawCommand,
           cwd: typeof args.cwd === "string" ? args.cwd : ".",
         });
+        const payload = { ...result };
         onEvent?.(
           "check_completed",
           `start_process '${rawName}' started on port ${result.port}`,
-          result,
+          payload,
         );
-        output = result;
+        output = payload;
         break;
       }
 
       case "read_process_logs": {
+        if (!isShellTerminalMode()) {
+          throw new Error("read_process_logs is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
+        }
         const rawName = typeof args.name === "string" ? args.name.trim() : "";
         if (!rawName) {
           throw new Error("read_process_logs requires a 'name' argument.");
         }
-        const result = await readProcessLogs({
+        const result = readProcessLogs({
           userId: session.ownerId,
           projectId: session.projectId,
           name: rawName,
           tail: typeof args.tail === "number" && args.tail > 0 ? args.tail : 50,
         });
+        const normalized = result ?? {
+          name: rawName,
+          projectId: session.projectId,
+          port: 0,
+          running: false,
+          logs: [],
+        };
         onEvent?.(
           "check_completed",
-          `read_process_logs for '${rawName}': ${result.logs.length} lines`,
-          result,
+          `read_process_logs for '${rawName}': ${normalized.logs.length} lines`,
+          normalized,
         );
-        output = result;
+        output = normalized;
         break;
       }
 
       case "stop_process": {
+        if (!isShellTerminalMode()) {
+          throw new Error("stop_process is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
+        }
         const rawName = typeof args.name === "string" ? args.name.trim() : "";
         if (!rawName) {
           throw new Error("stop_process requires a 'name' argument.");
@@ -1952,7 +2084,7 @@ export async function executeErenToolCall(input: {
 
             case "preview_screenshot": {
         const screenshotCount = session.events.filter(
-          (e) => e.type === "tool_started" && e.toolName === "preview_screenshot"
+          (e) => e.type === "tool_started" && e.tool === "preview_screenshot"
         ).length;
         if (screenshotCount >= 2) {
           output = {
@@ -1994,9 +2126,143 @@ export async function executeErenToolCall(input: {
         break;
       }
 
+      case "multi_edit": {
+        output = await executeMultiEdit({
+          session,
+          readSet,
+          args,
+          config,
+          helpers: shared7bHelpers,
+          onEvent,
+        });
+        break;
+      }
+
+      case "code_outline": {
+        output = await executeCodeOutline({
+          session,
+          args,
+          helpers: shared7bHelpers,
+        });
+        break;
+      }
+
+      case "find_references": {
+        output = await executeFindReferences({
+          session,
+          args,
+          helpers: shared7bHelpers,
+        });
+        break;
+      }
+
+      case "get_diagnostics": {
+        const diagResult = await executeGetDiagnostics({
+          session,
+          args,
+          config,
+          signal,
+          helpers: shared7bHelpers,
+        });
+        onEvent?.(
+          "check_completed",
+          `get_diagnostics found ${Number(diagResult.errorCount ?? 0)} error(s)`,
+          diagResult,
+        );
+        output = diagResult;
+        break;
+      }
+
+      case "review_changes": {
+        output = await executeReviewChanges({
+          session,
+          helpers: shared7bHelpers,
+        });
+        break;
+      }
+
+      case "git_inspect": {
+        output = await executeGitInspect({
+          session,
+          args,
+          signal,
+          helpers: shared7bHelpers,
+        });
+        break;
+      }
+
+      case "web_fetch": {
+        output = await executeWebFetch({
+          session,
+          args,
+          signal,
+        });
+        break;
+      }
+
+      case "web_search": {
+        output = await executeWebSearch({
+          session,
+          args,
+          config,
+          signal,
+        });
+        break;
+      }
+
+      case "ask_user": {
+        const used = session.askedUserCount ?? 0;
+        if (used >= EREN_MAX_ASK_USER_CALLS) {
+          throw new Error(
+            `ask_user limit reached (max ${EREN_MAX_ASK_USER_CALLS} per run). Choose a sensible default and continue.`,
+          );
+        }
+        const question = typeof args.question === "string" ? args.question.trim() : "";
+        if (!question) {
+          throw new Error("ask_user requires a non-empty 'question'.");
+        }
+        const options = Array.isArray(args.options)
+          ? args.options
+              .map((o) => String(o ?? "").trim())
+              .filter(Boolean)
+              .slice(0, 6)
+          : [];
+        session.askedUserCount = used + 1;
+        output = {
+          ok: true,
+          pendingUserAnswer: true,
+          question,
+          options,
+        };
+        break;
+      }
+
+      case "update_project_notes": {
+        output = await executeUpdateProjectNotes({
+          session,
+          readSet,
+          args,
+          config,
+          helpers: shared7bHelpers,
+          onEvent,
+        });
+        break;
+      }
+
+      case "preview_interact": {
+        output = await executePreviewInteract({
+          session,
+          args,
+          config,
+          signal,
+          helpers: shared7bHelpers,
+        });
+        break;
+      }
+
       default:
         throw new Error(
-          `Unknown or disallowed tool '${toolName}'. Allowed tools: list_files, read_file, search_files, edit_file, write_file, delete_file, rename_file, run_check, update_plan, preview_check.`,
+          `Unknown or disallowed tool '${toolName}'.`,
         );
     }
 
@@ -2009,7 +2275,7 @@ export async function executeErenToolCall(input: {
       status: output.ok === false ? "failed" : "completed",
       metadata: {
         tool: toolName,
-        path: String(args.path ?? args.from_path ?? args.check ?? ""),
+        path: String(args.path ?? args.from_path ?? args.check ?? args.action ?? args.url ?? args.query ?? args.section ?? ""),
         ok: Boolean(output.ok),
       },
     });

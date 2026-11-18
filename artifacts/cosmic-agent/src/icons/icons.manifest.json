@@ -1,0 +1,1405 @@
+{
+  "schemaVersion": 1,
+  "generatedBy": "scripts/icons/build.mjs",
+  "totalAssets": 66,
+  "totalOutputBytes": 258402,
+  "maxAssetBytes": 61440,
+  "maxTotalBytes": 10485760,
+  "packs": [
+    {
+      "id": "lottie-mit",
+      "name": "Feather-Style Animated Lottie Icons",
+      "license": "MIT (user-verified open-source)",
+      "licenseFile": "licenses/USER_VERIFIED_MIT.txt",
+      "assetCount": 66,
+      "totalBytes": 258402
+    },
+    {
+      "id": "lucide-react",
+      "name": "Lucide React Static Fallback Pack",
+      "license": "ISC",
+      "package": "lucide-react@^0.545.0",
+      "viewBox": "0 0 24 24",
+      "colorMode": "monochrome"
+    }
+  ],
+  "skippedSourceFiles": [
+    {
+      "filename": "ASSET_LICENSES_6eba7dec.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "IMG_20261108_112743_11313a35.jpg",
+      "reason": "Non-Lottie raster/binary file skipped for UI icon registry"
+    },
+    {
+      "filename": "IMG_8336c74a-f785-419b-97a5-b3a5efd35138_6cdae9e6.png",
+      "reason": "Non-Lottie raster/binary file skipped for UI icon registry"
+    },
+    {
+      "filename": "IMG_fcc5c4ca-3324-40d5-82b0-3670ec4cc3bc_acbcde5e.png",
+      "reason": "Non-Lottie raster/binary file skipped for UI icon registry"
+    },
+    {
+      "filename": "components_3a5d5af6.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "download-v2__1__89a2845f.json",
+      "reason": "Exact duplicate of download-v2_89a2845f.json"
+    },
+    {
+      "filename": "help__1__76fedc39.json",
+      "reason": "Exact duplicate of help_76fedc39.json"
+    },
+    {
+      "filename": "key__1__7259f70f.json",
+      "reason": "Exact duplicate of key_7259f70f.json"
+    },
+    {
+      "filename": "metadata_2937d0b8.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "package_70cea0f4.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "package_c86fc855.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "package_ce3b9aec.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "package_e07a39a3.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "package_e321044d.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "package_e32d3183.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "tsconfig.base_2dfaa6f6.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "tsconfig_636dea76.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "tsconfig_6624845b.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "tsconfig_8883c5db.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "tsconfig_aa300909.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    },
+    {
+      "filename": "tsconfig_e0a2fd8a.json",
+      "reason": "Non-Lottie configuration/metadata JSON skipped"
+    }
+  ],
+  "assets": [
+    {
+      "id": "activity",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/activity.svg",
+      "animatedPath": "packs/lottie-mit/activity.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1759,
+      "staticSvgSize": 407,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": true,
+      "tags": [
+        "activity"
+      ]
+    },
+    {
+      "id": "airplay",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/airplay.svg",
+      "animatedPath": "packs/lottie-mit/airplay.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2674,
+      "staticSvgSize": 662,
+      "fps": 30,
+      "durationSec": 1,
+      "loop": true,
+      "tags": [
+        "airplay"
+      ]
+    },
+    {
+      "id": "archive",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/archive.svg",
+      "animatedPath": "packs/lottie-mit/archive.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 3971,
+      "staticSvgSize": 993,
+      "fps": 30,
+      "durationSec": 0.167,
+      "loop": false,
+      "tags": [
+        "archive"
+      ]
+    },
+    {
+      "id": "arrow-down",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/arrow-down.svg",
+      "animatedPath": "packs/lottie-mit/arrow-down.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1692,
+      "staticSvgSize": 523,
+      "fps": 60,
+      "durationSec": 3,
+      "loop": false,
+      "tags": [
+        "arrow",
+        "down"
+      ]
+    },
+    {
+      "id": "arrow-up",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/arrow-up.svg",
+      "animatedPath": "packs/lottie-mit/arrow-up.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1692,
+      "staticSvgSize": 535,
+      "fps": 60,
+      "durationSec": 3,
+      "loop": false,
+      "tags": [
+        "arrow",
+        "up"
+      ]
+    },
+    {
+      "id": "book-open",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/book-open.svg",
+      "animatedPath": "packs/lottie-mit/book-open.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 3382,
+      "staticSvgSize": 1135,
+      "fps": 30,
+      "durationSec": 1.467,
+      "loop": false,
+      "tags": [
+        "book",
+        "open"
+      ]
+    },
+    {
+      "id": "book",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/book.svg",
+      "animatedPath": "packs/lottie-mit/book.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1727,
+      "staticSvgSize": 532,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "book"
+      ]
+    },
+    {
+      "id": "bookmark",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/bookmark.svg",
+      "animatedPath": "packs/lottie-mit/bookmark.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1886,
+      "staticSvgSize": 418,
+      "fps": 30,
+      "durationSec": 0.333,
+      "loop": false,
+      "tags": [
+        "bookmark"
+      ]
+    },
+    {
+      "id": "checkmark",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/checkmark.svg",
+      "animatedPath": "packs/lottie-mit/checkmark.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 981,
+      "staticSvgSize": 330,
+      "fps": 30,
+      "durationSec": 1.5,
+      "loop": false,
+      "tags": [
+        "checkmark"
+      ]
+    },
+    {
+      "id": "clipboard",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/clipboard.svg",
+      "animatedPath": "packs/lottie-mit/clipboard.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2191,
+      "staticSvgSize": 727,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "clipboard"
+      ]
+    },
+    {
+      "id": "copy",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/copy.svg",
+      "animatedPath": "packs/lottie-mit/copy.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1910,
+      "staticSvgSize": 869,
+      "fps": 30,
+      "durationSec": 0.167,
+      "loop": false,
+      "tags": [
+        "copy"
+      ]
+    },
+    {
+      "id": "cpu",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/cpu.svg",
+      "animatedPath": "packs/lottie-mit/cpu.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 5341,
+      "staticSvgSize": 1863,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "cpu"
+      ]
+    },
+    {
+      "id": "download-cloud",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/download-cloud.svg",
+      "animatedPath": "packs/lottie-mit/download-cloud.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2202,
+      "staticSvgSize": 787,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "download",
+        "cloud"
+      ]
+    },
+    {
+      "id": "download-v2",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/download-v2.svg",
+      "animatedPath": "packs/lottie-mit/download-v2.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2070,
+      "staticSvgSize": 700,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "download",
+        "v2"
+      ]
+    },
+    {
+      "id": "edit-2",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/edit-2.svg",
+      "animatedPath": "packs/lottie-mit/edit-2.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1643,
+      "staticSvgSize": 391,
+      "fps": 30,
+      "durationSec": 1.2,
+      "loop": false,
+      "tags": [
+        "edit",
+        "2"
+      ]
+    },
+    {
+      "id": "edit-3",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/edit-3.svg",
+      "animatedPath": "packs/lottie-mit/edit-3.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2629,
+      "staticSvgSize": 563,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "edit",
+        "3"
+      ]
+    },
+    {
+      "id": "edit",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/edit.svg",
+      "animatedPath": "packs/lottie-mit/edit.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2354,
+      "staticSvgSize": 382,
+      "fps": 30,
+      "durationSec": 2,
+      "loop": false,
+      "tags": [
+        "edit"
+      ]
+    },
+    {
+      "id": "error",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/error.svg",
+      "animatedPath": "packs/lottie-mit/error.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1089,
+      "staticSvgSize": 478,
+      "fps": 30,
+      "durationSec": 1.5,
+      "loop": false,
+      "tags": [
+        "error"
+      ],
+      "sanitizedNotes": "Stripped 1 expression(s): .layers[0].ks.p.x"
+    },
+    {
+      "id": "explore",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/explore.svg",
+      "animatedPath": "packs/lottie-mit/explore.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1399,
+      "staticSvgSize": 609,
+      "fps": 30,
+      "durationSec": 0.833,
+      "loop": false,
+      "tags": [
+        "explore"
+      ]
+    },
+    {
+      "id": "file-minus",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/file-minus.svg",
+      "animatedPath": "packs/lottie-mit/file-minus.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2306,
+      "staticSvgSize": 705,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "file",
+        "minus"
+      ]
+    },
+    {
+      "id": "file-plus",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/file-plus.svg",
+      "animatedPath": "packs/lottie-mit/file-plus.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2545,
+      "staticSvgSize": 835,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "file",
+        "plus"
+      ]
+    },
+    {
+      "id": "file-text",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/file-text.svg",
+      "animatedPath": "packs/lottie-mit/file-text.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 4441,
+      "staticSvgSize": 1060,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "file",
+        "text"
+      ]
+    },
+    {
+      "id": "filter",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/filter.svg",
+      "animatedPath": "packs/lottie-mit/filter.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 13875,
+      "staticSvgSize": 6578,
+      "fps": 30,
+      "durationSec": 2,
+      "loop": false,
+      "tags": [
+        "filter"
+      ]
+    },
+    {
+      "id": "folder-minus",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/folder-minus.svg",
+      "animatedPath": "packs/lottie-mit/folder-minus.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2238,
+      "staticSvgSize": 632,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "folder",
+        "minus"
+      ]
+    },
+    {
+      "id": "folder-plus",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/folder-plus.svg",
+      "animatedPath": "packs/lottie-mit/folder-plus.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2477,
+      "staticSvgSize": 764,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "folder",
+        "plus"
+      ]
+    },
+    {
+      "id": "help",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/help.svg",
+      "animatedPath": "packs/lottie-mit/help.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2621,
+      "staticSvgSize": 851,
+      "fps": 30,
+      "durationSec": 1.5,
+      "loop": false,
+      "tags": [
+        "help"
+      ]
+    },
+    {
+      "id": "image",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/image.svg",
+      "animatedPath": "packs/lottie-mit/image.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2889,
+      "staticSvgSize": 969,
+      "fps": 30,
+      "durationSec": 1.2,
+      "loop": false,
+      "tags": [
+        "image"
+      ]
+    },
+    {
+      "id": "inbox",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/inbox.svg",
+      "animatedPath": "packs/lottie-mit/inbox.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2155,
+      "staticSvgSize": 651,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "inbox"
+      ]
+    },
+    {
+      "id": "infinity",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/infinity.svg",
+      "animatedPath": "packs/lottie-mit/infinity.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2126,
+      "staticSvgSize": 1119,
+      "fps": 30,
+      "durationSec": 4,
+      "loop": true,
+      "tags": [
+        "infinity"
+      ]
+    },
+    {
+      "id": "info",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/info.svg",
+      "animatedPath": "packs/lottie-mit/info.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2489,
+      "staticSvgSize": 971,
+      "fps": 30,
+      "durationSec": 0.333,
+      "loop": false,
+      "tags": [
+        "info"
+      ]
+    },
+    {
+      "id": "key",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/key.svg",
+      "animatedPath": "packs/lottie-mit/key.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1616,
+      "staticSvgSize": 1032,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "key"
+      ]
+    },
+    {
+      "id": "loading-v2",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/loading-v2.svg",
+      "animatedPath": "packs/lottie-mit/loading-v2.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 12152,
+      "staticSvgSize": 2533,
+      "fps": 30,
+      "durationSec": 1.533,
+      "loop": true,
+      "tags": [
+        "loading",
+        "v2"
+      ]
+    },
+    {
+      "id": "loading-v3",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/loading-v3.svg",
+      "animatedPath": "packs/lottie-mit/loading-v3.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 3328,
+      "staticSvgSize": 359,
+      "fps": 24,
+      "durationSec": 2,
+      "loop": true,
+      "tags": [
+        "loading",
+        "v3"
+      ]
+    },
+    {
+      "id": "loading-v4",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/loading-v4.svg",
+      "animatedPath": "packs/lottie-mit/loading-v4.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 7425,
+      "staticSvgSize": 1941,
+      "fps": 25,
+      "durationSec": 2.88,
+      "loop": true,
+      "tags": [
+        "loading",
+        "v4"
+      ]
+    },
+    {
+      "id": "loading",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/loading.svg",
+      "animatedPath": "packs/lottie-mit/loading.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 4349,
+      "staticSvgSize": 525,
+      "fps": 30,
+      "durationSec": 5,
+      "loop": true,
+      "tags": [
+        "loading"
+      ]
+    },
+    {
+      "id": "lock",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/lock.svg",
+      "animatedPath": "packs/lottie-mit/lock.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1668,
+      "staticSvgSize": 796,
+      "fps": 30,
+      "durationSec": 0.333,
+      "loop": false,
+      "tags": [
+        "lock"
+      ]
+    },
+    {
+      "id": "minus-circle",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/minus-circle.svg",
+      "animatedPath": "packs/lottie-mit/minus-circle.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2123,
+      "staticSvgSize": 557,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "minus",
+        "circle"
+      ]
+    },
+    {
+      "id": "more-horizontal",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/more-horizontal.svg",
+      "animatedPath": "packs/lottie-mit/more-horizontal.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2937,
+      "staticSvgSize": 971,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "more",
+        "horizontal"
+      ]
+    },
+    {
+      "id": "more-vertical",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/more-vertical.svg",
+      "animatedPath": "packs/lottie-mit/more-vertical.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2680,
+      "staticSvgSize": 973,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "more",
+        "vertical"
+      ]
+    },
+    {
+      "id": "notification-v3",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/notification-v3.svg",
+      "animatedPath": "packs/lottie-mit/notification-v3.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "multicolor",
+      "size": 3887,
+      "staticSvgSize": 898,
+      "fps": 29.97,
+      "durationSec": 2.002,
+      "loop": false,
+      "tags": [
+        "notification",
+        "v3"
+      ]
+    },
+    {
+      "id": "notification-v4",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/notification-v4.svg",
+      "animatedPath": "packs/lottie-mit/notification-v4.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2522,
+      "staticSvgSize": 898,
+      "fps": 29.97,
+      "durationSec": 2.002,
+      "loop": false,
+      "tags": [
+        "notification",
+        "v4"
+      ]
+    },
+    {
+      "id": "paperclip",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/paperclip.svg",
+      "animatedPath": "packs/lottie-mit/paperclip.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1371,
+      "staticSvgSize": 556,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "paperclip"
+      ]
+    },
+    {
+      "id": "play-pause",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/play-pause.svg",
+      "animatedPath": "packs/lottie-mit/play-pause.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1595,
+      "staticSvgSize": 507,
+      "fps": 30,
+      "durationSec": 0.267,
+      "loop": false,
+      "tags": [
+        "play",
+        "pause"
+      ]
+    },
+    {
+      "id": "plus-circle",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/plus-circle.svg",
+      "animatedPath": "packs/lottie-mit/plus-circle.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2361,
+      "staticSvgSize": 678,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "plus",
+        "circle"
+      ]
+    },
+    {
+      "id": "plus-to-x",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/plus-to-x.svg",
+      "animatedPath": "packs/lottie-mit/plus-to-x.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1267,
+      "staticSvgSize": 459,
+      "fps": 30,
+      "durationSec": 1,
+      "loop": false,
+      "tags": [
+        "plus",
+        "to",
+        "x"
+      ]
+    },
+    {
+      "id": "refresh",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/refresh.svg",
+      "animatedPath": "packs/lottie-mit/refresh.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1458,
+      "staticSvgSize": 878,
+      "fps": 30,
+      "durationSec": 2,
+      "loop": true,
+      "tags": [
+        "refresh"
+      ]
+    },
+    {
+      "id": "rotate-ccw",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/rotate-ccw.svg",
+      "animatedPath": "packs/lottie-mit/rotate-ccw.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1183,
+      "staticSvgSize": 572,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "rotate",
+        "ccw"
+      ]
+    },
+    {
+      "id": "save",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/save.svg",
+      "animatedPath": "packs/lottie-mit/save.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2902,
+      "staticSvgSize": 782,
+      "fps": 30,
+      "durationSec": 1.2,
+      "loop": false,
+      "tags": [
+        "save"
+      ]
+    },
+    {
+      "id": "scroll-down",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/scroll-down.svg",
+      "animatedPath": "packs/lottie-mit/scroll-down.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1801,
+      "staticSvgSize": 455,
+      "fps": 30,
+      "durationSec": 3,
+      "loop": false,
+      "tags": [
+        "scroll",
+        "down"
+      ]
+    },
+    {
+      "id": "search-to-x",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/search-to-x.svg",
+      "animatedPath": "packs/lottie-mit/search-to-x.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 3185,
+      "staticSvgSize": 688,
+      "fps": 30,
+      "durationSec": 1,
+      "loop": false,
+      "tags": [
+        "search",
+        "to",
+        "x"
+      ]
+    },
+    {
+      "id": "settings-v2",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/settings-v2.svg",
+      "animatedPath": "packs/lottie-mit/settings-v2.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 5640,
+      "staticSvgSize": 1802,
+      "fps": 30,
+      "durationSec": 0.333,
+      "loop": false,
+      "tags": [
+        "settings",
+        "v2"
+      ]
+    },
+    {
+      "id": "settings",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/settings.svg",
+      "animatedPath": "packs/lottie-mit/settings.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 3534,
+      "staticSvgSize": 2180,
+      "fps": 30,
+      "durationSec": 1.667,
+      "loop": false,
+      "tags": [
+        "settings"
+      ]
+    },
+    {
+      "id": "share",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/share.svg",
+      "animatedPath": "packs/lottie-mit/share.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 7209,
+      "staticSvgSize": 1657,
+      "fps": 30,
+      "durationSec": 2.5,
+      "loop": false,
+      "tags": [
+        "share"
+      ]
+    },
+    {
+      "id": "shield",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/shield.svg",
+      "animatedPath": "packs/lottie-mit/shield.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1153,
+      "staticSvgSize": 341,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "shield"
+      ]
+    },
+    {
+      "id": "terminal",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/terminal.svg",
+      "animatedPath": "packs/lottie-mit/terminal.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1769,
+      "staticSvgSize": 468,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "terminal"
+      ]
+    },
+    {
+      "id": "thumb-up",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/thumb-up.svg",
+      "animatedPath": "packs/lottie-mit/thumb-up.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 6883,
+      "staticSvgSize": 804,
+      "fps": 30,
+      "durationSec": 0.733,
+      "loop": false,
+      "tags": [
+        "thumb",
+        "up"
+      ]
+    },
+    {
+      "id": "thumbs-down",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/thumbs-down.svg",
+      "animatedPath": "packs/lottie-mit/thumbs-down.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 1707,
+      "staticSvgSize": 692,
+      "fps": 30,
+      "durationSec": 1.2,
+      "loop": false,
+      "tags": [
+        "thumbs",
+        "down"
+      ]
+    },
+    {
+      "id": "trash-v2",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/trash-v2.svg",
+      "animatedPath": "packs/lottie-mit/trash-v2.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 3148,
+      "staticSvgSize": 1160,
+      "fps": 30,
+      "durationSec": 0.167,
+      "loop": false,
+      "tags": [
+        "trash",
+        "v2"
+      ]
+    },
+    {
+      "id": "trash",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/trash.svg",
+      "animatedPath": "packs/lottie-mit/trash.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2181,
+      "staticSvgSize": 833,
+      "fps": 30,
+      "durationSec": 0.167,
+      "loop": false,
+      "tags": [
+        "trash"
+      ]
+    },
+    {
+      "id": "upload-cloud",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/upload-cloud.svg",
+      "animatedPath": "packs/lottie-mit/upload-cloud.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2309,
+      "staticSvgSize": 905,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "upload",
+        "cloud"
+      ]
+    },
+    {
+      "id": "upload",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/upload.svg",
+      "animatedPath": "packs/lottie-mit/upload.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2060,
+      "staticSvgSize": 695,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "upload"
+      ]
+    },
+    {
+      "id": "user-check",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/user-check.svg",
+      "animatedPath": "packs/lottie-mit/user-check.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 3417,
+      "staticSvgSize": 893,
+      "fps": 30,
+      "durationSec": 1.333,
+      "loop": false,
+      "tags": [
+        "user",
+        "check"
+      ]
+    },
+    {
+      "id": "user-x",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/user-x.svg",
+      "animatedPath": "packs/lottie-mit/user-x.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2966,
+      "staticSvgSize": 1165,
+      "fps": 30,
+      "durationSec": 0.267,
+      "loop": false,
+      "tags": [
+        "user",
+        "x"
+      ]
+    },
+    {
+      "id": "user",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/user.svg",
+      "animatedPath": "packs/lottie-mit/user.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2113,
+      "staticSvgSize": 646,
+      "fps": 30,
+      "durationSec": 1.133,
+      "loop": false,
+      "tags": [
+        "user"
+      ]
+    },
+    {
+      "id": "visibility",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/visibility.svg",
+      "animatedPath": "packs/lottie-mit/visibility.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 2581,
+      "staticSvgSize": 672,
+      "fps": 30,
+      "durationSec": 0.833,
+      "loop": false,
+      "tags": [
+        "visibility"
+      ]
+    },
+    {
+      "id": "zoom-in",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/zoom-in.svg",
+      "animatedPath": "packs/lottie-mit/zoom-in.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 32 32",
+      "colorMode": "monochrome",
+      "size": 4054,
+      "staticSvgSize": 1104,
+      "fps": 29.97,
+      "durationSec": 1.001,
+      "loop": false,
+      "tags": [
+        "zoom",
+        "in"
+      ]
+    }
+  ]
+}

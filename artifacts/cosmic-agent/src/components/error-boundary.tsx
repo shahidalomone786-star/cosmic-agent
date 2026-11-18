@@ -32,7 +32,7 @@ function toError(value: unknown): Error {
     return new Error(value);
   }
   try {
-    return new Error(JSON.stringify(value));
+    return new Error(JSON.stringify(value) ?? String(value));
   } catch {
     return new Error(String(value));
   }
@@ -48,7 +48,15 @@ function DefaultFallback({ resetError }: ErrorFallbackProps) {
         <p>Something interrupted this page. Try again, or reload Pix if the problem continues.</p>
         <div className="app-error-actions">
           <button type="button" className="app-error-primary" onClick={resetError}>Try again</button>
-          <button type="button" className="app-error-secondary" onClick={() => window.location.reload()}>Reload Pix</button>
+          <button
+            type="button"
+            className="app-error-secondary"
+            onClick={() => {
+              if (typeof window !== 'undefined') window.location.reload();
+            }}
+          >
+            Reload Pix
+          </button>
         </div>
       </section>
     </main>
@@ -66,11 +74,11 @@ export class ErrorBoundary extends Component<
   }
 
   componentDidCatch(error: unknown, info: ErrorInfo): void {
+    const normalizedError = toError(error);
     const componentStack = info.componentStack ?? undefined;
-    reportBrowserError(error, { source: 'React ErrorBoundary', componentStack });
-    this.setState({ componentStack });
-    if (import.meta.env.DEV) {
-      console.error('ErrorBoundary caught an error:', toError(error), info.componentStack);
+    reportBrowserError(normalizedError, { source: 'React ErrorBoundary', componentStack });
+    if (this.props.FallbackComponent && componentStack !== undefined) {
+      this.setState({ componentStack });
     }
   }
 

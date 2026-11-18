@@ -1,5 +1,5 @@
 import { type RepositoryOverview as RepositoryOverviewData, type RepositoryRef, useGetRepositoryOverview } from "@workspace/api-client-react";
-import { ArrowRight, Boxes, CircleAlert, RefreshCw } from "lucide-react";
+import { AnimatedIcon, AppIcon } from "../icons";
 
 type RepositoryOverviewProps = {
   repository: RepositoryRef;
@@ -62,7 +62,7 @@ function OverviewContent({ overview, contextPaths, onAddContext, onRemoveContext
     </section>
     <section className="overview-section">
       <h3>Relationships</h3>
-      {overview.dependencies.length ? <div className="dependency-list">{overview.dependencies.slice(0, 12).map((dependency, index) => <div className="dependency-row" data-testid={`dependency-${index}`} key={`${dependency.from}-${dependency.to}-${index}`}><span title={dependency.from}>{dependency.from}</span><ArrowRight size={12} /><span title={dependency.to}>{dependency.to}</span></div>)}</div> : <div className="overview-empty">No dependency relationships were returned.</div>}
+      {overview.dependencies.length ? <div className="dependency-list">{overview.dependencies.slice(0, 12).map((dependency, index) => <div className="dependency-row" data-testid={`dependency-${index}`} key={`${dependency.from}-${dependency.to}-${index}`}><span title={dependency.from}>{dependency.from}</span><AppIcon name="chrome.forward" size={12} /><span title={dependency.to}>{dependency.to}</span></div>)}</div> : <div className="overview-empty">No dependency relationships were returned.</div>}
     </section>
     <section className="overview-section">
       <h3>Entry points</h3>
@@ -92,11 +92,11 @@ export function RepositoryOverview({ repository, contextPaths, onAddContext, onR
   return <div className="repo-overview" data-testid="repository-overview">
     <div className="overview-heading">
       <div><h2>Repository overview</h2><p>{repository.owner}/{repository.name} · {repository.branch}</p></div>
-      <button className="overview-refresh" onClick={loadOverview} disabled={isPending} aria-label="Refresh repository overview" data-testid="button-refresh-overview"><RefreshCw size={14} className={isPending ? "spin" : ""} /></button>
+      <button className="overview-refresh" onClick={loadOverview} disabled={isPending} aria-label="Refresh repository overview" data-testid="button-refresh-overview">{isPending ? <AnimatedIcon name="chrome.refresh" state="running" mode="loop" size={14} /> : <AppIcon name="chrome.refresh" size={14} />}</button>
     </div>
-    {!overview && !overviewQuery.isError && !isPending && <div className="overview-empty" data-testid="empty-repository-overview"><Boxes size={16} /><p>Build a compact map of this repository’s structure, runtime, and relationships.</p><button className="context-button" onClick={loadOverview} data-testid="button-load-overview">Load repository intelligence</button></div>}
+    {!overview && !overviewQuery.isError && !isPending && <div className="overview-empty" data-testid="empty-repository-overview"><AppIcon name="chrome.boxes" size={16} /><p>Build a compact map of this repository’s structure, runtime, and relationships.</p><button className="context-button" onClick={loadOverview} data-testid="button-load-overview">Load repository intelligence</button></div>}
     {isPending && <OverviewSkeleton />}
-    {overviewQuery.isError && <div className="overview-error" role="alert" data-testid="error-repository-overview"><CircleAlert size={15} /><div>Repository intelligence could not be loaded. The source browser is still available.</div><button onClick={loadOverview} data-testid="button-retry-overview"><RefreshCw size={12} /> Retry overview</button></div>}
+    {overviewQuery.isError && <div className="overview-error" role="alert" data-testid="error-repository-overview"><AppIcon name="states.error" size={15} /><div>Repository intelligence could not be loaded. The source browser is still available.</div><button onClick={loadOverview} data-testid="button-retry-overview"><AppIcon name="chrome.refresh" size={12} /> Retry overview</button></div>}
     {overview && !isPending && <OverviewContent overview={overview} contextPaths={contextPaths} onAddContext={onAddContext} onRemoveContext={onRemoveContext} />}
   </div>;
 }

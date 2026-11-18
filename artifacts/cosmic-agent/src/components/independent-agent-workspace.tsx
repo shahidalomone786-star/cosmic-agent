@@ -14,10 +14,7 @@ import {
   type IndependentAgentEvent,
   type IndependentAgentSession,
 } from '@workspace/api-client-react';
-import {
-  Activity, AlertCircle, Aperture, ArrowLeft, Check, ChevronDown, CircleDot, Clock3, Code2, FileCode2, FolderGit2,
-  LoaderCircle, Menu, Plus, Search, Send, ShieldCheck, Square, Terminal, Wrench, X,
-} from 'lucide-react';
+import { AnimatedIcon, AppIcon, resolveToolSemanticIcon, type SemanticIconName } from '../icons';
 import './independent-agent-workspace.css';
 
 type Props = { projectId?: string; projectName?: string; onExit: () => void };
@@ -48,10 +45,24 @@ function parseEventPayload(raw: string): DisplayEvent | null {
 
 function IndependentEventRow({ event }: { event: DisplayEvent }) {
   const kind = eventKind(event);
-  const Icon = kind === 'tool' ? Wrench : kind === 'terminal' ? Terminal : kind === 'file' ? FileCode2 : CircleDot;
+  const iconName: SemanticIconName =
+    event.tool
+      ? resolveToolSemanticIcon(event.tool)
+      : kind === 'tool'
+        ? 'roles.fixer'
+        : kind === 'terminal'
+          ? 'chrome.terminal'
+          : kind === 'file'
+            ? 'chrome.fileCode'
+            : 'chrome.circleDot';
+  const isEventRunning = event.status === 'running' || event.status === 'in_progress' || event.status === 'queued';
   const hasToolDetails = Boolean(event.tool || event.input || event.output || event.exitCode !== undefined || event.durationMs !== undefined);
   return <article className={`ia-event ${kind}`} data-testid={`event-row-${event.id}`}>
-    <span className="ia-event-icon"><Icon size={10} /></span>
+    <span className="ia-event-icon">
+      {isEventRunning
+        ? <AnimatedIcon name={iconName} state="running" mode="loop" size={11} />
+        : <AppIcon name={iconName} size={10} />}
+    </span>
     <div className="ia-event-copy">
       <div className="ia-event-top">
         <div className="ia-event-message" data-testid={`text-event-message-${event.id}`}>{event.message}</div>
@@ -232,13 +243,13 @@ export function IndependentAgentWorkspace({ projectId = 'default', projectName =
   return <div className="pix-independent" data-testid="independent-agent-workspace">
     <aside className={`ia-sidebar ${mobileOpen ? 'mobile-open' : ''}`} aria-label="Independent agent session history">
       <div className="ia-brand-row">
-        <span className="ia-brand-mark"><Aperture size={16} /></span>
+        <span className="ia-brand-mark"><AppIcon name="chrome.aperture" size={16} /></span>
         <span className="ia-brand-copy"><strong>Pix</strong><small>Independent agent</small></span>
-        {mobileOpen && <button type="button" className="ia-control" onClick={() => setMobileOpen(false)} aria-label="Close session history" data-testid="button-close-history"><X size={14} /></button>}
+        {mobileOpen && <button type="button" className="ia-control" onClick={() => setMobileOpen(false)} aria-label="Close session history" data-testid="button-close-history"><AppIcon name="chrome.close" size={14} /></button>}
       </div>
-      <div className="ia-project-pill" data-testid="text-project-name"><span className="ia-project-dot" /><FolderGit2 size={13} /><span>{projectName}</span><ChevronDown size={12} /></div>
-      <button type="button" className="ia-new-task" onClick={resetWorkspace} data-testid="button-new-task"><Plus size={14} /> New independent task</button>
-      <label className="ia-search"><Search size={13} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search sessions" aria-label="Search sessions" data-testid="input-session-search" /></label>
+      <div className="ia-project-pill" data-testid="text-project-name"><span className="ia-project-dot" /><AppIcon name="chrome.folderGit" size={13} /><span>{projectName}</span><AppIcon name="chrome.expand" size={12} /></div>
+      <button type="button" className="ia-new-task" onClick={resetWorkspace} data-testid="button-new-task"><AppIcon name="chrome.plus" size={14} /> New independent task</button>
+      <label className="ia-search"><AppIcon name="chrome.search" size={13} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search sessions" aria-label="Search sessions" data-testid="input-session-search" /></label>
       <div className="ia-history-label"><span>Recent sessions</span><span>{sessions.length}</span></div>
       <div className="ia-session-list" data-testid="list-agent-sessions">
         {listLoading && <div className="ia-loading" aria-label="Loading sessions">{[0, 1, 2].map((item) => <div className="ia-skeleton" key={item} />)}</div>}
@@ -251,27 +262,27 @@ export function IndependentAgentWorkspace({ projectId = 'default', projectName =
           </button>
         </div>)}
       </div>
-      <div className="ia-sidebar-foot"><ShieldCheck size={13} /><span>Private · persisted · resumable</span></div>
+      <div className="ia-sidebar-foot"><AppIcon name="chrome.shield" size={13} /><span>Private · persisted · resumable</span></div>
     </aside>
 
     <main className="ia-main">
       <header className="ia-topbar">
         <div className="ia-mobile-head">
-          <button type="button" className="ia-menu-button" onClick={() => setMobileOpen(true)} aria-label="Open session history" data-testid="button-open-history"><Menu size={15} /></button>
+          <button type="button" className="ia-menu-button" onClick={() => setMobileOpen(true)} aria-label="Open session history" data-testid="button-open-history"><AppIcon name="chrome.menu" size={15} /></button>
           <span className="ia-mobile-brand">Pix / Agent Mode</span>
         </div>
         <div className="ia-breadcrumb">
-          <button type="button" className="ia-exit" onClick={onExit} aria-label="Return to chat" data-testid="button-exit-independent-agent"><ArrowLeft size={13} /><span>Chat</span></button>
-          <Aperture size={14} /><span>Workspace</span><span>/</span><strong>Agent Mode</strong>
+          <button type="button" className="ia-exit" onClick={onExit} aria-label="Return to chat" data-testid="button-exit-independent-agent"><AppIcon name="chrome.back" size={13} /><span>Chat</span></button>
+          <AppIcon name="chrome.aperture" size={14} /><span>Workspace</span><span>/</span><strong>Agent Mode</strong>
         </div>
         <div className="ia-top-actions">
-          <span className="ia-mode-label"><Activity size={12} /> Autonomous session</span>
+          <span className="ia-mode-label"><AppIcon name="chrome.activity" size={12} /> Autonomous session</span>
           {activeSession?.provider && <span className="ia-provider-chip" data-testid="text-session-provider">{activeSession.provider}</span>}
         </div>
       </header>
 
       <div className="ia-workspace">
-        {listError && <div className="ia-error-banner ia-global-error" role="alert" data-testid="status-session-list-error"><AlertCircle size={14} />{listErrorValue instanceof Error ? listErrorValue.message : 'Could not load saved sessions.'}<button type="button" className="ia-control" onClick={() => void retryList()} data-testid="button-retry-list">Retry</button></div>}
+        {listError && <div className="ia-error-banner ia-global-error" role="alert" data-testid="status-session-list-error"><AppIcon name="chrome.alertCircle" size={14} />{listErrorValue instanceof Error ? listErrorValue.message : 'Could not load saved sessions.'}<button type="button" className="ia-control" onClick={() => void retryList()} data-testid="button-retry-list">Retry</button></div>}
         {!activeId && <>
           <section className="ia-intro">
             <span className="ia-eyebrow">Agent mode · real tools · real results</span>
@@ -293,19 +304,19 @@ export function IndependentAgentWorkspace({ projectId = 'default', projectName =
                 <select className="ia-model-select" aria-label="Choose model" value={effectiveModel} onChange={(event) => setSelectedModel(event.target.value)} disabled={!providerModels.length} data-testid="select-independent-agent-model">
                   {providerModels.length ? providerModels.map((model) => <option key={model.id} value={model.id}>{model.displayName}</option>) : <option value="">Models unavailable</option>}
                 </select>
-                <span className="ia-secure-note"><ShieldCheck size={11} /> Activity and results are persisted</span>
+                <span className="ia-secure-note"><AppIcon name="chrome.shield" size={11} /> Activity and results are persisted</span>
               </div>
               <button className="ia-start-button" type="submit" disabled={!task.trim() || !effectiveModel || working} data-testid="button-start-independent-agent">
-                {working ? <LoaderCircle size={13} className="spin" /> : <Send size={13} />} Run task
+                {working ? <AnimatedIcon name="states.running" state="running" mode="loop" size={13} /> : <AppIcon name="chrome.send" size={13} />} Run task
               </button>
             </div>
           </form>
         </>}
 
-        {errorMessage && <div className="ia-error-banner" role="alert" data-testid="status-agent-error"><AlertCircle size={14} />{errorMessage}</div>}
+        {errorMessage && <div className="ia-error-banner" role="alert" data-testid="status-agent-error"><AppIcon name="chrome.alertCircle" size={14} />{errorMessage}</div>}
 
         {activeId && sessionLoading && <div className="ia-session-view" data-testid="loading-agent-session"><div className="ia-skeleton" /><div className="ia-skeleton" /><div className="ia-skeleton" /></div>}
-        {activeId && sessionError && <div className="ia-error-banner ia-session-view" role="alert" data-testid="status-agent-session-error"><AlertCircle size={14} />Could not load this session. <button type="button" className="ia-control" onClick={() => void retrySession()} data-testid="button-retry-session">Retry</button></div>}
+        {activeId && sessionError && <div className="ia-error-banner ia-session-view" role="alert" data-testid="status-agent-session-error"><AppIcon name="chrome.alertCircle" size={14} />Could not load this session. <button type="button" className="ia-control" onClick={() => void retrySession()} data-testid="button-retry-session">Retry</button></div>}
         {activeId && !sessionLoading && activeSession && <section className="ia-session-view" aria-label="Independent agent session details">
           <div className="ia-session-heading">
             <div className="ia-session-heading-main">
@@ -314,39 +325,39 @@ export function IndependentAgentWorkspace({ projectId = 'default', projectName =
             </div>
             <div className="ia-session-controls">
               {isActive(activeSession.status)
-                ? <button type="button" className="ia-control danger" onClick={() => void cancel()} disabled={working} data-testid="button-cancel-independent-agent">{working ? <LoaderCircle size={12} /> : <Square size={11} />} Cancel</button>
-                : <button type="button" className="ia-control" onClick={() => void resume()} disabled={working || (activeSession.status === 'completed' && !continueMessage.trim())} data-testid="button-continue-independent-agent">{working ? <LoaderCircle size={12} /> : <Plus size={12} />} Continue</button>}
+                ? <button type="button" className="ia-control danger" onClick={() => void cancel()} disabled={working} data-testid="button-cancel-independent-agent">{working ? <AnimatedIcon name="chrome.stop" state="running" mode="loop" size={12} /> : <AppIcon name="chrome.stop" size={11} />} Cancel</button>
+                : <button type="button" className="ia-control" onClick={() => void resume()} disabled={working || (activeSession.status === 'completed' && !continueMessage.trim())} data-testid="button-continue-independent-agent">{working ? <AnimatedIcon name="chrome.play" state="continuing" mode="loop" size={12} /> : <AppIcon name="chrome.plus" size={12} />} Continue</button>}
               <button type="button" className="ia-control" onClick={resetWorkspace} data-testid="button-return-to-task-entry">New task</button>
             </div>
           </div>
           <div className="ia-session-stats">
             <span className={`ia-status-badge ${activeSession.status}`} data-testid="status-independent-agent"><i className="ia-status-pulse" />{statusLabel(activeSession.status)}</span>
-            <span className="ia-stat" data-testid="text-session-model"><Code2 size={11} />{readableModel(activeSession.model)}</span>
-            <span className="ia-stat" data-testid="text-session-provider-detail"><CircleDot size={10} />{activeSession.provider || 'Provider unavailable'}{providerStatus ? hasProvider ? ' · ready' : ' · unavailable' : ''}</span>
-            <span className="ia-stat" data-testid="text-session-usage"><Activity size={11} />{activeSession.usage.totalTokens.toLocaleString()} tokens</span>
-            <span className="ia-stat" data-testid="text-session-updated"><Clock3 size={11} />Updated {shortDate(activeSession.updatedAt)}</span>
+            <span className="ia-stat" data-testid="text-session-model"><AppIcon name="chrome.code" size={11} />{readableModel(activeSession.model)}</span>
+            <span className="ia-stat" data-testid="text-session-provider-detail"><AppIcon name="chrome.circleDot" size={10} />{activeSession.provider || 'Provider unavailable'}{providerStatus ? hasProvider ? ' · ready' : ' · unavailable' : ''}</span>
+            <span className="ia-stat" data-testid="text-session-usage"><AppIcon name="chrome.activity" size={11} />{activeSession.usage.totalTokens.toLocaleString()} tokens</span>
+            <span className="ia-stat" data-testid="text-session-updated"><AppIcon name="states.waiting" size={11} />Updated {shortDate(activeSession.updatedAt)}</span>
           </div>
-          {streamIssue && isActive(activeSession.status) && <div className="ia-error-banner" role="status" data-testid="status-event-stream-error"><AlertCircle size={13} />{streamIssue} Session state will continue to refresh from saved activity.</div>}
+          {streamIssue && isActive(activeSession.status) && <div className="ia-error-banner" role="status" data-testid="status-event-stream-error"><AppIcon name="chrome.alertCircle" size={13} />{streamIssue} Session state will continue to refresh from saved activity.</div>}
           <div className="ia-session-grid">
             <section className="ia-activity-panel" aria-label="Live agent activity">
               <div className="ia-panel-heading">
-                <div className="ia-panel-title"><Activity size={13} /> Activity</div>
+                <div className="ia-panel-title"><AppIcon name="chrome.activity" size={13} /> Activity</div>
                 <span className="ia-panel-caption" data-testid="text-event-count">{events.length} events</span>
               </div>
               {events.length ? <div className="ia-event-list">{events.map((event) => <IndependentEventRow key={event.id} event={event} />)}</div>
-                : <div className="ia-empty-activity" data-testid="empty-agent-activity"><Activity size={19} /><div><strong>{isActive(activeSession.status) ? 'Waiting for the first tool result' : 'No activity recorded'}</strong><p>{isActive(activeSession.status) ? 'Live status and completed tool results appear here as the session progresses.' : 'This saved session has no user-facing activity events.'}</p></div></div>}
+                : <div className="ia-empty-activity" data-testid="empty-agent-activity"><AnimatedIcon name="chrome.activity" state={isActive(activeSession.status) ? 'running' : 'idle'} mode="loop" size={19} /><div><strong>{isActive(activeSession.status) ? 'Waiting for the first tool result' : 'No activity recorded'}</strong><p>{isActive(activeSession.status) ? 'Live status and completed tool results appear here as the session progresses.' : 'This saved session has no user-facing activity events.'}</p></div></div>}
               {isActive(activeSession.status) && <div className="ia-live-response" data-testid="text-live-agent-response"><span>Live response</span><p>{streamedResponse || 'Pix is working through the task…'}</p></div>}
-              {activeSession.response && <div className="ia-event-list"><article className="ia-event"><span className="ia-event-icon"><Check size={10} /></span><div className="ia-event-copy"><div className="ia-event-message" data-testid="text-agent-final-response">{activeSession.response}</div></div></article></div>}
-              {activeSession.error && <div className="ia-error-banner" data-testid="text-agent-session-error"><AlertCircle size={13} />{activeSession.error}</div>}
+              {activeSession.response && <div className="ia-event-list"><article className="ia-event"><span className="ia-event-icon"><AppIcon name="chrome.check" size={10} /></span><div className="ia-event-copy"><div className="ia-event-message" data-testid="text-agent-final-response">{activeSession.response}</div></div></article></div>}
+              {activeSession.error && <div className="ia-error-banner" data-testid="text-agent-session-error"><AppIcon name="chrome.alertCircle" size={13} />{activeSession.error}</div>}
               {!isActive(activeSession.status) && <div className="ia-compose" style={{ margin: '0 12px 12px', width: 'auto', padding: 10 }}>
                  <input value={continueMessage} onChange={(event) => setContinueMessage(event.target.value)} placeholder={activeSession.status === 'completed' ? 'Describe the follow-up task to continue' : 'Add context before continuing (optional)'} aria-label={activeSession.status === 'completed' ? 'Required follow-up task' : 'Optional continuation message'} data-testid="input-continue-message" style={{ width: '100%', border: 0, outline: 0, background: 'transparent', color: 'var(--ia-text)', fontSize: 10, padding: '3px 2px 9px' }} />
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}><button type="button" className="ia-control" onClick={() => void resume()} disabled={working || (activeSession.status === 'completed' && !continueMessage.trim())} data-testid="button-resume-with-message"><Send size={11} /> Continue session</button></div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}><button type="button" className="ia-control" onClick={() => void resume()} disabled={working || (activeSession.status === 'completed' && !continueMessage.trim())} data-testid="button-resume-with-message"><AppIcon name="chrome.send" size={11} /> Continue session</button></div>
               </div>}
             </section>
             <aside className="ia-files-panel" aria-label="Changed files">
-              <div className="ia-panel-heading"><div className="ia-panel-title"><FileCode2 size={13} /> Changed files</div><span className="ia-panel-caption" data-testid="text-changed-file-count">{changedFiles.length}</span></div>
+              <div className="ia-panel-heading"><div className="ia-panel-title"><AppIcon name="chrome.fileCode" size={13} /> Changed files</div><span className="ia-panel-caption" data-testid="text-changed-file-count">{changedFiles.length}</span></div>
               {changedFiles.length ? <>
-                <div className="ia-file-list">{changedFiles.map((file) => <button type="button" className={`ia-file-item ${currentFile?.path === file.path ? 'selected' : ''}`} key={file.path} onClick={() => setSelectedFile(file.path)} title={file.path} data-testid={`button-inspect-file-${file.path.replace(/[^a-zA-Z0-9]+/g, '-')}`}><FileCode2 size={12} /><span className="ia-file-path">{file.path}</span><span className="ia-file-op">{file.operation}</span></button>)}</div>
+                <div className="ia-file-list">{changedFiles.map((file) => <button type="button" className={`ia-file-item ${currentFile?.path === file.path ? 'selected' : ''}`} key={file.path} onClick={() => setSelectedFile(file.path)} title={file.path} data-testid={`button-inspect-file-${file.path.replace(/[^a-zA-Z0-9]+/g, '-')}`}><AppIcon name="chrome.fileCode" size={12} /><span className="ia-file-path">{file.path}</span><span className="ia-file-op">{file.operation}</span></button>)}</div>
                 {currentFile && <DiffView path={currentFile.path} diff={currentFile.diff} />}
               </> : <div className="ia-empty-history" data-testid="empty-changed-files">Changed files and their actual diffs will appear here as Pix updates the workspace.</div>}
             </aside>

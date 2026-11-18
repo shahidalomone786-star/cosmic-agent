@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { promises as fs } from "node:fs";
+import fsSync, { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { createServer, type AddressInfo } from "node:http";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { recordGovernanceAudit } from "../ruflo/phase13-governance";
 import {
   resolveWorkspaceAccess,
@@ -54,17 +55,19 @@ export function buildShellEnv(): NodeJS.ProcessEnv {
     PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
     LANG: process.env.LANG || "C.UTF-8",
   };
-  if (!shellHomeDir) {
-    shellHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), "eren-shell-home-"));
+  let home = shellHomeDir;
+  if (!home) {
+    home = fsSync.mkdtempSync(path.join(os.tmpdir(), "eren-shell-home-"));
+    shellHomeDir = home;
   }
-  cleanEnv.HOME = shellHomeDir;
+  cleanEnv.HOME = home;
   return cleanEnv;
 }
 
 export function cleanupShellHome(): void {
   if (shellHomeDir) {
     try {
-      fs.rm(shellHomeDir, { recursive: true, force: true });
+      fsSync.rmSync(shellHomeDir, { recursive: true, force: true });
     } catch {
       // ignore
     }
@@ -72,18 +75,24 @@ export function cleanupShellHome(): void {
   }
 }
 
-function capCommandOutput(text: string): { output: string; truncated: boolean } {
-  const byteLength = Buffer.byteLength(text, "utf8");
-  if (byteLength <= MAX_COMMAND_OUTPUT_BYTES) {
+export function capCommandOutput(
+  text: string,
+  maxBytes = MAX_COMMAND_OUTPUT_BYTES,
+): { output: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  const byteLength = buf.byteLength;
+  if (byteLength <= maxBytes) {
     return { output: text, truncated: false };
   }
-  const half = Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2);
-  const head = text.slice(0, half);
-  const tail = text.slice(byteLength > 0 ? -half : 0);
+  const marker = `\n\n[... output truncated: ${byteLength} bytes total, showing head + tail capped at ~${maxBytes} bytes ...]\n\n`;
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  const budget = Math.max(256, maxBytes - markerBytes);
+  const headBytes = Math.floor(budget / 2);
+  const tailBytes = budget - headBytes;
+  const head = buf.subarray(0, headBytes).toString("utf8").replace(/\uFFFD+$/, "");
+  const tail = buf.subarray(byteLength - tailBytes).toString("utf8").replace(/^\uFFFD+/, "");
   return {
-    output:
-      `${head}\n\n[... output truncated: ${byteLength} bytes total, showing head + tail capped at about ${MAX_COMMAND_OUTPUT_BYTES} bytes ...]\n\n` +
-      tail,
+    output: `${head}${marker}${tail}`,
     truncated: true,
   };
 }
@@ -102,6 +111,68 @@ export interface TerminalProcess {
 }
 
 const runningProcesses = new Map<string, TerminalProcess>();
+
+export type ProcessUpdateEvent =
+  | { type: "started"; projectId: string; name: string; port: number }
+  | { type: "log"; projectId: string; name: string; line: string }
+  | { type: "stopped"; projectId: string; name: string; code?: number | null };
+
+const processListeners = new Map<string, Set<(ev: ProcessUpdateEvent) => void>>();
+
+function emitProcessUpdate(ev: ProcessUpdateEvent): void {
+  const listeners = processListeners.get(ev.projectId);
+  if (!listeners) return;
+  for (const listener of listeners) {
+    try {
+      listener(ev);
+    } catch {
+      // ignore subscriber failure
+    }
+  }
+}
+
+export function subscribeProcessUpdates(
+  projectId: string,
+  listener: (ev: ProcessUpdateEvent) => void,
+): () => void {
+  let set = processListeners.get(projectId);
+  if (!set) {
+    set = new Set();
+    processListeners.set(projectId, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = processListeners.get(projectId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      processListeners.delete(projectId);
+    }
+  };
+}
+
+export function getRunningProcessForProject(projectId: string): {
+  name: string;
+  projectId: string;
+  ownerId: string;
+  port: number;
+  running: boolean;
+  logs: string[];
+  startedAt: number;
+} | undefined {
+  const entry = runningProcesses.get(projectId);
+  if (!entry) return undefined;
+  const running = entry.child.exitCode === null && entry.child.signalCode === null && !entry.stopRequested;
+  return {
+    name: entry.name,
+    projectId: entry.projectId,
+    ownerId: entry.ownerId,
+    port: entry.port,
+    running,
+    logs: [...entry.logs],
+    startedAt: entry.startedAt,
+  };
+}
 
 function pickFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -123,6 +194,12 @@ function logProcess(process: TerminalProcess, line: string): void {
     process.logs.splice(0, process.logs.length - 1000);
   }
   process.lastActivityAt = Date.now();
+  emitProcessUpdate({
+    type: "log",
+    projectId: process.projectId,
+    name: process.name,
+    line: entry,
+  });
 }
 
 function killProcessTree(child: ChildProcess): void {
@@ -139,19 +216,19 @@ function killProcessTree(child: ChildProcess): void {
       // ignore
     }
   }
-  setTimeout(() => {
+  const forceTimer = setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
     try {
-      if (!child.killed) {
-        if (child.pid && process.platform !== "win32") {
-          process.kill(-child.pid, "SIGKILL");
-        } else {
-          child.kill("SIGKILL");
-        }
+      if (child.pid && process.platform !== "win32") {
+        process.kill(-child.pid, "SIGKILL");
+      } else {
+        child.kill("SIGKILL");
       }
     } catch {
       // ignore
     }
-  }, 2_000);
+  }, 500);
+  forceTimer.unref();
 }
 
 async function auditTerminal(
@@ -186,6 +263,16 @@ function sanitizeAuditMetadata(
   }
   return out;
 }
+
+async function resolveWorkspaceCwd(root: string, cwd?: string): Promise<string> {
+  const trimmed = (cwd ?? "").trim();
+  if (!trimmed || trimmed === "." || trimmed === "./") {
+    return root;
+  }
+  const safeCwd = safeWorkspaceRelative(trimmed);
+  return assertWorkspacePath(root, safeCwd, true);
+}
+
 export interface RunCommandInput {
   userId: string;
   projectId: string;
@@ -246,12 +333,11 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
   }
 
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
-  const relativeCwd = input.cwd && input.cwd.trim() ? input.cwd.trim() : ".";
-  const safeCwd = safeWorkspaceRelative(relativeCwd);
-  const absoluteCwd = await assertWorkspacePath(root, safeCwd, true);
+  const absoluteCwd = await resolveWorkspaceCwd(root, input.cwd);
 
   const startedAt = Date.now();
   let timedOut = false;
+  let aborted = false;
   let stdout = "";
   let stderr = "";
   let exitCode = 1;
@@ -283,10 +369,16 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
     timer.unref();
 
     const onAbort = () => {
+      aborted = true;
       killTree();
     };
     if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) {
+        aborted = true;
+        killTree();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
     }
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -325,18 +417,20 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
     child.once("close", (code: number | null) => {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
-      exitCode = code ?? 1;
+      exitCode = timedOut ? 124 : (code ?? 1);
       const durationMs = Date.now() - startedAt;
-      const combined = `${stdout}\n${stderr}`;
+      const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
       const capped = capCommandOutput(combined);
+      const stdoutCapped = capCommandOutput(stdout.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
+      const stderrCapped = capCommandOutput(stderr.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
       const result: RunCommandResult = {
-        ok: !timedOut && exitCode === 0,
+        ok: !timedOut && !aborted && exitCode === 0,
         exitCode,
         durationMs,
         timedOut,
-        truncated: capped.truncated,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
+        truncated: capped.truncated || stdoutCapped.truncated || stderrCapped.truncated,
+        stdout: stdoutCapped.output,
+        stderr: stderrCapped.output,
         output: capped.output,
         command: trimmed,
         cwd: absoluteCwd,
@@ -347,7 +441,8 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         exitCode,
         durationMs,
         timedOut,
-        truncated: capped.truncated,
+        aborted,
+        truncated: result.truncated,
         stdoutBytes: Buffer.byteLength(stdout, "utf8"),
         stderrBytes: Buffer.byteLength(stderr, "utf8"),
       });
@@ -395,9 +490,7 @@ export async function startProcessWithPort(
   }
 
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
-  const relativeCwd = cwd && cwd.trim() ? cwd.trim() : ".";
-  const safeCwd = safeWorkspaceRelative(relativeCwd);
-  const absoluteCwd = await assertWorkspacePath(root, safeCwd, true);
+  const absoluteCwd = await resolveWorkspaceCwd(root, cwd);
 
   const port = await pickFreePort();
 
@@ -427,15 +520,41 @@ export async function startProcessWithPort(
   };
   logProcess(processEntry, `started '${name}' on port ${port} (pid ${child.pid})`);
   runningProcesses.set(projectId, processEntry);
+  emitProcessUpdate({ type: "started", projectId, name, port });
+  void auditTerminal(userId, projectId, "start_process", "allowed", {
+    name,
+    command: trimmed,
+    cwd: absoluteCwd,
+    port,
+    pid: child.pid ?? -1,
+  });
+
+  const appendOutputChunk = (streamLabel: "stdout" | "stderr", chunk: Buffer) => {
+    const text = redactIndependentAgentText(chunk.toString("utf8"));
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmedLine = rawLine.trimEnd();
+      if (trimmedLine) {
+        logProcess(processEntry, `[${streamLabel}] ${trimmedLine}`);
+      }
+    }
+  };
+  child.stdout?.on("data", (chunk: Buffer) => appendOutputChunk("stdout", chunk));
+  child.stderr?.on("data", (chunk: Buffer) => appendOutputChunk("stderr", chunk));
 
   const onExit = (code: number | null) => {
     logProcess(processEntry, `exited with code ${code ?? "unknown"}`);
-    runningProcesses.delete(projectId);
+    if (runningProcesses.get(projectId) === processEntry) {
+      runningProcesses.delete(projectId);
+    }
+    emitProcessUpdate({ type: "stopped", projectId, name, code });
   };
   child.once("close", onExit);
   child.once("error", (err: Error) => {
     logProcess(processEntry, `spawn error: ${err.message}`);
-    runningProcesses.delete(projectId);
+    if (runningProcesses.get(projectId) === processEntry) {
+      runningProcesses.delete(projectId);
+    }
+    emitProcessUpdate({ type: "stopped", projectId, name, code: 1 });
   });
 
   return {
@@ -489,6 +608,11 @@ export function stopProcess(input: StopProcessInput): { stopped: boolean; name: 
   killProcessTree(entry.child);
   runningProcesses.delete(input.projectId);
   logProcess(entry, `stopped by user '${input.userId}'`);
+  emitProcessUpdate({ type: "stopped", projectId: input.projectId, name: entry.name });
+  void auditTerminal(input.userId, input.projectId, "stop_process", "completed", {
+    name: entry.name,
+    port: entry.port,
+  });
   return { stopped: true, name: entry.name };
 }
 
@@ -499,6 +623,11 @@ export function stopProcessesForProject(projectId: string): void {
   killProcessTree(entry.child);
   runningProcesses.delete(projectId);
   logProcess(entry, "stopped (session end)");
+  emitProcessUpdate({ type: "stopped", projectId, name: entry.name });
+  void auditTerminal(entry.ownerId, projectId, "stop_process", "completed", {
+    name: entry.name,
+    reason: "session_end",
+  });
 }
 
 const idleReaperInterval = setInterval(() => {

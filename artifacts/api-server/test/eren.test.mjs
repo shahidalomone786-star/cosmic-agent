@@ -14,8 +14,12 @@ import {
 
 import {
   EREN_FUNCTION_DECLARATIONS,
+  EREN_DEFAULT_MODEL,
   EREN_SYSTEM_PROMPT,
   EREN_TOOLS_SPEC,
+  getErenSystemPrompt,
+  getErenFunctionDeclarations,
+  getErenToolsSpec,
   EREN_FULL_TOOL_RESULTS_WINDOW,
   createInitialErenSessionState,
   startErenSession,
@@ -71,7 +75,7 @@ test("STEP 2 & 6: Eren loop uses native functionDeclarations, preserves model pa
 
   const mockClient = {
     async generateTurn(req) {
-      capturedRequests.push(structuredClone(req));
+      capturedRequests.push(structuredClone({ ...req, signal: undefined, onNarrationChunk: undefined }));
       turnIndex += 1;
 
       if (turnIndex === 1) {
@@ -181,8 +185,8 @@ test("STEP 2 & 6: Eren loop uses native functionDeclarations, preserves model pa
 
     // Verify systemInstruction and tools are identical across all 4 requests & no maxOutputTokens exists
     for (const req of capturedRequests) {
-      assert.equal(req.systemInstruction, EREN_SYSTEM_PROMPT);
-      assert.deepEqual(req.tools, EREN_TOOLS_SPEC);
+      assert.equal(req.systemInstruction, getErenSystemPrompt(EREN_DEFAULT_MODEL));
+      assert.deepEqual(req.tools, getErenToolsSpec());
       assert.equal("maxOutputTokens" in req, false);
       assert.equal(typeof req.deadlineAt, "number");
     }
@@ -494,8 +498,8 @@ test("STEP 3: Four Hard Walls (1: path traversal, symlink escape, other user's p
       assert.match(writeAttempt.result.error, /Protected path/);
     }
 
-    // Wall 3: Eren has no git commit/push tool and blocks scripts that attempt git commit/push
-    const declaredToolNames = EREN_FUNCTION_DECLARATIONS.map((t) => t.name);
+    // Wall 3: Eren has no git commit/push tool and (in checks mode) hides shell tools
+    const declaredToolNames = getErenFunctionDeclarations().map((t) => t.name);
     assert.deepEqual(declaredToolNames, [
       "list_files",
       "read_file",
@@ -505,6 +509,20 @@ test("STEP 3: Four Hard Walls (1: path traversal, symlink escape, other user's p
       "delete_file",
       "rename_file",
       "run_check",
+      "update_plan",
+      "preview_screenshot",
+      "preview_check",
+      "multi_edit",
+      "code_outline",
+      "find_references",
+      "get_diagnostics",
+      "review_changes",
+      "git_inspect",
+      "web_fetch",
+      "web_search",
+      "ask_user",
+      "update_project_notes",
+      "preview_interact",
     ]);
     const sneakyGitCheck = await executeErenToolCall({
       session: sessionA,
@@ -711,7 +729,7 @@ test("STEP 5: Loop detection sends 1 corrective message after 3 identical tool+a
   const seenRequests = [];
   const repeatingClient = {
     async generateTurn(req) {
-      seenRequests.push(structuredClone(req));
+      seenRequests.push(structuredClone({ ...req, signal: undefined, onNarrationChunk: undefined }));
       return {
         content: {
           role: "model",

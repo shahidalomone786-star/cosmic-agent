@@ -1,0 +1,7 @@
+MIT License / User-Verified Open-Source Icon Assets
+
+The animated Lottie icon JSONs bundled in src/icons/packs/lottie-mit/ were provided
+by the project owner as open-source / MIT-licensed assets (Feather / UseAnimations geometry).
+All JS expressions were stripped and SVG snapshots normalized by scripts/icons/build.mjs.
+
+Static fallback icons are provided by lucide-react (ISC License, Feather-derived).

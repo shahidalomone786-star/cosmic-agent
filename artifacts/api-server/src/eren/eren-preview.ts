@@ -1,0 +1,1344 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import fsSync, { promises as fs } from "node:fs";
+import http from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
+import type { Request, Response } from "express";
+import {
+  assertWorkspacePath,
+  ensureWorkspace,
+  workspacePath,
+} from "../workspace/local-workspace";
+import { canReadWorkspace, resolveWorkspaceAccess } from "../ruflo/phase13-governance";
+import {
+  getRunningProcessForProject,
+  isShellTerminalMode,
+  subscribeProcessUpdates,
+} from "./eren-terminal";
+
+export const EREN_PREVIEW_CSP =
+  "sandbox allow-scripts allow-forms allow-modals allow-popups";
+export const EREN_PREVIEW_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
+export const EREN_PREVIEW_WATCH_DEBOUNCE_MS = 300;
+export const EREN_PREVIEW_MAX_FILE_BYTES = 20 * 1024 * 1024;
+
+const BLOCKED_PREVIEW_SEGMENTS =
+  /(^|\/)(\.git|node_modules|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
+const PROTECTED_AUTH_FILE =
+  /(^|\/)(authStore|AuthContext|auth-[^/]+)\.(ts|tsx|js|jsx|mjs|cjs)$/i;
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".cjs": "application/javascript; charset=utf-8",
+  ".jsx": "text/javascript; charset=utf-8",
+  ".ts": "text/plain; charset=utf-8",
+  ".tsx": "text/plain; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".wasm": "application/wasm",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".pdf": "application/pdf",
+};
+
+let ephemeralFallbackSecret: string | null = null;
+
+function getPreviewTokenSecret(): string {
+  const configured =
+    process.env.EREN_PREVIEW_SECRET?.trim() ||
+    process.env.SESSION_SECRET?.trim();
+  if (configured) return configured;
+  if (!ephemeralFallbackSecret) {
+    ephemeralFallbackSecret = randomBytes(32).toString("hex");
+  }
+  return ephemeralFallbackSecret;
+}
+
+export interface ErenPreviewTokenPayload {
+  o: string;
+  p: string;
+  iat: number;
+  exp: number;
+  n: string;
+}
+
+export function createErenPreviewToken(input: {
+  ownerId: string;
+  projectId: string;
+  ttlMs?: number;
+  nowMs?: number;
+}): { token: string; expiresAt: number } {
+  const nowMs = input.nowMs ?? Date.now();
+  const ttlMs =
+    typeof input.ttlMs === "number" && Number.isFinite(input.ttlMs)
+      ? Math.max(100, input.ttlMs)
+      : EREN_PREVIEW_TOKEN_TTL_MS;
+  const payload: ErenPreviewTokenPayload = {
+    o: input.ownerId,
+    p: input.projectId,
+    iat: nowMs,
+    exp: nowMs + ttlMs,
+    n: randomBytes(8).toString("hex"),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
+    "base64url",
+  );
+  const sig = createHmac("sha256", getPreviewTokenSecret())
+    .update(encoded)
+    .digest("base64url");
+  return {
+    token: `${encoded}.${sig}`,
+    expiresAt: payload.exp,
+  };
+}
+
+export function verifyErenPreviewToken(
+  token: string,
+  nowMs = Date.now(),
+): { valid: true; ownerId: string; projectId: string; expiresAt: number } | { valid: false; reason: string } {
+  if (typeof token !== "string" || !token.includes(".")) {
+    return { valid: false, reason: "malformed_token" };
+  }
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { valid: false, reason: "malformed_token" };
+  }
+  const [encoded, sig] = parts;
+  const expectedSig = createHmac("sha256", getPreviewTokenSecret())
+    .update(encoded)
+    .digest();
+  let actualSig: Buffer;
+  try {
+    actualSig = Buffer.from(sig, "base64url");
+  } catch {
+    return { valid: false, reason: "invalid_signature" };
+  }
+  if (
+    actualSig.length !== expectedSig.length ||
+    !timingSafeEqual(actualSig, expectedSig)
+  ) {
+    return { valid: false, reason: "invalid_signature" };
+  }
+
+  let payload: ErenPreviewTokenPayload;
+  try {
+    payload = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8"),
+    ) as ErenPreviewTokenPayload;
+  } catch {
+    return { valid: false, reason: "invalid_payload" };
+  }
+  if (
+    !payload ||
+    typeof payload.o !== "string" ||
+    !payload.o ||
+    typeof payload.p !== "string" ||
+    !payload.p ||
+    typeof payload.exp !== "number"
+  ) {
+    return { valid: false, reason: "invalid_payload" };
+  }
+  if (payload.exp <= nowMs) {
+    return { valid: false, reason: "expired_token" };
+  }
+  return {
+    valid: true,
+    ownerId: payload.o,
+    projectId: payload.p,
+    expiresAt: payload.exp,
+  };
+}
+
+export function applyPreviewSecurityHeaders(
+  target: Pick<ServerResponse, "setHeader" | "removeHeader">,
+): void {
+  target.removeHeader("set-cookie");
+  target.removeHeader("Set-Cookie");
+  target.removeHeader("x-frame-options");
+  target.removeHeader("X-Frame-Options");
+  target.setHeader("Content-Security-Policy", EREN_PREVIEW_CSP);
+  target.setHeader("X-Content-Type-Options", "nosniff");
+  target.setHeader("Cache-Control", "no-store");
+  target.setHeader("Referrer-Policy", "no-referrer");
+}
+
+function decodeMultiPass(raw: string): string {
+  let current = raw;
+  for (let i = 0; i < 4; i += 1) {
+    try {
+      const next = decodeURIComponent(current);
+      if (next === current) break;
+      current = next;
+    } catch {
+      throw new Error("Invalid URL encoding in preview path.");
+    }
+  }
+  return current;
+}
+
+export function safePreviewRelativePath(rawPath: string): string {
+  if (typeof rawPath !== "string" || rawPath.includes("\0")) {
+    throw new Error("Unsafe preview path rejected.");
+  }
+  const decoded = decodeMultiPass(rawPath);
+  if (decoded.includes("\0")) {
+    throw new Error("Unsafe preview path rejected.");
+  }
+  const slashed = decoded.replaceAll("\\", "/").replace(/^\/+/, "");
+  if (!slashed || slashed === "." || slashed === "./") {
+    return "";
+  }
+  const rawSegments = slashed.split("/");
+  if (rawSegments.some((seg) => seg === ".." || seg === ".")) {
+    // Allow trailing empty segment from directory URL like "sub/"
+    const nonEmpty = rawSegments.filter(Boolean);
+    if (nonEmpty.some((seg) => seg === "..")) {
+      throw new Error("Path traversal in preview URL rejected.");
+    }
+  }
+  const normalized = path.posix
+    .normalize(slashed)
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "");
+  if (
+    !normalized ||
+    normalized === "."
+  ) {
+    return "";
+  }
+  if (
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    path.posix.isAbsolute(normalized) ||
+    /^[a-zA-Z]:/.test(slashed) ||
+    BLOCKED_PREVIEW_SEGMENTS.test(normalized) ||
+    PROTECTED_AUTH_FILE.test(normalized)
+  ) {
+    throw new Error("Unsafe or blocked preview path rejected.");
+  }
+  return normalized;
+}
+
+export function getMimeTypeForPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] ?? "application/octet-stream";
+}
+
+export const EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT = `<script data-eren-preview-bridge="1">
+(function(){
+  if (window.__erenPreviewBridgeInstalled) return;
+  window.__erenPreviewBridgeInstalled = true;
+  function send(payload) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(Object.assign({ source: "eren-preview-bridge", timestamp: Date.now() }, payload), "*");
+      }
+    } catch (_) {}
+  }
+  function formatArg(val) {
+    if (val === null) return "null";
+    if (val === undefined) return "undefined";
+    if (typeof val === "string") return val;
+    if (val instanceof Error) return (val.name ? val.name + ": " : "") + (val.message || String(val));
+    if (typeof val === "object") {
+      try { return JSON.stringify(val); } catch (_) { return String(val); }
+    }
+    return String(val);
+  }
+  ["log", "info", "warn", "error", "debug"].forEach(function(level) {
+    var orig = console[level];
+    console[level] = function() {
+      var args = Array.prototype.slice.call(arguments);
+      send({
+        type: "console",
+        level: level === "debug" ? "log" : level,
+        message: args.map(formatArg).join(" ")
+      });
+      if (typeof orig === "function") {
+        return orig.apply(console, arguments);
+      }
+    };
+  });
+  window.addEventListener("error", function(event) {
+    var target = event && event.target;
+    if (target && target !== window && target.tagName) {
+      var src = target.src || target.href || "";
+      send({
+        type: "resource_error",
+        level: "error",
+        message: "Failed to load <" + String(target.tagName).toLowerCase() + ">" + (src ? " (" + src + ")" : ""),
+        url: src || location.href,
+        line: event.lineno || undefined,
+        column: event.colno || undefined
+      });
+      return;
+    }
+    send({
+      type: "error",
+      level: "error",
+      message: (event && event.message) ? event.message : "Uncaught error",
+      url: (event && event.filename) || location.href,
+      line: (event && event.lineno) || undefined,
+      column: (event && event.colno) || undefined
+    });
+  }, true);
+  window.addEventListener("unhandledrejection", function(event) {
+    var reason = event ? event.reason : undefined;
+    var msg = reason instanceof Error
+      ? ((reason.name ? reason.name + ": " : "") + reason.message)
+      : formatArg(reason);
+    send({
+      type: "unhandledrejection",
+      level: "error",
+      message: "Unhandled promise rejection: " + msg,
+      url: location.href
+    });
+  });
+  function notifyReady() {
+    send({ type: "ready", level: "info", message: "Preview ready", url: location.pathname });
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", notifyReady);
+  } else {
+    notifyReady();
+  }
+})();
+</script>`;
+
+export function injectPreviewConsoleBridge(html: string): string {
+  if (!html || html.includes('data-eren-preview-bridge="1"')) {
+    return html;
+  }
+  const headMatch = /<head\b[^>]*>/i.exec(html);
+  if (headMatch) {
+    const idx = headMatch.index + headMatch[0].length;
+    return `${html.slice(0, idx)}\n${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}\n${html.slice(idx)}`;
+  }
+  const htmlMatch = /<html\b[^>]*>/i.exec(html);
+  if (htmlMatch) {
+    const idx = htmlMatch.index + htmlMatch[0].length;
+    return `${html.slice(0, idx)}\n<head>${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}</head>\n${html.slice(idx)}`;
+  }
+  const bodyCloseIdx = html.toLowerCase().lastIndexOf("</body>");
+  if (bodyCloseIdx >= 0) {
+    return `${html.slice(0, bodyCloseIdx)}\n${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}\n${html.slice(bodyCloseIdx)}`;
+  }
+  return `${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}\n${html}`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+export function renderFriendly404Html(
+  requestedPath: string,
+  baseTokenPrefix: string,
+): string {
+  const safePath = escapeHtml(requestedPath || "/");
+  const rootHref = escapeHtml(baseTokenPrefix.endsWith("/") ? baseTokenPrefix : `${baseTokenPrefix}/`);
+  return injectPreviewConsoleBridge(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>404 — Page Not Found</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #09090b; color: #f4f4f5; min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+    main { max-width: 460px; width: 100%; border: 1px solid #27272a; border-radius: 10px; padding: 24px; background: #111114; }
+    code { font-family: ui-monospace, monospace; background: #18181b; padding: 2px 6px; border-radius: 4px; color: #e4e4e7; word-break: break-all; }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+    p { margin: 0 0 16px; color: #a1a1aa; font-size: 14px; line-height: 1.5; }
+    a { display: inline-block; padding: 8px 14px; border-radius: 6px; border: 1px solid #3f3f46; color: #f4f4f5; text-decoration: none; font-size: 13px; }
+    a:hover { background: #18181b; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Page not found (404)</h1>
+    <p>No file or directory index exists at <code>${safePath}</code> in this project.</p>
+    <a href="${rootHref}">Go to project root</a>
+  </main>
+</body>
+</html>`);
+}
+
+function renderDirectoryIndexHtml(
+  relativeDir: string,
+  entries: Array<{ name: string; isDir: boolean; size?: number }>,
+  baseTokenPrefix: string,
+): string {
+  const titlePath = relativeDir ? `/${relativeDir}` : "/";
+  const normalizedBase = baseTokenPrefix.endsWith("/")
+    ? baseTokenPrefix
+    : `${baseTokenPrefix}/`;
+  const dirPrefix = relativeDir ? `${relativeDir.replace(/\/+$/, "")}/` : "";
+  const parentLink = relativeDir
+    ? `<li><a href="${escapeHtml(normalizedBase + (relativeDir.includes("/") ? relativeDir.slice(0, relativeDir.lastIndexOf("/") + 1) : ""))}">.. (Parent directory)</a></li>`
+    : "";
+  const rows = entries
+    .map((entry) => {
+      const href = `${normalizedBase}${encodeURI(dirPrefix + entry.name)}${entry.isDir ? "/" : ""}`;
+      const sizeLabel = entry.isDir
+        ? "dir"
+        : entry.size !== undefined
+          ? `${entry.size} B`
+          : "";
+      return `<li><a href="${escapeHtml(href)}">${escapeHtml(entry.name)}${entry.isDir ? "/" : ""}</a><span>${escapeHtml(sizeLabel)}</span></li>`;
+    })
+    .join("\n");
+
+  return injectPreviewConsoleBridge(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Index of ${escapeHtml(titlePath)}</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #09090b; color: #f4f4f5; padding: 28px; }
+    main { max-width: 720px; margin: 0 auto; border: 1px solid #27272a; border-radius: 10px; background: #111114; overflow: hidden; }
+    header { padding: 14px 18px; border-bottom: 1px solid #27272a; font-family: ui-monospace, monospace; font-size: 13px; color: #e4e4e7; }
+    ul { list-style: none; margin: 0; padding: 8px 0; }
+    li { display: flex; justify-content: space-between; align-items: center; padding: 8px 18px; font-size: 13px; }
+    li:hover { background: #18181b; }
+    a { color: #93c5fd; text-decoration: none; font-family: ui-monospace, monospace; }
+    a:hover { text-decoration: underline; }
+    span { color: #71717a; font-family: ui-monospace, monospace; font-size: 12px; }
+    .empty { padding: 20px 18px; color: #71717a; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>Index of ${escapeHtml(titlePath)}</header>
+    ${entries.length === 0 && !parentLink ? '<div class="empty">This directory is empty. No entry HTML file (index.html) found yet.</div>' : `<ul>${parentLink}${rows}</ul>`}
+  </main>
+</body>
+</html>`);
+}
+
+async function resolveSafeFileOrDir(
+  workspaceRootDir: string,
+  safeRel: string,
+): Promise<{
+  status: "file" | "dir" | "not_found" | "forbidden";
+  absolutePath?: string;
+  reason?: string;
+}> {
+  let canonicalBase: string;
+  try {
+    canonicalBase = await fs.realpath(workspaceRootDir);
+  } catch {
+    return { status: "not_found" };
+  }
+
+  try {
+    await assertWorkspacePath(workspaceRootDir, safeRel || ".", false);
+  } catch (err) {
+    return {
+      status: "forbidden",
+      reason: err instanceof Error ? err.message : "Forbidden path",
+    };
+  }
+
+  const target = safeRel
+    ? path.resolve(workspaceRootDir, safeRel)
+    : workspaceRootDir;
+
+  let lstat: fsSync.Stats;
+  try {
+    lstat = await fs.lstat(target);
+  } catch {
+    return { status: "not_found" };
+  }
+
+  if (lstat.isSymbolicLink()) {
+    try {
+      const linkTarget = await fs.readlink(target);
+      const resolvedLink = path.resolve(path.dirname(target), linkTarget);
+      const rel = path.relative(canonicalBase, resolvedLink);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        return {
+          status: "forbidden",
+          reason: "Symlink pointing outside workspace rejected.",
+        };
+      }
+    } catch {
+      return {
+        status: "forbidden",
+        reason: "Unreadable symlink rejected.",
+      };
+    }
+  }
+
+  try {
+    await assertWorkspacePath(workspaceRootDir, safeRel || ".", true);
+  } catch (err) {
+    return {
+      status: "forbidden",
+      reason: err instanceof Error ? err.message : "Symlink escaped workspace",
+    };
+  }
+
+  const canonicalTarget = await fs.realpath(target);
+  const stat = await fs.stat(canonicalTarget);
+  if (stat.isDirectory()) {
+    return { status: "dir", absolutePath: canonicalTarget };
+  }
+  if (stat.isFile()) {
+    return { status: "file", absolutePath: canonicalTarget };
+  }
+  return { status: "not_found" };
+}
+
+async function proxyToLocalDevServer(input: {
+  req: IncomingMessage | Request;
+  res: ServerResponse | Response;
+  port: number;
+  subpathWithQuery: string;
+}): Promise<void> {
+  const { req, res, port, subpathWithQuery } = input;
+  const targetUrl = new URL(
+    subpathWithQuery.startsWith("/") ? subpathWithQuery : `/${subpathWithQuery}`,
+    `http://127.0.0.1:${port}`,
+  );
+
+  const forwardHeaders: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    const lower = k.toLowerCase();
+    if (
+      v === undefined ||
+      lower === "cookie" ||
+      lower === "authorization" ||
+      lower === "host" ||
+      lower === "connection" ||
+      lower === "accept-encoding"
+    ) {
+      continue;
+    }
+    forwardHeaders[k] = v;
+  }
+  forwardHeaders.host = `127.0.0.1:${port}`;
+  forwardHeaders["accept-encoding"] = "identity";
+
+  await new Promise<void>((resolve) => {
+    const upstreamReq = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method: req.method === "HEAD" ? "HEAD" : "GET",
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers: forwardHeaders,
+        timeout: 10_000,
+      },
+      (upstreamRes) => {
+        const statusCode = upstreamRes.statusCode ?? 200;
+        const contentType = String(upstreamRes.headers["content-type"] ?? "");
+        const isHtml = contentType.toLowerCase().includes("text/html");
+
+        for (const [k, v] of Object.entries(upstreamRes.headers)) {
+          const lower = k.toLowerCase();
+          if (
+            v === undefined ||
+            lower === "set-cookie" ||
+            lower === "content-security-policy" ||
+            lower === "content-security-policy-report-only" ||
+            lower === "x-frame-options" ||
+            lower === "x-content-type-options" ||
+            lower === "cache-control" ||
+            lower === "content-length" ||
+            lower === "transfer-encoding" ||
+            lower === "connection"
+          ) {
+            continue;
+          }
+          res.setHeader(k, v);
+        }
+        applyPreviewSecurityHeaders(res);
+
+        if (isHtml && req.method !== "HEAD") {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          upstreamRes.on("data", (chunk: Buffer) => {
+            total += chunk.length;
+            if (total <= 5 * 1024 * 1024) {
+              chunks.push(chunk);
+            }
+          });
+          upstreamRes.on("end", () => {
+            const html = Buffer.concat(chunks).toString("utf8");
+            const bridged = injectPreviewConsoleBridge(html);
+            const buf = Buffer.from(bridged, "utf8");
+            res.setHeader("Content-Type", contentType || "text/html; charset=utf-8");
+            res.setHeader("Content-Length", String(buf.byteLength));
+            res.statusCode = statusCode;
+            res.end(buf);
+            resolve();
+          });
+          upstreamRes.on("error", () => {
+            if (!res.headersSent) {
+              res.statusCode = 502;
+              applyPreviewSecurityHeaders(res);
+              res.setHeader("Content-Type", "text/html; charset=utf-8");
+            }
+            res.end("Bad Gateway from local preview dev server.");
+            resolve();
+          });
+          return;
+        }
+
+        const rawLen = upstreamRes.headers["content-length"];
+        if (rawLen) res.setHeader("Content-Length", rawLen);
+        res.statusCode = statusCode;
+        if (req.method === "HEAD") {
+          upstreamRes.resume();
+          res.end();
+          resolve();
+          return;
+        }
+        upstreamRes.pipe(res);
+        upstreamRes.on("end", resolve);
+        upstreamRes.on("error", () => resolve());
+      },
+    );
+
+    upstreamReq.on("timeout", () => {
+      upstreamReq.destroy(new Error("Dev server proxy timeout"));
+    });
+
+    upstreamReq.on("error", () => {
+      if (!res.headersSent) {
+        res.statusCode = 502;
+        applyPreviewSecurityHeaders(res);
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.end(
+          injectPreviewConsoleBridge(
+            `<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;padding:24px;"><h2>Dev server unreachable</h2><p>Waiting for local dev server on 127.0.0.1:${port}…</p></body></html>`,
+          ),
+        );
+      }
+      resolve();
+    });
+
+    upstreamReq.end();
+  });
+}
+
+export async function serveErenPreviewRequest(input: {
+  token: string;
+  rawSubpath: string;
+  baseTokenPrefix: string;
+  req: IncomingMessage | Request;
+  res: ServerResponse | Response;
+  workspaceRootOverride?: string;
+}): Promise<void> {
+  const { token, rawSubpath, baseTokenPrefix, req, res, workspaceRootOverride } = input;
+  applyPreviewSecurityHeaders(res);
+
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.statusCode = 405;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.end("Preview server is read-only (GET/HEAD only).");
+    return;
+  }
+
+  const verified = verifyErenPreviewToken(token);
+  if (!verified.valid) {
+    res.statusCode = 403;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end(
+      injectPreviewConsoleBridge(
+        `<!doctype html><html><body style="background:#09090b;color:#fca5a5;font-family:system-ui,sans-serif;padding:24px;"><h2>Preview token ${escapeHtml(verified.reason)}</h2><p>Refresh the preview panel to request a new preview token.</p></body></html>`,
+      ),
+    );
+    return;
+  }
+
+  // Check if an active dev-server process is running for this project (4. DEV-SERVER PROJECTS).
+  const runningProc = getRunningProcessForProject(verified.projectId);
+  const queryIdx = rawSubpath.indexOf("?");
+  const pathnamePart = queryIdx >= 0 ? rawSubpath.slice(0, queryIdx) : rawSubpath;
+  const queryPart = queryIdx >= 0 ? rawSubpath.slice(queryIdx) : "";
+
+  if (
+    runningProc &&
+    runningProc.running &&
+    runningProc.port > 0 &&
+    runningProc.ownerId === verified.ownerId
+  ) {
+    // Still run traversal check on the pathname before proxying
+    try {
+      safePreviewRelativePath(pathnamePart || "/");
+    } catch {
+      res.statusCode = 403;
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.end("Unsafe path rejected.");
+      return;
+    }
+    await proxyToLocalDevServer({
+      req,
+      res,
+      port: runningProc.port,
+      subpathWithQuery: `${pathnamePart.startsWith("/") ? pathnamePart : `/${pathnamePart}`}${queryPart}`,
+    });
+    return;
+  }
+
+  let safeRel: string;
+  try {
+    safeRel = safePreviewRelativePath(pathnamePart);
+  } catch (err) {
+    res.statusCode = 403;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end(
+      injectPreviewConsoleBridge(
+        `<!doctype html><html><body style="background:#09090b;color:#fca5a5;font-family:system-ui,sans-serif;padding:24px;"><h2>Access denied</h2><p>${escapeHtml(err instanceof Error ? err.message : "Unsafe path")}</p></body></html>`,
+      ),
+    );
+    return;
+  }
+
+  const rootDir =
+    workspaceRootOverride ??
+    workspacePath(verified.ownerId, verified.projectId);
+  if (!fsSync.existsSync(rootDir)) {
+    try {
+      await ensureWorkspace(verified.ownerId, verified.projectId);
+    } catch {
+      // ignore if workspace doesn't exist yet
+    }
+  }
+
+  const resolved = await resolveSafeFileOrDir(rootDir, safeRel);
+  if (resolved.status === "forbidden") {
+    res.statusCode = 403;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end(
+      injectPreviewConsoleBridge(
+        `<!doctype html><html><body style="background:#09090b;color:#fca5a5;font-family:system-ui,sans-serif;padding:24px;"><h2>Forbidden</h2><p>${escapeHtml(resolved.reason || "Blocked path")}</p></body></html>`,
+      ),
+    );
+    return;
+  }
+
+  if (resolved.status === "not_found" || !resolved.absolutePath) {
+    res.statusCode = 404;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end(renderFriendly404Html(safeRel || "/", baseTokenPrefix));
+    return;
+  }
+
+  if (resolved.status === "dir") {
+    for (const candidate of ["index.html", "index.htm"]) {
+      const candidateRel = safeRel ? `${safeRel}/${candidate}` : candidate;
+      const indexRes = await resolveSafeFileOrDir(rootDir, candidateRel);
+      if (indexRes.status === "file" && indexRes.absolutePath) {
+        await sendStaticFile({
+          res,
+          req,
+          absolutePath: indexRes.absolutePath,
+        });
+        return;
+      }
+    }
+
+    const entriesRaw = await fs.readdir(resolved.absolutePath, {
+      withFileTypes: true,
+    });
+    const visible: Array<{ name: string; isDir: boolean; size?: number }> = [];
+    for (const entry of entriesRaw.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink()) continue;
+      const candidateRel = safeRel ? `${safeRel}/${entry.name}` : entry.name;
+      if (
+        BLOCKED_PREVIEW_SEGMENTS.test(candidateRel) ||
+        PROTECTED_AUTH_FILE.test(candidateRel)
+      ) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        visible.push({ name: entry.name, isDir: true });
+      } else if (entry.isFile()) {
+        const st = await fs.stat(path.join(resolved.absolutePath, entry.name));
+        visible.push({ name: entry.name, isDir: false, size: st.size });
+      }
+    }
+    const indexHtml = renderDirectoryIndexHtml(safeRel, visible, baseTokenPrefix);
+    const buf = Buffer.from(indexHtml, "utf8");
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Content-Length", String(buf.byteLength));
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    res.end(buf);
+    return;
+  }
+
+  await sendStaticFile({
+    res,
+    req,
+    absolutePath: resolved.absolutePath,
+  });
+}
+
+async function sendStaticFile(input: {
+  res: ServerResponse | Response;
+  req: IncomingMessage | Request;
+  absolutePath: string;
+}): Promise<void> {
+  const { res, req, absolutePath } = input;
+  const stat = await fs.stat(absolutePath);
+  if (stat.size > EREN_PREVIEW_MAX_FILE_BYTES) {
+    res.statusCode = 413;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.end("Preview file exceeds 20 MB limit.");
+    return;
+  }
+
+  const mime = getMimeTypeForPath(absolutePath);
+  const isHtml =
+    mime.startsWith("text/html") ||
+    path.extname(absolutePath).toLowerCase() === ".html" ||
+    path.extname(absolutePath).toLowerCase() === ".htm";
+
+  if (isHtml) {
+    const rawHtml = await fs.readFile(absolutePath, "utf8");
+    const bridgedHtml = injectPreviewConsoleBridge(rawHtml);
+    const buf = Buffer.from(bridgedHtml, "utf8");
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Content-Length", String(buf.byteLength));
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    res.end(buf);
+    return;
+  }
+
+  res.statusCode = 200;
+  res.setHeader("Content-Type", mime);
+  res.setHeader("Content-Length", String(stat.size));
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const stream = fsSync.createReadStream(absolutePath);
+    const done = () => resolve();
+    res.once("finish", done);
+    res.once("close", done);
+    stream.once("error", () => {
+      if (!res.headersSent) {
+        res.statusCode = 500;
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+      resolve();
+    });
+    stream.pipe(res);
+  });
+}
+
+/**
+ * Reusable standalone HTTP handler for `/api/eren/preview/<token>/*`.
+ * Also used by 5A agent preview_check / preview_screenshot tools so they exercise
+ * the exact same preview server, headers, and console bridge.
+ */
+export function createErenPreviewHttpHandler(options?: {
+  workspaceRootOverride?: string;
+}): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  return async (req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    const prefixMatch = /^\/api\/eren\/preview\/([^/]+)(\/.*)?$/.exec(
+      parsed.pathname,
+    );
+    if (!prefixMatch) {
+      applyPreviewSecurityHeaders(res);
+      res.statusCode = 404;
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.end("Not found");
+      return;
+    }
+    const token = decodeURIComponent(prefixMatch[1]!);
+    const rest = prefixMatch[2];
+    if (rest === undefined) {
+      applyPreviewSecurityHeaders(res);
+      res.statusCode = 302;
+      res.setHeader(
+        "Location",
+        `/api/eren/preview/${encodeURIComponent(token)}/${parsed.search}`,
+      );
+      res.end();
+      return;
+    }
+    await serveErenPreviewRequest({
+      token,
+      rawSubpath: `${rest}${parsed.search}`,
+      baseTokenPrefix: `/api/eren/preview/${encodeURIComponent(token)}`,
+      req,
+      res,
+      workspaceRootOverride: options?.workspaceRootOverride,
+    });
+  };
+}
+
+// ============================================================================
+// Live Reload Debounced Watcher + Event Hub
+// ============================================================================
+
+export type ErenPreviewSseEvent =
+  | {
+      type: "file_changed";
+      projectId: string;
+      paths: string[];
+      timestamp: string;
+    }
+  | {
+      type: "process_status";
+      projectId: string;
+      name: string;
+      running: boolean;
+      port: number;
+      timestamp: string;
+    }
+  | {
+      type: "process_log";
+      projectId: string;
+      name: string;
+      line: string;
+      timestamp: string;
+    };
+
+type PreviewChannel = {
+  ownerId: string;
+  projectId: string;
+  listeners: Set<(ev: ErenPreviewSseEvent) => void>;
+  watcher: fsSync.FSWatcher | null;
+  unsubscribeProc: (() => void) | null;
+  debounceTimer: NodeJS.Timeout | null;
+  pendingPaths: Set<string>;
+};
+
+const previewChannels = new Map<string, PreviewChannel>();
+
+function previewChannelKey(ownerId: string, projectId: string): string {
+  return `${ownerId}::${projectId}`;
+}
+
+function flushDebouncedPreviewReload(channel: PreviewChannel): void {
+  if (channel.debounceTimer) {
+    clearTimeout(channel.debounceTimer);
+    channel.debounceTimer = null;
+  }
+  if (channel.pendingPaths.size === 0) return;
+  const paths = Array.from(channel.pendingPaths);
+  channel.pendingPaths.clear();
+  const ev: ErenPreviewSseEvent = {
+    type: "file_changed",
+    projectId: channel.projectId,
+    paths,
+    timestamp: new Date().toISOString(),
+  };
+  for (const listener of channel.listeners) {
+    try {
+      listener(ev);
+    } catch {
+      // ignore subscriber failure
+    }
+  }
+}
+
+function scheduleDebouncedPreviewReload(
+  channel: PreviewChannel,
+  changedPath: string,
+  debounceMs = EREN_PREVIEW_WATCH_DEBOUNCE_MS,
+): void {
+  if (
+    !changedPath ||
+    changedPath.includes(".cosmic-") && changedPath.endsWith(".tmp") ||
+    BLOCKED_PREVIEW_SEGMENTS.test(changedPath.replaceAll("\\", "/"))
+  ) {
+    return;
+  }
+  channel.pendingPaths.add(changedPath.replaceAll("\\", "/"));
+  if (channel.debounceTimer) {
+    clearTimeout(channel.debounceTimer);
+  }
+  channel.debounceTimer = setTimeout(() => {
+    flushDebouncedPreviewReload(channel);
+  }, debounceMs);
+  channel.debounceTimer.unref?.();
+}
+
+export function notifyErenPreviewFileChanged(
+  ownerId: string,
+  projectId: string,
+  filePath = "",
+  debounceMs = EREN_PREVIEW_WATCH_DEBOUNCE_MS,
+): void {
+  const channel = previewChannels.get(previewChannelKey(ownerId, projectId));
+  if (!channel) return;
+  scheduleDebouncedPreviewReload(
+    channel,
+    filePath || "index.html",
+    debounceMs,
+  );
+}
+
+export async function subscribeErenPreviewEvents(input: {
+  ownerId: string;
+  projectId: string;
+  debounceMs?: number;
+  workspaceRootOverride?: string;
+  onEvent: (ev: ErenPreviewSseEvent) => void;
+}): Promise<() => void> {
+  const {
+    ownerId,
+    projectId,
+    debounceMs = EREN_PREVIEW_WATCH_DEBOUNCE_MS,
+    workspaceRootOverride,
+    onEvent,
+  } = input;
+  const key = previewChannelKey(ownerId, projectId);
+  let channel = previewChannels.get(key);
+  if (!channel) {
+    const dir = workspaceRootOverride ?? (await ensureWorkspace(ownerId, projectId));
+    channel = {
+      ownerId,
+      projectId,
+      listeners: new Set(),
+      watcher: null,
+      unsubscribeProc: null,
+      debounceTimer: null,
+      pendingPaths: new Set(),
+    };
+    const capturedChannel = channel;
+    try {
+      capturedChannel.watcher = fsSync.watch(
+        dir,
+        { recursive: true },
+        (_eventType, filename) => {
+          const rel = filename ? String(filename) : "";
+          if (!rel) return;
+          scheduleDebouncedPreviewReload(capturedChannel, rel, debounceMs);
+        },
+      );
+      capturedChannel.watcher.on("error", () => {
+        // Ignore transient watch errors on deleted subdirs
+      });
+    } catch {
+      try {
+        capturedChannel.watcher = fsSync.watch(dir, (_eventType, filename) => {
+          const rel = filename ? String(filename) : "index.html";
+          scheduleDebouncedPreviewReload(capturedChannel, rel, debounceMs);
+        });
+      } catch {
+        capturedChannel.watcher = null;
+      }
+    }
+
+    capturedChannel.unsubscribeProc = subscribeProcessUpdates(
+      projectId,
+      (procEv) => {
+        const now = new Date().toISOString();
+        let sseEv: ErenPreviewSseEvent;
+        if (procEv.type === "log") {
+          sseEv = {
+            type: "process_log",
+            projectId,
+            name: procEv.name,
+            line: procEv.line,
+            timestamp: now,
+          };
+        } else {
+          sseEv = {
+            type: "process_status",
+            projectId,
+            name: procEv.name,
+            running: procEv.type === "started",
+            port: procEv.type === "started" ? procEv.port : 0,
+            timestamp: now,
+          };
+        }
+        for (const listener of capturedChannel.listeners) {
+          try {
+            listener(sseEv);
+          } catch {
+            // ignore
+          }
+        }
+      },
+    );
+    previewChannels.set(key, capturedChannel);
+  }
+
+  channel.listeners.add(onEvent);
+
+  return () => {
+    const current = previewChannels.get(key);
+    if (!current) return;
+    current.listeners.delete(onEvent);
+    if (current.listeners.size === 0) {
+      if (current.debounceTimer) clearTimeout(current.debounceTimer);
+      current.watcher?.close();
+      current.unsubscribeProc?.();
+      previewChannels.delete(key);
+    }
+  };
+}
+
+// ============================================================================
+// Project Preview Info + Safe Read-Only Tree
+// ============================================================================
+
+export interface ErenPreviewFileNode {
+  path: string;
+  name: string;
+  type: "file" | "directory";
+  size?: number;
+  modifiedAt?: string;
+}
+
+export interface ErenPreviewProjectInfo {
+  projectId: string;
+  entryFiles: string[];
+  defaultEntryPath: string;
+  hasDevScript: boolean;
+  devScriptName: "dev" | "start" | null;
+  devScriptCommand: string | null;
+  terminalMode: "shell" | "checks";
+  devServer: {
+    running: boolean;
+    name?: string;
+    port?: number;
+    logs: string[];
+  };
+}
+
+export async function listPreviewWorkspaceTree(
+  ownerId: string,
+  projectId: string,
+  maxEntries = 1000,
+): Promise<ErenPreviewFileNode[]> {
+  const rootDir = await ensureWorkspace(ownerId, projectId);
+  const out: ErenPreviewFileNode[] = [];
+
+  const walk = async (absDir: string, relDir: string): Promise<void> => {
+    if (out.length >= maxEntries) return;
+    let entries: fsSync.Dirent[];
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const sorted = entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const entry of sorted) {
+      if (out.length >= maxEntries) break;
+      if (entry.isSymbolicLink()) continue;
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (
+        BLOCKED_PREVIEW_SEGMENTS.test(rel) ||
+        PROTECTED_AUTH_FILE.test(rel)
+      ) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        out.push({ path: rel, name: entry.name, type: "directory" });
+        await walk(path.join(absDir, entry.name), rel);
+      } else if (entry.isFile()) {
+        try {
+          const st = await fs.stat(path.join(absDir, entry.name));
+          out.push({
+            path: rel,
+            name: entry.name,
+            type: "file",
+            size: st.size,
+            modifiedAt: st.mtime.toISOString(),
+          });
+        } catch {
+          // skip disappearing file
+        }
+      }
+    }
+  };
+
+  await walk(rootDir, "");
+  return out;
+}
+
+export async function readPreviewWorkspaceFileText(
+  ownerId: string,
+  projectId: string,
+  rawPath: string,
+): Promise<{ path: string; content: string; size: number; isBinary: boolean }> {
+  const rootDir = await ensureWorkspace(ownerId, projectId);
+  const safeRel = safePreviewRelativePath(rawPath);
+  if (!safeRel) {
+    throw new Error("A file path is required.");
+  }
+  const resolved = await resolveSafeFileOrDir(rootDir, safeRel);
+  if (resolved.status !== "file" || !resolved.absolutePath) {
+    throw new Error("File not found or not readable.");
+  }
+  const st = await fs.stat(resolved.absolutePath);
+  if (st.size > 500_000) {
+    return {
+      path: safeRel,
+      content: `/* File is ${Math.round(st.size / 1024)} KB — too large to display inline. */`,
+      size: st.size,
+      isBinary: true,
+    };
+  }
+  const buf = await fs.readFile(resolved.absolutePath);
+  if (buf.includes(0)) {
+    return {
+      path: safeRel,
+      content: `/* Binary asset (${safeRel}, ${st.size} bytes). */`,
+      size: st.size,
+      isBinary: true,
+    };
+  }
+  return {
+    path: safeRel,
+    content: buf.toString("utf8"),
+    size: st.size,
+    isBinary: false,
+  };
+}
+
+export async function getErenPreviewProjectInfo(
+  ownerId: string,
+  projectId: string,
+): Promise<ErenPreviewProjectInfo> {
+  const rootDir = await ensureWorkspace(ownerId, projectId);
+  const tree = await listPreviewWorkspaceTree(ownerId, projectId, 500);
+  const filePaths = tree.filter((n) => n.type === "file").map((n) => n.path);
+
+  const htmlFiles = filePaths.filter((p) => /\.html?$/i.test(p));
+  const preferredOrder = [
+    "index.html",
+    "index.htm",
+    "public/index.html",
+    "dist/index.html",
+  ];
+  const entryFiles = [
+    ...preferredOrder.filter((p) => htmlFiles.includes(p)),
+    ...htmlFiles.filter((p) => !preferredOrder.includes(p)),
+  ];
+
+  let hasDevScript = false;
+  let devScriptName: "dev" | "start" | null = null;
+  let devScriptCommand: string | null = null;
+
+  const pkgPath = path.join(rootDir, "package.json");
+  if (fsSync.existsSync(pkgPath)) {
+    try {
+      const raw = await fs.readFile(pkgPath, "utf8");
+      const pkg = JSON.parse(raw) as {
+        scripts?: Record<string, string>;
+      };
+      const devCmd = pkg?.scripts?.dev;
+      const startCmd = pkg?.scripts?.start;
+      if (typeof devCmd === "string" && devCmd.trim()) {
+        hasDevScript = true;
+        devScriptName = "dev";
+        devScriptCommand = devCmd.trim();
+      } else if (typeof startCmd === "string" && startCmd.trim()) {
+        hasDevScript = true;
+        devScriptName = "start";
+        devScriptCommand = startCmd.trim();
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+
+  const runningProc = getRunningProcessForProject(projectId);
+  const devServer =
+    runningProc && runningProc.running
+      ? {
+          running: true,
+          name: runningProc.name,
+          port: runningProc.port,
+          logs: runningProc.logs.slice(-200),
+        }
+      : {
+          running: false,
+          logs: runningProc?.logs.slice(-200) ?? [],
+        };
+
+  return {
+    projectId,
+    entryFiles,
+    defaultEntryPath: entryFiles[0] ?? "",
+    hasDevScript,
+    devScriptName,
+    devScriptCommand,
+    terminalMode: isShellTerminalMode() ? "shell" : "checks",
+    devServer,
+  };
+}
+
+export async function issuePreviewTokenForUser(
+  userId: string,
+  projectId: string,
+): Promise<{
+  token: string;
+  expiresAt: number;
+  previewBaseUrl: string;
+  info: ErenPreviewProjectInfo;
+}> {
+  const access = await resolveWorkspaceAccess(userId, projectId);
+  if (!access || !canReadWorkspace(access.role)) {
+    throw new Error("Workspace access denied for preview.");
+  }
+  const { token, expiresAt } = createErenPreviewToken({
+    ownerId: access.ownerId,
+    projectId: access.projectId,
+  });
+  const info = await getErenPreviewProjectInfo(
+    access.ownerId,
+    access.projectId,
+  );
+  return {
+    token,
+    expiresAt,
+    previewBaseUrl: `/api/eren/preview/${encodeURIComponent(token)}/`,
+    info,
+  };
+}

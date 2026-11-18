@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Open-World PBR Asset Manifest & Third-Party Licenses",
+  "generated": "2026-10-14",
+  "assets": [
+    {
+      "id": "leafy_grass",
+      "name": "Leafy Grass (Natural Grass & Meadow)",
+      "category": "terrain",
+      "source": "Poly Haven",
+      "sourceUrl": "https://polyhaven.com/a/leafy_grass",
+      "license": "CC0 1.0 Universal (Public Domain)",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "author": "Rob Tuytel",
+      "maps": {
+        "albedo": "/assets/textures/terrain/grass_diff.jpg",
+        "normal": "/assets/textures/terrain/grass_nor.jpg",
+        "roughness": "/assets/textures/terrain/grass_rough.jpg"
+      },
+      "resolution": "1024x1024",
+      "colorSpace": {
+        "albedo": "sRGB",
+        "normal": "Linear (NoColorSpace)",
+        "roughness": "Linear (NoColorSpace)"
+      }
+    },
+    {
+      "id": "aerial_beach_01",
+      "name": "Aerial Beach 01 (Dry Sand & Shoreline)",
+      "category": "terrain",
+      "source": "Poly Haven",
+      "sourceUrl": "https://polyhaven.com/a/aerial_beach_01",
+      "license": "CC0 1.0 Universal (Public Domain)",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "author": "Rob Tuytel",
+      "maps": {
+        "albedo": "/assets/textures/terrain/sand_diff.jpg",
+        "normal": "/assets/textures/terrain/sand_nor.jpg",
+        "roughness": "/assets/textures/terrain/sand_rough.jpg"
+      },
+      "resolution": "1024x1024",
+      "colorSpace": {
+        "albedo": "sRGB",
+        "normal": "Linear (NoColorSpace)",
+        "roughness": "Linear (NoColorSpace)"
+      }
+    },
+    {
+      "id": "forrest_ground_01",
+      "name": "Forest Ground 01 (Forest Soil & Leaf Litter)",
+      "category": "terrain",
+      "source": "Poly Haven",
+      "sourceUrl": "https://polyhaven.com/a/forrest_ground_01",
+      "license": "CC0 1.0 Universal (Public Domain)",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "author": "Rob Tuytel",
+      "maps": {
+        "albedo": "/assets/textures/terrain/soil_diff.jpg",
+        "normal": "/assets/textures/terrain/soil_nor.jpg",
+        "roughness": "/assets/textures/terrain/soil_rough.jpg"
+      },
+      "resolution": "1024x1024",
+      "colorSpace": {
+        "albedo": "sRGB",
+        "normal": "Linear (NoColorSpace)",
+        "roughness": "Linear (NoColorSpace)"
+      }
+    },
+    {
+      "id": "aerial_rocks_02",
+      "name": "Aerial Rocks 02 (Rocky Cliffs & Scree)",
+      "category": "terrain",
+      "source": "Poly Haven",
+      "sourceUrl": "https://polyhaven.com/a/aerial_rocks_02",
+      "license": "CC0 1.0 Universal (Public Domain)",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "author": "Rob Tuytel",
+      "maps": {
+        "albedo": "/assets/textures/terrain/rock_diff.jpg",
+        "normal": "/assets/textures/terrain/rock_nor.jpg",
+        "roughness": "/assets/textures/terrain/rock_rough.jpg"
+      },
+      "resolution": "1024x1024",
+      "colorSpace": {
+        "albedo": "sRGB",
+        "normal": "Linear (NoColorSpace)",
+        "roughness": "Linear (NoColorSpace)"
+      }
+    },
+    {
+      "id": "snow_02",
+      "name": "Snow 02 (Alpine Snow & Frost Ground)",
+      "category": "terrain",
+      "source": "Poly Haven",
+      "sourceUrl": "https://polyhaven.com/a/snow_02",
+      "license": "CC0 1.0 Universal (Public Domain)",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "author": "Rob Tuytel",
+      "maps": {
+        "albedo": "/assets/textures/terrain/snow_diff.jpg",
+        "normal": "/assets/textures/terrain/snow_nor.jpg",
+        "roughness": "/assets/textures/terrain/snow_rough.jpg"
+      },
+      "resolution": "1024x1024",
+      "colorSpace": {
+        "albedo": "sRGB",
+        "normal": "Linear (NoColorSpace)",
+        "roughness": "Linear (NoColorSpace)"
+      }
+    },
+    {
+      "id": "waternormals",
+      "name": "Three.js Water Normals Map",
+      "category": "water",
+      "source": "three.js official examples",
+      "sourceUrl": "https://github.com/mrdoob/three.js/blob/master/examples/textures/waternormals.jpg",
+      "license": "MIT License",
+      "licenseUrl": "https://github.com/mrdoob/three.js/blob/master/LICENSE",
+      "author": "mrdoob and three.js contributors",
+      "maps": {
+        "normal": "/assets/textures/water/waternormals.jpg"
+      },
+      "resolution": "512x512",
+      "colorSpace": {
+        "normal": "Linear (NoColorSpace)"
+      }
+    }
+  ]
+}

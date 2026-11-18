@@ -8,48 +8,7 @@ import {
   useState,
 } from 'react';
 import type { RepositoryEntry, RepositoryFile, RepositoryRef } from '@workspace/api-client-react';
-import {
-  AlertTriangle,
-  Aperture,
-  ArrowLeft,
-  Braces,
-  Bug,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  CircleAlert,
-  CircleOff,
-  Code2,
-  Columns2,
-  Command,
-  Copy,
-  Cpu,
-  Diff,
-  File,
-  FileCode2,
-  FileJson,
-  FilePlus,
-  FileText,
-  FileType2,
-  FolderGit2,
-  FolderOpen,
-  FolderPlus,
-  Github,
-  HardDrive,
-  LoaderCircle,
-  Package,
-  Pencil,
-  RefreshCw,
-  Replace,
-  Save,
-  Search,
-  ShieldCheck,
-  Sparkles,
-  Terminal,
-  Trash2,
-  Wand2,
-  X,
-} from 'lucide-react';
+import { AnimatedIcon, AppIcon } from '../icons';
 import FileCodeEditor from '../components/file-code-editor';
 import {
   type ActivityView,
@@ -178,17 +137,17 @@ function fileKind(path: string) {
 }
 
 function entryIcon(entry: ExplorerEntry, _open = false) {
-  if (entry.type === 'directory') return <FolderOpen size={15} />;
+  if (entry.type === 'directory') return <AppIcon name="chrome.folderOpen" size={15} />;
   const kind = fileKind(entry.path);
   return <FileIconForKind kind={kind} />;
 }
 
 function FileIconForKind({ kind }: { kind: string }) {
-  if (kind === 'json') return <FileJson size={15} />;
-  if (kind === 'typescript' || kind === 'javascript') return <FileCode2 size={15} />;
-  if (kind === 'markdown' || kind === 'yaml') return <FileType2 size={15} />;
-  if (kind === 'css' || kind === 'html') return <Braces size={15} />;
-  return <File size={15} />;
+  if (kind === 'json') return <AppIcon name="chrome.fileJson" size={15} />;
+  if (kind === 'typescript' || kind === 'javascript') return <AppIcon name="chrome.fileCode" size={15} />;
+  if (kind === 'markdown' || kind === 'yaml') return <AppIcon name="chrome.fileType" size={15} />;
+  if (kind === 'css' || kind === 'html') return <AppIcon name="chrome.braces" size={15} />;
+  return <AppIcon name="chrome.file" size={15} />;
 }
 
 export default function FileExplorerPage({
@@ -298,10 +257,20 @@ export default function FileExplorerPage({
     setOutputLogs((prev) => [...prev.slice(-80), `[${ts}] ${msg}`]);
   }, []);
 
+  const [initialUrlParams] = useState(() => {
+    if (typeof window === 'undefined') return { path: '', readonly: false };
+    const params = new URLSearchParams(window.location.search);
+    const p = params.get('path')?.trim() ?? '';
+    const ro = params.get('readonly') === '1' || params.get('readonly') === 'true';
+    return { path: p, readonly: ro };
+  });
+  const initialPathOpenedRef = useRef(false);
+
   const entries = source === 'workspace' ? workspaceEntries : githubEntries;
   const githubAvailable = githubStatus?.connected === true;
   const isGithubReadOnly = source === 'github';
-  const isDirty = Boolean(selectedFile && !isGithubReadOnly && draft !== selectedFile.content);
+  const isReadOnly = isGithubReadOnly || initialUrlParams.readonly;
+  const isDirty = Boolean(selectedFile && !isReadOnly && draft !== selectedFile.content);
 
   // Keep openTabs draft synchronized with current editor draft
   useEffect(() => {
@@ -405,6 +374,21 @@ export default function FileExplorerPage({
     void loadDirectory('', source, true);
     if (source === 'workspace') {
       void syncWorkspaceSnapshot();
+      if (!initialPathOpenedRef.current && initialUrlParams.path) {
+        initialPathOpenedRef.current = true;
+        const segments = initialUrlParams.path.split('/').filter(Boolean);
+        const dirsToExpand: string[] = [];
+        for (let i = 1; i < segments.length; i += 1) {
+          dirsToExpand.push(segments.slice(0, i).join('/'));
+        }
+        if (dirsToExpand.length > 0) {
+          setExpanded(dirsToExpand);
+          for (const dir of dirsToExpand) {
+            void loadDirectory(dir, 'workspace', false);
+          }
+        }
+        void openFileByPath(initialUrlParams.path, 'workspace');
+      }
     }
   }, [source]);
 
@@ -535,7 +519,7 @@ export default function FileExplorerPage({
 
   const saveFile = async (event?: FormEvent) => {
     if (event) event.preventDefault();
-    if (!selectedPath || !isDirty) return;
+    if (!selectedPath || !isDirty || isReadOnly) return;
     setSaving(true);
     setError('');
     try {
@@ -659,7 +643,7 @@ export default function FileExplorerPage({
 
   // Format current buffer
   const formatActiveDocument = () => {
-    if (!selectedFile || isGithubReadOnly) return;
+    if (!selectedFile || isReadOnly) return;
     const kind = fileKind(selectedFile.path);
     if (kind === 'json') {
       try {
@@ -681,7 +665,7 @@ export default function FileExplorerPage({
 
   // Find & Replace in current buffer
   const handleReplaceAllInBuffer = () => {
-    if (!findText || isGithubReadOnly) return;
+    if (!findText || isReadOnly) return;
     const next = draft.split(findText).join(replaceText);
     setDraft(next);
     setNotice(`Replaced occurrences of "${findText}"`);
@@ -1260,9 +1244,9 @@ export default function FileExplorerPage({
         >
           {entry.type === 'directory' ? (
             open ? (
-              <ChevronDown size={13} />
+              <AppIcon name="chrome.expand" size={13} />
             ) : (
-              <ChevronRight size={13} />
+              <AppIcon name="chrome.chevronRight" size={13} />
             )
           ) : (
             <span className="file-tree-spacer" />
@@ -1294,16 +1278,16 @@ export default function FileExplorerPage({
       <header className="file-explorer-header">
         <div className="file-explorer-brand">
           <Link href="/" className="file-explorer-back" aria-label="Back to workspace">
-            <ArrowLeft size={15} /> Workspace
+            <AppIcon name="chrome.back" size={15} /> Workspace
           </Link>
           <span className="file-explorer-divider" />
           <div className="file-explorer-title">
             <div className="file-explorer-mark">
-              <Aperture size={17} />
+              <AppIcon name="chrome.aperture" size={17} />
             </div>
             <div>
               <span className="repo-kicker">
-                <Code2 size={11} /> PIX STUDIO IDE • FULL FILE CONTROL
+                <AppIcon name="chrome.code" size={11} /> PIX STUDIO IDE • FULL FILE CONTROL
               </span>
               <h1>File Explorer</h1>
             </div>
@@ -1317,7 +1301,7 @@ export default function FileExplorerPage({
               onClick={() => setActiveView('explorer')}
               data-testid="button-pix-view-explorer"
             >
-              <FolderOpen size={13} /> Explorer
+              <AppIcon name="chrome.folderOpen" size={13} /> Explorer
             </button>
             <button
               type="button"
@@ -1325,7 +1309,7 @@ export default function FileExplorerPage({
               onClick={() => setActiveView('search')}
               data-testid="button-pix-view-search"
             >
-              <Search size={13} /> Search
+              <AppIcon name="chrome.search" size={13} /> Search
             </button>
             <button
               type="button"
@@ -1333,7 +1317,7 @@ export default function FileExplorerPage({
               onClick={() => setActiveView('git')}
               data-testid="button-pix-view-git"
             >
-              <FolderGit2 size={13} /> Source Control
+              <AppIcon name="chrome.folderGit" size={13} /> Source Control
             </button>
             <button
               type="button"
@@ -1341,7 +1325,7 @@ export default function FileExplorerPage({
               onClick={() => setActiveView('debug')}
               data-testid="button-pix-view-debug"
             >
-              <Bug size={13} /> Run & Debug
+              <AppIcon name="chrome.bug" size={13} /> Run & Debug
             </button>
             <button
               type="button"
@@ -1349,7 +1333,7 @@ export default function FileExplorerPage({
               onClick={() => setActiveView('extensions')}
               data-testid="button-pix-view-extensions"
             >
-              <Package size={13} /> Open VSX
+              <AppIcon name="chrome.package" size={13} /> Open VSX
             </button>
             <button
               type="button"
@@ -1357,7 +1341,7 @@ export default function FileExplorerPage({
               onClick={() => setActiveView('runtime')}
               data-testid="button-pix-view-runtime"
             >
-              <Cpu size={13} /> Runtime
+              <AppIcon name="chrome.cpu" size={13} /> Runtime
             </button>
             <button
               type="button"
@@ -1365,7 +1349,7 @@ export default function FileExplorerPage({
               onClick={() => setShowBottomDock((prev) => !prev)}
               data-testid="button-pix-toggle-terminal"
             >
-              <Terminal size={13} /> Terminal
+              <AppIcon name="chrome.terminal" size={13} /> Terminal
             </button>
             <button
               type="button"
@@ -1374,7 +1358,7 @@ export default function FileExplorerPage({
               data-testid="button-pix-command-palette"
               aria-label="Open Command Palette"
             >
-              <Command size={13} /> Palette
+              <AppIcon name="chrome.command" size={13} /> Palette
             </button>
             <button
               type="button"
@@ -1389,15 +1373,15 @@ export default function FileExplorerPage({
               disabled={codeServerBusy}
               data-testid="button-pix-launch-vscode"
             >
-              {codeServerBusy ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}
+              {codeServerBusy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={13} /> : <AppIcon name="chrome.sparkles" size={13} />}
               {embedCodeServer ? 'Classic Editor' : 'VS Code Workbench'}
             </button>
           </div>
           <span className="file-explorer-scope">
-            <ShieldCheck size={13} /> Server-authorized workspace access
+            <AppIcon name="chrome.shield" size={13} /> Server-authorized workspace access
           </span>
           <Link href="/" className="file-explorer-close" aria-label="Close file explorer">
-            <X size={17} />
+            <AppIcon name="chrome.close" size={17} />
           </Link>
         </div>
       </header>
@@ -1472,7 +1456,7 @@ export default function FileExplorerPage({
                   disabled={loading}
                   aria-label="Refresh file tree"
                 >
-                  {loading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
+                  {loading ? <AnimatedIcon name="states.running" state="running" mode="loop" size={15} /> : <AppIcon name="chrome.refresh" size={15} />}
                 </button>
               </div>
               <div className="file-source-tabs" role="tablist" aria-label="File source">
@@ -1484,7 +1468,7 @@ export default function FileExplorerPage({
                   onClick={() => switchSource('workspace')}
                   data-testid="tab-file-source-workspace"
                 >
-                  <HardDrive size={14} />
+                  <AppIcon name="chrome.storage" size={14} />
                   <span>Workspace</span>
                   <small>editable</small>
                 </button>
@@ -1497,13 +1481,13 @@ export default function FileExplorerPage({
                   disabled={!githubAvailable}
                   data-testid="tab-file-source-github"
                 >
-                  <Github size={14} />
+                  <AppIcon name="chrome.github" size={14} />
                   <span>GitHub</span>
                   <small>{githubAvailable ? 'read-only' : 'not connected'}</small>
                 </button>
               </div>
               <label className="file-explorer-search">
-                <Search size={14} />
+                <AppIcon name="chrome.search" size={14} />
                 <input
                   value={filterQuery}
                   onChange={(event) => setFilterQuery(event.target.value)}
@@ -1516,7 +1500,7 @@ export default function FileExplorerPage({
                     onClick={() => setFilterQuery('')}
                     aria-label="Clear file search"
                   >
-                    <X size={13} />
+                    <AppIcon name="chrome.close" size={13} />
                   </button>
                 )}
               </label>
@@ -1534,7 +1518,7 @@ export default function FileExplorerPage({
                 </div>
                 {source === 'github' && !repository && (
                   <div className="file-explorer-callout">
-                    <CircleOff size={15} />
+                    <AppIcon name="states.cancelled" size={15} />
                     <span>
                       Connect a repository in the workspace Repository panel before browsing GitHub
                       files.
@@ -1543,7 +1527,7 @@ export default function FileExplorerPage({
                 )}
                 {source === 'github' && repository && (
                   <div className="file-explorer-readonly-note">
-                    <ShieldCheck size={13} /> Read-only — GitHub write is not supported here.
+                    <AppIcon name="chrome.shield" size={13} /> Read-only — GitHub write is not supported here.
                   </div>
                 )}
               </div>
@@ -1577,7 +1561,7 @@ export default function FileExplorerPage({
                   </>
                 ) : (
                   <div className="file-tree-empty">
-                    <FileText size={20} />
+                    <AppIcon name="chrome.fileText" size={20} />
                     {filterQuery ? (
                       <>
                         <strong>No matching files</strong>
@@ -1605,14 +1589,14 @@ export default function FileExplorerPage({
                     onClick={() => openDialog('new-file')}
                     data-testid="button-new-workspace-file"
                   >
-                    <FilePlus size={14} /> New file
+                    <AppIcon name="chrome.filePlus" size={14} /> New file
                   </button>
                   <button
                     type="button"
                     onClick={() => openDialog('new-folder')}
                     data-testid="button-new-workspace-folder"
                   >
-                    <FolderPlus size={14} /> Folder
+                    <AppIcon name="chrome.folderPlus" size={14} /> Folder
                   </button>
                 </div>
               )}
@@ -1630,7 +1614,7 @@ export default function FileExplorerPage({
                 <span className="source-dot" />
                 {source === 'workspace' ? 'Workspace' : 'GitHub'}
               </span>
-              <ChevronRight size={13} />
+              <AppIcon name="chrome.chevronRight" size={13} />
               <button
                 type="button"
                 onClick={() => {
@@ -1645,7 +1629,7 @@ export default function FileExplorerPage({
               </button>
               {breadcrumbs.map((crumb, index) => (
                 <span className="breadcrumb-segment" key={`${crumb}-${index}`}>
-                  <ChevronRight size={13} />
+                  <AppIcon name="chrome.chevronRight" size={13} />
                   <button
                     type="button"
                     className="breadcrumb-button"
@@ -1664,7 +1648,7 @@ export default function FileExplorerPage({
               ))}
             </div>
             <div className="file-editor-actions">
-              {selectedFile && source === 'workspace' && (
+              {selectedFile && source === 'workspace' && !isReadOnly && (
                 <>
                   <button
                     type="button"
@@ -1673,7 +1657,7 @@ export default function FileExplorerPage({
                     aria-label="Find and replace in file"
                     data-testid="button-pix-find-replace"
                   >
-                    <Replace size={14} /> Find
+                    <AppIcon name="chrome.replace" size={14} /> Find
                   </button>
                   <button
                     type="button"
@@ -1682,7 +1666,7 @@ export default function FileExplorerPage({
                     aria-label="Format document"
                     data-testid="button-pix-format"
                   >
-                    <Wand2 size={14} /> Format
+                    <AppIcon name="chrome.wand" size={14} /> Format
                   </button>
                   <button
                     type="button"
@@ -1691,7 +1675,7 @@ export default function FileExplorerPage({
                     aria-label="Compare changes with disk"
                     data-testid="button-pix-diff-toggle"
                   >
-                    <Diff size={14} /> Diff
+                    <AppIcon name="chrome.diff" size={14} /> Diff
                   </button>
                   <button
                     type="button"
@@ -1709,7 +1693,7 @@ export default function FileExplorerPage({
                     aria-label="Split editor right"
                     data-testid="button-pix-split-editor"
                   >
-                    <Columns2 size={14} /> Split
+                    <AppIcon name="chrome.columns" size={14} /> Split
                   </button>
                   <button
                     type="button"
@@ -1718,7 +1702,7 @@ export default function FileExplorerPage({
                     aria-label="Duplicate selected file"
                     data-testid="button-pix-duplicate-file"
                   >
-                    <Copy size={14} /> Duplicate
+                    <AppIcon name="chrome.copy" size={14} /> Duplicate
                   </button>
                   <button
                     type="button"
@@ -1726,7 +1710,7 @@ export default function FileExplorerPage({
                     onClick={() => openDialog('rename')}
                     aria-label="Rename selected file"
                   >
-                    <Pencil size={14} /> Rename
+                    <AppIcon name="chrome.edit" size={14} /> Rename
                   </button>
                   <button
                     type="button"
@@ -1734,13 +1718,13 @@ export default function FileExplorerPage({
                     onClick={() => openDialog('delete')}
                     aria-label="Delete selected file"
                   >
-                    <Trash2 size={14} /> Delete
+                    <AppIcon name="chrome.trash" size={14} /> Delete
                   </button>
                 </>
               )}
-              {selectedFile && source === 'github' && (
-                <span className="editor-readonly-label">
-                  <ShieldCheck size={13} /> Read-only
+              {selectedFile && isReadOnly && (
+                <span className="editor-readonly-label" data-testid="badge-file-readonly">
+                  <AppIcon name="chrome.shield" size={13} /> Read-only
                 </span>
               )}
             </div>
@@ -1748,23 +1732,23 @@ export default function FileExplorerPage({
 
           {error && (
             <div className="file-explorer-error" role="alert">
-              <CircleAlert size={15} />
+              <AppIcon name="states.error" size={15} />
               <span>{error}</span>
               <button type="button" onClick={() => setError('')} aria-label="Dismiss error">
-                <X size={14} />
+                <AppIcon name="chrome.close" size={14} />
               </button>
             </div>
           )}
           {notice && (
             <div className="file-explorer-notice" role="status">
-              <CheckCircle2 size={15} />
+              <AppIcon name="chrome.checkCircle" size={15} />
               <span>{notice}</span>
               <button
                 type="button"
                 onClick={() => setNotice('')}
                 aria-label="Dismiss success message"
               >
-                <X size={14} />
+                <AppIcon name="chrome.close" size={14} />
               </button>
             </div>
           )}
@@ -1775,7 +1759,7 @@ export default function FileExplorerPage({
               role="alert"
               data-testid="pix-conflict-banner"
             >
-              <AlertTriangle size={15} />
+              <AppIcon name="states.warning" size={15} />
               <span>
                 External or agent update detected on <strong>{conflictBanner.path}</strong> while
                 you have unsaved edits. Your buffer was not overwritten.
@@ -1820,7 +1804,7 @@ export default function FileExplorerPage({
 
           {showFindReplace && selectedFile && (
             <div className="pix-find-replace-bar" data-testid="pix-find-replace-bar">
-              <Search size={13} />
+              <AppIcon name="chrome.search" size={13} />
               <input
                 value={findText}
                 onChange={(e) => setFindText(e.target.value)}
@@ -1828,7 +1812,7 @@ export default function FileExplorerPage({
                 aria-label="Find in file"
                 data-testid="input-pix-find"
               />
-              {!isGithubReadOnly && (
+              {!isReadOnly && (
                 <>
                   <input
                     value={replaceText}
@@ -1853,7 +1837,7 @@ export default function FileExplorerPage({
                 onClick={() => setShowFindReplace(false)}
                 aria-label="Close find bar"
               >
-                <X size={13} />
+                <AppIcon name="chrome.close" size={13} />
               </button>
             </div>
           )}
@@ -1872,7 +1856,7 @@ export default function FileExplorerPage({
                     onClick={() => void handleRestartCodeServer()}
                     disabled={codeServerBusy}
                   >
-                    <RefreshCw size={12} /> Restart Runtime
+                    <AppIcon name="chrome.refresh" size={12} /> Restart Runtime
                   </button>
                   <button
                     type="button"
@@ -1894,7 +1878,7 @@ export default function FileExplorerPage({
             </div>
           ) : fileLoading ? (
             <div className="file-editor-loading">
-              <LoaderCircle className="spin" size={20} />
+              <AnimatedIcon name="states.running" state="running" mode="loop" size={20} />
               <strong>Opening file</strong>
               <span>Reading through the authorized file boundary…</span>
             </div>
@@ -1941,7 +1925,7 @@ export default function FileExplorerPage({
                           onClick={() => closeTab(tab.path, tab.source)}
                           aria-label={isTabActive ? 'Close selected file' : `Close ${tab.path}`}
                         >
-                          <X size={13} />
+                          <AppIcon name="chrome.close" size={13} />
                         </button>
                       </div>
                     );
@@ -1951,7 +1935,7 @@ export default function FileExplorerPage({
 
               {'truncated' in selectedFile && selectedFile.truncated && (
                 <div className="file-editor-warning">
-                  <CircleAlert size={14} /> This GitHub file is safely truncated for viewing.
+                  <AppIcon name="states.error" size={14} /> This GitHub file is safely truncated for viewing.
                 </div>
               )}
 
@@ -1990,7 +1974,7 @@ export default function FileExplorerPage({
                   key={`${source}:${selectedFile.path}`}
                   filePath={selectedFile.path}
                   value={draft}
-                  readOnly={isGithubReadOnly}
+                  readOnly={isReadOnly}
                   onChange={setDraft}
                   onCursorChange={setCursorPosition}
                 />
@@ -2004,8 +1988,9 @@ export default function FileExplorerPage({
                           ? draft
                           : (openTabs.find((t) => t.path === splitTabPath)?.draft ?? draft)
                       }
-                      readOnly={isGithubReadOnly}
+                      readOnly={isReadOnly}
                       onChange={(nextVal) => {
+                        if (isReadOnly) return;
                         if (splitTabPath === selectedFile.path) {
                           setDraft(nextVal);
                         } else {
@@ -2030,17 +2015,17 @@ export default function FileExplorerPage({
                   <span className="file-editor-status-separator" />
                   {draft.length.toLocaleString()} characters
                   <span className="file-editor-status-separator" />
-                  {source === 'github' ? 'Read-only' : isDirty ? 'Unsaved' : 'Saved'}
+                  {isReadOnly ? 'Read-only' : isDirty ? 'Unsaved' : 'Saved'}
                   <span className="file-editor-language">{editorFileKind}</span>
                 </span>
-                {!isGithubReadOnly && (
+                {!isReadOnly && (
                   <button
                     type="submit"
                     className="file-save-button"
                     disabled={saving || !isDirty}
                     data-testid="button-save-file-explorer"
                   >
-                    {saving ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}
+                    {saving ? <AnimatedIcon name="states.running" state="running" mode="loop" size={14} /> : <AppIcon name="chrome.save" size={14} />}
                     {saving ? 'Saving' : 'Save changes'}
                   </button>
                 )}
@@ -2049,7 +2034,7 @@ export default function FileExplorerPage({
           ) : (
             <div className="file-editor-empty">
               <div className="file-editor-empty-orb">
-                <Code2 size={24} />
+                <AppIcon name="chrome.code" size={24} />
               </div>
               <span className="file-explorer-eyebrow">
                 {source === 'workspace' ? 'WORKSPACE EDITOR' : 'GITHUB VIEWER'}
@@ -2105,7 +2090,7 @@ export default function FileExplorerPage({
       </section>
 
       <footer className="file-explorer-footer">
-        <span><ShieldCheck size={13} /> Normal Agent and Ruflo Agent use the same existing server authorization boundary.</span>
+        <span><AppIcon name="chrome.shield" size={13} /> Normal Agent and Ruflo Agent use the same existing server authorization boundary.</span>
         <span>GitHub writes remain disabled by design.</span>
       </footer>
 
@@ -2120,15 +2105,15 @@ export default function FileExplorerPage({
           >
             <div className={`file-dialog-icon ${dialog === 'delete' ? 'danger' : ''}`}>
               {dialog === 'delete' ? (
-                <Trash2 size={18} />
+                <AppIcon name="chrome.trash" size={18} />
               ) : dialog === 'rename' ? (
-                <Pencil size={18} />
+                <AppIcon name="chrome.edit" size={18} />
               ) : dialog === 'copy' ? (
-                <Copy size={18} />
+                <AppIcon name="chrome.copy" size={18} />
               ) : dialog === 'new-folder' ? (
-                <FolderPlus size={18} />
+                <AppIcon name="chrome.folderPlus" size={18} />
               ) : (
-                <FilePlus size={18} />
+                <AppIcon name="chrome.filePlus" size={18} />
               )}
             </div>
             <span className="file-explorer-eyebrow">
@@ -2184,11 +2169,11 @@ export default function FileExplorerPage({
                 disabled={dialogBusy || (dialog !== 'delete' && !dialogValue.trim())}
               >
                 {dialogBusy ? (
-                  <LoaderCircle className="spin" size={14} />
+                  <AnimatedIcon name="states.running" state="running" mode="loop" size={14} />
                 ) : dialog === 'delete' ? (
-                  <Trash2 size={14} />
+                  <AppIcon name="chrome.trash" size={14} />
                 ) : (
-                  <CheckCircle2 size={14} />
+                  <AppIcon name="chrome.checkCircle" size={14} />
                 )}
                 {dialogBusy ? 'Working…' : dialog === 'delete' ? 'Delete permanently' : 'Continue'}
               </button>
@@ -2212,7 +2197,7 @@ export default function FileExplorerPage({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="pix-palette-head">
-              <Command size={15} />
+              <AppIcon name="chrome.command" size={15} />
               <input
                 autoFocus
                 value={paletteQuery}
@@ -2227,7 +2212,7 @@ export default function FileExplorerPage({
                 onClick={() => setShowCommandPalette(false)}
                 aria-label="Close command palette"
               >
-                <X size={14} />
+                <AppIcon name="chrome.close" size={14} />
               </button>
             </div>
             <div className="pix-palette-list">
@@ -2239,7 +2224,7 @@ export default function FileExplorerPage({
                   openDialog('new-file');
                 }}
               >
-                <FilePlus size={14} />
+                <AppIcon name="chrome.filePlus" size={14} />
                 <span>Workspace: Create New File</span>
                 <kbd>File</kbd>
               </button>
@@ -2252,7 +2237,7 @@ export default function FileExplorerPage({
                   setBottomDockTab('terminal');
                 }}
               >
-                <Terminal size={14} />
+                <AppIcon name="chrome.terminal" size={14} />
                 <span>View: Open Integrated Workspace Terminal</span>
                 <kbd>Terminal</kbd>
               </button>
@@ -2265,7 +2250,7 @@ export default function FileExplorerPage({
                   setBottomDockTab('problems');
                 }}
               >
-                <AlertTriangle size={14} />
+                <AppIcon name="states.warning" size={14} />
                 <span>Diagnostics: Inspect Workspace Problems</span>
                 <kbd>Problems</kbd>
               </button>
@@ -2277,7 +2262,7 @@ export default function FileExplorerPage({
                   setActiveView('git');
                 }}
               >
-                <FolderGit2 size={14} />
+                <AppIcon name="chrome.folderGit" size={14} />
                 <span>Source Control: Open Workspace Git Panel</span>
                 <kbd>Git</kbd>
               </button>
@@ -2289,7 +2274,7 @@ export default function FileExplorerPage({
                   setActiveView('extensions');
                 }}
               >
-                <Package size={14} />
+                <AppIcon name="chrome.package" size={14} />
                 <span>Extensions: Manage Open VSX Registry</span>
                 <kbd>Open VSX</kbd>
               </button>
@@ -2301,7 +2286,7 @@ export default function FileExplorerPage({
                   setActiveView('runtime');
                 }}
               >
-                <Cpu size={14} />
+                <AppIcon name="chrome.cpu" size={14} />
                 <span>Runtime: Inspect code-server Fork & Session Bridge</span>
                 <kbd>pix-studio</kbd>
               </button>
@@ -2322,7 +2307,7 @@ export default function FileExplorerPage({
                       void openFileByPath(f.path, 'workspace');
                     }}
                   >
-                    <FileCode2 size={14} />
+                    <AppIcon name="chrome.fileCode" size={14} />
                     <span>Open File: {f.path}</span>
                     <kbd>{formatBytes(f.size)}</kbd>
                   </button>

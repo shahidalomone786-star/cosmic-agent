@@ -1,31 +1,5 @@
 import { type FormEvent, useState } from 'react';
-import {
-  AlertTriangle,
-  Archive,
-  Bug,
-  CheckCircle2,
-  Diff,
-  ExternalLink,
-  FileCode2,
-  FolderGit2,
-  GitBranch,
-  Globe,
-  Layers,
-  LoaderCircle,
-  Play,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  ShieldCheck,
-  SkipForward,
-  Square,
-  StepBack,
-  StepForward,
-  Terminal,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { AnimatedIcon, AppIcon } from '../../icons';
 
 export type ActivityView =
   | 'explorer'
@@ -204,7 +178,7 @@ export function PixStudioDiffView({
     <div className="pix-diff-surface" data-testid="pix-studio-diff-view">
       <div className="pix-diff-header">
         <div className="pix-diff-title">
-          <Diff size={15} />
+          <AppIcon name="chrome.diff" size={15} />
           <strong>Side-by-Side Comparison: {filePath}</strong>
           <span className="pix-badge">Disk / Agent vs Editor Buffer</span>
         </div>
@@ -231,7 +205,7 @@ export function PixStudioDiffView({
             onClick={onClose}
             aria-label="Close diff comparison"
           >
-            <X size={14} />
+            <AppIcon name="chrome.close" size={14} />
           </button>
         </div>
       </div>
@@ -395,7 +369,7 @@ export function PixStudioSidebarPanel({
         </div>
         <form onSubmit={onRunWorkspaceSearch} className="pix-side-form">
           <label className="file-explorer-search">
-            <Search size={14} />
+            <AppIcon name="chrome.search" size={14} />
             <input
               value={searchQuery}
               onChange={(e) => onSearchQueryChange(e.target.value)}
@@ -410,7 +384,7 @@ export function PixStudioSidebarPanel({
             disabled={searchBusy || !searchQuery.trim()}
             data-testid="button-pix-workspace-search"
           >
-            {searchBusy ? <LoaderCircle className="spin" size={14} /> : <Search size={14} />}
+            {searchBusy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={14} /> : <AppIcon name="chrome.search" size={14} />}
             Search Workspace
           </button>
           {onRunWorkspaceReplace && (
@@ -449,7 +423,7 @@ export function PixStudioSidebarPanel({
                 onClick={() => onOpenSearchResult(hit.path, hit.line)}
               >
                 <div className="pix-search-hit-head">
-                  <FileCode2 size={13} />
+                  <AppIcon name="chrome.fileCode" size={13} />
                   <strong>{hit.path}</strong>
                   <small>:{hit.line}</small>
                 </div>
@@ -480,13 +454,13 @@ export function PixStudioSidebarPanel({
             disabled={gitBusy}
             aria-label="Refresh source control"
           >
-            {gitBusy ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}
+            {gitBusy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={14} /> : <AppIcon name="chrome.refresh" size={14} />}
           </button>
         </div>
 
         {!gitStatus?.initialized ? (
           <div className="pix-side-card">
-            <FolderGit2 size={20} />
+            <AppIcon name="chrome.folderGit" size={20} />
             <strong>Git not initialized</strong>
             <p>Initialize an isolated Git repository inside this project workspace.</p>
             <button
@@ -502,7 +476,7 @@ export function PixStudioSidebarPanel({
         ) : (
           <>
             <div className="pix-git-branch-bar">
-              <GitBranch size={14} />
+              <AppIcon name="chrome.branch" size={14} />
               <span>Branch:</span>
               {onBranchGit ? (
                 <select
@@ -545,7 +519,7 @@ export function PixStudioSidebarPanel({
                   }}
                   data-testid="button-pix-git-create-branch"
                 >
-                  <Plus size={12} /> Branch
+                  <AppIcon name="chrome.plus" size={12} /> Branch
                 </button>
               </div>
             )}
@@ -567,7 +541,7 @@ export function PixStudioSidebarPanel({
                   disabled={gitBusy || gitStatus.files.length === 0}
                   data-testid="button-pix-git-stage-all"
                 >
-                  <Plus size={13} /> Stage All
+                  <AppIcon name="chrome.plus" size={13} /> Stage All
                 </button>
                 <button
                   type="button"
@@ -579,7 +553,7 @@ export function PixStudioSidebarPanel({
                   }}
                   data-testid="button-pix-git-record"
                 >
-                  <CheckCircle2 size={13} /> Save Revision
+                  <AppIcon name="chrome.checkCircle" size={13} /> Save Revision
                 </button>
               </div>
               {onStashGit && (
@@ -591,7 +565,7 @@ export function PixStudioSidebarPanel({
                     onClick={() => onStashGit('push', snapshotMessage || undefined)}
                     data-testid="button-pix-git-stash-push"
                   >
-                    <Archive size={12} /> Stash Changes
+                    <AppIcon name="tools.checkpoint" size={12} /> Stash Changes
                   </button>
                   <button
                     type="button"
@@ -600,7 +574,7 @@ export function PixStudioSidebarPanel({
                     onClick={() => onStashGit('pop')}
                     data-testid="button-pix-git-stash-pop"
                   >
-                    <RotateCcw size={12} /> Pop Stash ({gitStatus.stashes?.length ?? 0})
+                    <AppIcon name="chrome.rotateCcw" size={12} /> Pop Stash ({gitStatus.stashes?.length ?? 0})
                   </button>
                 </div>
               )}
@@ -712,7 +686,7 @@ export function PixStudioSidebarPanel({
                       }}
                       data-testid="button-pix-git-remote-save"
                     >
-                      <Globe size={11} /> Set Origin
+                      <AppIcon name="chrome.globe" size={11} /> Set Origin
                     </button>
                   </div>
                 </div>
@@ -784,7 +758,7 @@ export function PixStudioSidebarPanel({
                   className="pix-bp-chip"
                   onClick={() => onToggleBreakpoint(ln)}
                 >
-                  Line {ln} <X size={11} />
+                  Line {ln} <AppIcon name="chrome.close" size={11} />
                 </button>
               ))}
             </div>
@@ -797,7 +771,7 @@ export function PixStudioSidebarPanel({
               onClick={onRunDebug}
               data-testid="button-pix-run-debug"
             >
-              {debugBusy ? <LoaderCircle className="spin" size={14} /> : <Play size={14} />}
+              {debugBusy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={14} /> : <AppIcon name="chrome.play" size={14} />}
               Run & Inspect File
             </button>
             {onStartInteractiveDebug && (
@@ -808,7 +782,7 @@ export function PixStudioSidebarPanel({
                 onClick={onStartInteractiveDebug}
                 data-testid="button-pix-debug-interactive-start"
               >
-                <Bug size={13} /> Interactive Debug
+                <AppIcon name="chrome.bug" size={13} /> Interactive Debug
               </button>
             )}
           </div>
@@ -833,7 +807,7 @@ export function PixStudioSidebarPanel({
                   data-testid="button-pix-debug-continue"
                   title="Continue (F5)"
                 >
-                  <Play size={12} /> Continue
+                  <AppIcon name="chrome.play" size={12} /> Continue
                 </button>
                 <button
                   type="button"
@@ -843,7 +817,7 @@ export function PixStudioSidebarPanel({
                   data-testid="button-pix-debug-step-over"
                   title="Step Over (F10)"
                 >
-                  <SkipForward size={12} /> Step Over
+                  <AppIcon name="chrome.skipForward" size={12} /> Step Over
                 </button>
                 <button
                   type="button"
@@ -853,7 +827,7 @@ export function PixStudioSidebarPanel({
                   data-testid="button-pix-debug-step-into"
                   title="Step Into (F11)"
                 >
-                  <StepForward size={12} /> Step In
+                  <AppIcon name="chrome.stepForward" size={12} /> Step In
                 </button>
                 <button
                   type="button"
@@ -863,7 +837,7 @@ export function PixStudioSidebarPanel({
                   data-testid="button-pix-debug-step-out"
                   title="Step Out (Shift+F11)"
                 >
-                  <StepBack size={12} /> Step Out
+                  <AppIcon name="chrome.stepBack" size={12} /> Step Out
                 </button>
               </div>
             )}
@@ -875,7 +849,7 @@ export function PixStudioSidebarPanel({
                 onClick={onStopInteractiveDebug}
                 data-testid="button-pix-debug-stop"
               >
-                <Square size={11} /> Stop Session
+                <AppIcon name="chrome.stop" size={11} /> Stop Session
               </button>
             )}
 
@@ -987,7 +961,7 @@ export function PixStudioSidebarPanel({
           <span className="pix-badge">Open VSX</span>
         </div>
         <label className="file-explorer-search">
-          <Search size={14} />
+          <AppIcon name="chrome.search" size={14} />
           <input
             value={extensionSearch}
             onChange={(e) => onExtensionSearchChange(e.target.value)}
@@ -996,7 +970,7 @@ export function PixStudioSidebarPanel({
           />
         </label>
         <div className="pix-side-callout">
-          <ShieldCheck size={13} />
+          <AppIcon name="chrome.shield" size={13} />
           <span>
             Live Open VSX Registry (open-vsx.org). VSIX packages install directly into workspace
             extensionsDir.
@@ -1024,7 +998,7 @@ export function PixStudioSidebarPanel({
                   rel="noreferrer"
                   className="pix-ext-link"
                 >
-                  Open VSX <ExternalLink size={11} />
+                  Open VSX <AppIcon name="chrome.external" size={11} />
                 </a>
                 <div className="pix-btn-row">
                   {ext.installed ? (
@@ -1143,7 +1117,7 @@ export function PixStudioSidebarPanel({
                 onClick={onStartCodeServer}
                 data-testid="button-pix-start-codeserver"
               >
-                {codeServerBusy ? <LoaderCircle className="spin" size={13} /> : <Play size={13} />}
+                {codeServerBusy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={13} /> : <AppIcon name="chrome.play" size={13} />}
                 {codeServerState?.status === 'running'
                   ? 'Open VS Code Workbench'
                   : 'Start VS Code Workbench'}
@@ -1157,7 +1131,7 @@ export function PixStudioSidebarPanel({
                     onClick={onRestartCodeServer}
                     data-testid="button-pix-restart-codeserver"
                   >
-                    <RefreshCw size={12} /> Restart
+                    <AppIcon name="chrome.refresh" size={12} /> Restart
                   </button>
                   <button
                     type="button"
@@ -1166,7 +1140,7 @@ export function PixStudioSidebarPanel({
                     onClick={onStopCodeServer}
                     data-testid="button-pix-stop-codeserver"
                   >
-                    <X size={12} /> Stop
+                    <AppIcon name="chrome.close" size={12} /> Stop
                   </button>
                   {onEmbedWorkbench && (
                     <button
@@ -1195,7 +1169,7 @@ export function PixStudioSidebarPanel({
               onClick={onGenerateHandoffToken}
               data-testid="button-pix-mint-handoff"
             >
-              <ShieldCheck size={14} /> Mint Session Handoff Token
+              <AppIcon name="chrome.shield" size={14} /> Mint Session Handoff Token
             </button>
             {handoffToken && (
               <code className="pix-token-preview" data-testid="pix-handoff-token">
@@ -1269,7 +1243,7 @@ export function PixStudioBottomDock({
             onClick={() => onSelectTab('terminal')}
             data-testid="tab-pix-terminal"
           >
-            <Terminal size={13} /> Terminal
+            <AppIcon name="chrome.terminal" size={13} /> Terminal
           </button>
           <button
             type="button"
@@ -1279,7 +1253,7 @@ export function PixStudioBottomDock({
             onClick={() => onSelectTab('problems')}
             data-testid="tab-pix-problems"
           >
-            <AlertTriangle size={13} /> Problems
+            <AppIcon name="states.warning" size={13} /> Problems
             <span className="pix-count-chip">{diagnostics.length}</span>
           </button>
           <button
@@ -1290,7 +1264,7 @@ export function PixStudioBottomDock({
             onClick={() => onSelectTab('output')}
             data-testid="tab-pix-output"
           >
-            <Layers size={13} /> Output
+            <AppIcon name="chrome.layers" size={13} /> Output
           </button>
           <button
             type="button"
@@ -1300,7 +1274,7 @@ export function PixStudioBottomDock({
             onClick={() => onSelectTab('debug-console')}
             data-testid="tab-pix-debug-console"
           >
-            <Bug size={13} /> Debug Console
+            <AppIcon name="chrome.bug" size={13} /> Debug Console
           </button>
         </div>
 
@@ -1330,7 +1304,7 @@ export function PixStudioBottomDock({
                       data-testid="button-pix-term-new-session"
                       aria-label="New terminal session"
                     >
-                      <Plus size={12} />
+                      <AppIcon name="chrome.plus" size={12} />
                     </button>
                   )}
                 </div>
@@ -1365,7 +1339,7 @@ export function PixStudioBottomDock({
                 onClick={onClearTerminal}
                 aria-label="Clear terminal output"
               >
-                <Trash2 size={12} /> Clear
+                <AppIcon name="chrome.trash" size={12} /> Clear
               </button>
             </>
           )}
@@ -1375,7 +1349,7 @@ export function PixStudioBottomDock({
             onClick={onClose}
             aria-label="Hide integrated panel"
           >
-            <X size={14} />
+            <AppIcon name="chrome.close" size={14} />
           </button>
         </div>
       </div>
@@ -1421,7 +1395,7 @@ export function PixStudioBottomDock({
                 disabled={terminalBusy || !terminalCommand.trim()}
                 data-testid="button-pix-terminal-run"
               >
-                {terminalBusy ? <LoaderCircle className="spin" size={13} /> : 'Run'}
+                {terminalBusy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={13} /> : 'Run'}
               </button>
             </form>
           </div>

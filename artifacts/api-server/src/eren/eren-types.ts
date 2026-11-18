@@ -16,6 +16,7 @@ export const EREN_MAX_UNDO_BYTES = 2_000_000; // 2 MB cap outside workspace
 export type ErenStatus =
   | "queued"
   | "running"
+  | "waiting_for_user"
   | "completed"
   | "failed"
   | "cancelled"
@@ -33,6 +34,8 @@ export type ErenEventType =
   | "check_completed"
   | "loop_warning"
   | "plan_updated"
+  | "question_asked"
+  | "question_answered"
   | "narration_chunk"
   | "final_summary"
   | "session_completed"
@@ -45,6 +48,7 @@ export type ErenEventType =
 export interface ErenEvent {
   id: string;
   sequence: number;
+  seq?: number;
   sessionId: string;
   turn: number;
   type: ErenEventType;
@@ -73,6 +77,7 @@ export interface ErenPlan {
 
 export interface ErenUsage {
   inputTokens: number;
+  cachedTokens: number;
   outputTokens: number;
   totalTokens: number;
   turns: number;
@@ -144,11 +149,30 @@ export interface ErenModelTurnResponse {
   content: GeminiContent;
   usage?: {
     inputTokens: number;
+    cachedTokens?: number;
     outputTokens: number;
     totalTokens: number;
   };
   finishReason?: string;
   modelVersion?: string;
+}
+
+export interface ErenPendingQuestion {
+  toolCallId: string;
+  question: string;
+  options: string[];
+  requestedAt: string;
+}
+
+export interface ErenWebSearchResult {
+  answer: string;
+  sources: Array<{ title: string; url: string }>;
+  usage?: {
+    inputTokens: number;
+    cachedTokens?: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
 }
 
 export interface ErenModelClient {
@@ -161,6 +185,12 @@ export interface ErenModelClient {
     signal?: AbortSignal;
     onNarrationChunk?: (chunk: string) => void;
   }): Promise<ErenModelTurnResponse>;
+  groundedSearch?(input: {
+    model: string;
+    query: string;
+    deadlineAt?: number;
+    signal?: AbortSignal;
+  }): Promise<ErenWebSearchResult>;
 }
 
 export interface ErenLoopConfig {
@@ -170,6 +200,17 @@ export interface ErenLoopConfig {
   maxUndoFiles?: number;
   maxUndoBytes?: number;
   checkTimeoutMs?: number;
+  executeWebSearch?: (input: {
+    query: string;
+    model: string;
+    signal?: AbortSignal;
+  }) => Promise<ErenWebSearchResult>;
+  previewInteractRunner?: (input: {
+    url: string;
+    steps: Array<Record<string, unknown>>;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }) => Promise<Record<string, unknown>>;
 }
 
 export interface ErenFollowUpContextTurn {
@@ -184,6 +225,8 @@ export interface ErenSessionState {
   id: string;
   conversationId?: string;
   turnOrder?: number;
+  clientRequestId?: string;
+  promptHash?: string;
   ownerId: string;
   workspaceOwnerId: string;
   workspaceId: string;
@@ -199,6 +242,10 @@ export interface ErenSessionState {
   undoneAt?: string;
   pausedAt?: string;
   pauseReason?: string;
+  pendingQuestion?: ErenPendingQuestion;
+  askedUserCount?: number;
+  webFetchCount?: number;
+  webSearchCount?: number;
   canUndo: boolean;
   summary?: string;
   error?: string;

@@ -7889,6 +7889,22 @@ html[data-theme="light"] .narrative-inline-code {
   border: 0;
   background: transparent;
 }
+.eren-final-prose .markdown-content {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text);
+}
+.eren-final-prose .markdown-content p,
+.eren-final-prose .markdown-content ul,
+.eren-final-prose .markdown-content ol {
+  color: var(--text);
+}
+.eren-final-prose .markdown-content li {
+  margin: 4px 0;
+}
+.eren-final-prose .code-block {
+  margin: 8px 0;
+}
 .eren-prose-list {
   margin: 0;
   padding-left: 22px;
@@ -8015,6 +8031,102 @@ html[data-theme="light"] .narrative-inline-code {
 }
 .eren-open-preview-button:hover {
   color: var(--text-primary);
+}
+
+.eren-ask-user-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-standard);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text-primary);
+}
+
+.eren-ask-user-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.eren-ask-user-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.eren-ask-user-question {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.eren-ask-user-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.eren-ask-user-option {
+  padding: 6px 10px;
+  border: 1px solid var(--border-standard);
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.eren-ask-user-option:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+
+.eren-ask-user-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.eren-ask-user-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.eren-ask-user-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border-standard);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.eren-ask-user-submit {
+  padding: 7px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.eren-ask-user-submit:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* ============================================================================
@@ -8579,6 +8691,9 @@ html[data-theme="light"] .narrative-inline-details > summary,
 html[data-theme="light"] .narrative-code-artifact > header strong,
 html[data-theme="light"] .narrative-prose,
 html[data-theme="light"] .eren-prose-list,
+html[data-theme="light"] .eren-final-prose .markdown-content,
+html[data-theme="light"] .eren-final-prose .markdown-content p,
+html[data-theme="light"] .eren-final-prose .markdown-content li,
 html[data-theme="light"] .narrative-step-title,
 html[data-theme="light"] .narrative-section-heading,
 html[data-theme="light"] .eren-undo-button,
@@ -8794,6 +8909,10 @@ html[data-theme="light"] .eren-running-pulse {
 }
 .inline-link:hover {
   color: var(--text);
+}
+.inline-link-blocked {
+  color: var(--muted);
+  text-decoration: none;
 }
 .markdown-blockquote {
   margin: 0.85rem 0;
@@ -10383,3 +10502,593 @@ html[data-theme="light"] .prompt-edit-textarea {
 html[data-theme="light"] .prompt-edit-footer {
   background: #fafafa;
 }
+
+/* EREN 6B: Live Preview Split View & Mobile Sheet */
+.chat-app.has-eren-preview .chat-main {
+  min-width: 340px;
+}
+
+.eren-preview-resizer {
+  width: 6px;
+  flex: 0 0 6px;
+  cursor: col-resize;
+  border-left: 1px solid var(--line);
+  background: transparent;
+  transition: background var(--duration-fast) ease;
+}
+
+.eren-preview-resizer:hover {
+  background: rgba(161, 161, 166, 0.24);
+}
+
+.eren-live-preview-dock {
+  width: var(--eren-preview-width, 46%);
+  min-width: 320px;
+  max-width: 72%;
+  flex: 0 0 auto;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.eren-live-preview-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.eren-live-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 52px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.eren-live-preview-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.eren-live-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: 12px var(--font-body);
+  font-weight: 600;
+}
+
+.eren-live-tab:hover {
+  color: var(--text);
+}
+
+.eren-live-tab.is-active {
+  color: var(--text);
+  border-bottom-color: var(--text);
+}
+
+.eren-live-tab-count {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--muted);
+  font: 10px var(--font-code);
+}
+
+.eren-live-tab-count.is-error {
+  background: rgba(229, 160, 160, 0.16);
+  color: var(--danger);
+}
+
+.eren-live-preview-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.eren-live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font: 10px var(--font-code);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.eren-live-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.eren-live-status.status-live {
+  color: var(--green);
+}
+
+.eren-live-status.status-updating {
+  color: var(--warning);
+}
+
+.eren-live-status.status-error {
+  color: var(--danger);
+  border-color: rgba(229, 160, 160, 0.4);
+}
+
+.eren-live-close {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.eren-live-close:hover {
+  border-color: var(--line);
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.eren-live-preview-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.eren-live-device-group,
+.eren-live-tool-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.eren-live-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: 11px var(--font-code);
+  text-decoration: none;
+}
+
+.eren-live-tool-btn:hover,
+.eren-live-tool-btn.is-active {
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--material-thick-edge);
+}
+
+.eren-live-path-form {
+  flex: 1 1 150px;
+  min-width: 120px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.eren-live-path-prefix {
+  color: var(--muted);
+  font: 11px var(--font-code);
+}
+
+.eren-live-path-input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: 11px var(--font-code);
+}
+
+.eren-live-devserver-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-3);
+  font-size: 11px;
+}
+
+.eren-live-devserver-text {
+  color: var(--text);
+  font: 11px var(--font-code);
+}
+
+.eren-live-devserver-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.eren-live-devserver-error {
+  width: 100%;
+  color: var(--danger);
+  font: 11px var(--font-code);
+}
+
+.eren-live-devserver-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--material-thick-edge);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px var(--font-code);
+}
+
+.eren-live-preview-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.eren-live-viewport-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  overflow: auto;
+  padding: 12px;
+  background: #121215;
+}
+
+.eren-live-frame-shell {
+  height: 100%;
+  min-height: 320px;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #ffffff;
+  box-shadow: var(--shadow-card);
+}
+
+.eren-live-iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #ffffff;
+}
+
+.eren-live-empty {
+  margin: auto;
+  max-width: 340px;
+  padding: 24px;
+  text-align: center;
+  display: grid;
+  gap: 8px;
+  place-items: center;
+  color: var(--muted);
+}
+
+.eren-live-empty strong {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.eren-live-empty p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.eren-live-console {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.eren-live-console-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.eren-live-console-counts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font: 11px var(--font-code);
+  color: var(--muted);
+}
+
+.eren-live-console-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.eren-live-console-clear,
+.eren-live-ask-fix-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-3);
+  color: var(--text);
+  font: 11px var(--font-body);
+  font-weight: 600;
+}
+
+.eren-live-console-clear:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.eren-live-console-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.eren-live-console-empty {
+  padding: 20px 14px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.eren-live-console-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  font: 11px/1.45 var(--font-code);
+}
+
+.eren-live-console-row.level-error {
+  background: rgba(229, 160, 160, 0.08);
+  color: var(--danger);
+}
+
+.eren-live-console-row.level-warn {
+  background: rgba(212, 179, 106, 0.07);
+  color: var(--warning);
+}
+
+.eren-live-console-kind {
+  text-transform: uppercase;
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+.eren-live-console-msg {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.eren-live-console-msg code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.eren-live-console-msg small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.eren-live-files {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.eren-live-file-tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.eren-live-file-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: 12px var(--font-code);
+  text-align: left;
+}
+
+.eren-live-file-row:hover:not(:disabled) {
+  background: var(--surface-3);
+}
+
+.eren-live-file-row.is-active {
+  background: var(--surface-3);
+}
+
+.eren-live-file-row.is-dir {
+  color: var(--muted);
+  cursor: default;
+}
+
+.eren-live-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eren-live-file-changed {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(127, 193, 147, 0.16);
+  color: var(--green);
+  font-size: 10px;
+}
+
+.eren-live-file-viewer {
+  flex: 1 1 52%;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.eren-live-file-viewer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font: 11px var(--font-code);
+}
+
+.eren-live-file-viewer-head > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eren-live-readonly-tag {
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.eren-live-file-viewer-close {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.eren-live-editor-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+html[data-theme="light"] .eren-live-preview-panel {
+  background: #ffffff;
+  color: #18181b;
+}
+
+html[data-theme="light"] .eren-live-preview-header,
+html[data-theme="light"] .eren-live-preview-toolbar,
+html[data-theme="light"] .eren-live-devserver-bar {
+  background: #f4f4f5;
+  border-color: #e4e4e7;
+}
+
+html[data-theme="light"] .eren-live-path-form {
+  background: #ffffff;
+  border-color: #d4d4d7;
+}
+
+html[data-theme="light"] .eren-live-viewport-stage {
+  background: #e4e4e7;
+}
+
+@media (max-width: 767px) {
+  .chat-app.has-eren-preview .chat-main {
+    min-width: 0;
+  }
+
+  .eren-preview-resizer {
+    display: none;
+  }
+
+  .eren-live-preview-dock {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    width: 100vw;
+    min-width: 0;
+    max-width: 100vw;
+    height: 100dvh;
+  }
+
+  .eren-live-tab,
+  .eren-live-tool-btn,
+  .eren-live-devserver-btn,
+  .eren-live-console-clear,
+  .eren-live-ask-fix-btn {
+    min-height: 40px;
+  }
+
+  .eren-live-viewport-stage {
+    padding: 0;
+  }
+
+  .eren-live-frame-shell {
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+  }
+}
+

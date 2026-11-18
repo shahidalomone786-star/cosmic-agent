@@ -4,40 +4,25 @@ import {
   BookOpen,
   Brain,
   Camera,
-  Check,
-  ChevronDown,
-  ChevronRight,
   CircleAlert,
   CircleCheck,
-  Clock3,
-  Code2,
-  Copy,
   Eye,
-  FileCode2,
   FilePen,
   FilePlus,
   FlaskConical,
   FolderOpen,
-  GitCompareArrows,
   History,
   ListChecks,
-  LoaderCircle,
-  LockKeyhole,
-  OctagonAlert,
   PencilLine,
   Play,
   Search,
-  ShieldCheck,
-  Sparkles,
   Square,
   SquareTerminal,
-  Terminal,
   Timer,
   Trash2,
   Undo2,
-  Wrench,
-  X,
 } from 'lucide-react';
+import { AnimatedIcon, AppIcon, resolveToolSemanticIcon, type SemanticIconName } from '../icons';
 
 export type IconKind =
   | 'read'
@@ -63,8 +48,6 @@ export type IconKind =
   | 'time';
 
 // One canonical icon map. Thin rounded line style: 16 px, strokeWidth 1.5, currentColor.
-// All names verified against the installed lucide-react catalog. If SVGs with a
-// confirmed license are added later, they can be layered in through `localIconOverrides`.
 export const TOOL_ICONS: Record<IconKind, React.ElementType> = {
   read: BookOpen,
   list: FolderOpen,
@@ -89,20 +72,62 @@ export const TOOL_ICONS: Record<IconKind, React.ElementType> = {
   time: Timer,
 };
 
+const ICON_KIND_TO_SEMANTIC: Record<IconKind, SemanticIconName> = {
+  read: 'tools.read',
+  list: 'tools.list',
+  search: 'tools.search',
+  edit: 'tools.edit',
+  create: 'tools.create',
+  delete: 'tools.delete',
+  rename: 'tools.rename',
+  command: 'tools.command',
+  process: 'tools.process',
+  plan: 'tools.plan',
+  thinking: 'tools.thinking',
+  preview: 'tools.preview',
+  screenshot: 'tools.screenshot',
+  test: 'tools.test',
+  undo: 'tools.undo',
+  checkpoint: 'tools.checkpoint',
+  error: 'states.error',
+  done: 'states.success',
+  stop: 'chrome.stop',
+  resume: 'chrome.play',
+  time: 'chrome.clock',
+};
+
+export function semanticForToolAction(tool?: string, kind?: string): SemanticIconName | undefined {
+  if (tool) {
+    const normalized = tool.trim().toLowerCase();
+    const resolved = resolveToolSemanticIcon(normalized);
+    if (resolved !== 'tools.process' || normalized.includes('process') || normalized.includes('proc')) {
+      return resolved;
+    }
+  }
+  if (kind && kind in ICON_KIND_TO_SEMANTIC) {
+    return ICON_KIND_TO_SEMANTIC[kind as IconKind];
+  }
+  return undefined;
+}
+
 export function ToolIcon({
   kind,
+  tool,
+  status,
   size = 16,
   strokeWidth = 1.5,
   className,
   ...props
 }: {
   kind: string;
+  tool?: string;
+  status?: AgentUiStatus;
   size?: number;
   strokeWidth?: number;
   className?: string;
-}): JSX.Element {
-  const Icon = TOOL_ICONS[kind as IconKind];
-  if (!Icon) {
+}): ReactNode {
+  const semantic = semanticForToolAction(tool, kind);
+  if (!semantic) {
     return (
       <span
         className={className ?? ''}
@@ -113,11 +138,35 @@ export function ToolIcon({
       </span>
     );
   }
-  return <Icon size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+  if (status === 'running') {
+    return (
+      <AnimatedIcon
+        name={semantic}
+        state="running"
+        mode="loop"
+        size={size}
+        strokeWidth={strokeWidth}
+        className={className}
+        {...props}
+      />
+    );
+  }
+  return <AppIcon name={semantic} size={size} strokeWidth={strokeWidth} className={className} {...props} />;
 }
 
 export function iconKindForTool(tool: string): IconKind | undefined {
   const name = (tool ?? '').toLowerCase();
+  if (name === 'multi_edit') return 'edit';
+  if (name === 'code_outline') return 'read';
+  if (name === 'find_references') return 'search';
+  if (name === 'get_diagnostics') return 'test';
+  if (name === 'review_changes') return 'checkpoint';
+  if (name === 'git_inspect') return 'process';
+  if (name === 'web_fetch') return 'read';
+  if (name === 'web_search') return 'search';
+  if (name === 'ask_user') return 'time';
+  if (name === 'update_project_notes') return 'plan';
+  if (name === 'preview_interact') return 'preview';
   if (name.includes('read') || name === 'read_file') return 'read';
   if (name.includes('list') || name.includes('ls')) return 'list';
   if (name.includes('search') || name.includes('grep')) return 'search';
@@ -143,11 +192,11 @@ export function iconKindForTool(tool: string): IconKind | undefined {
 }
 
 function formatDurationMs(durationMs?: number): string {
-  const ms = Number.isFinite(durationMs) ? durationMs : 0;
+  const ms = Number.isFinite(durationMs) ? (durationMs ?? 0) : 0;
   const totalSeconds = ms / 1000;
   if (totalSeconds < 60) {
     const seconds = Math.round(totalSeconds * 10) / 10;
-    return `${seconds}s`;
+    return `${seconds} s`;
   }
   const totalSecondsRounded = Math.round(totalSeconds);
   const minutes = Math.floor(totalSecondsRounded / 60);
@@ -155,49 +204,274 @@ function formatDurationMs(durationMs?: number): string {
   return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function parseResultRecord(result?: unknown): Record<string, unknown> | undefined {
+  if (!result) return undefined;
+  if (typeof result === 'object' && !Array.isArray(result)) {
+    return result as Record<string, unknown>;
+  }
+  if (typeof result === 'string') {
+    const trimmed = result.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // ignore non-JSON string
+      }
+    }
+  }
+  return undefined;
+}
+
+export function inferToolCallKind(tool: string): NonNullable<ToolCall['kind']> | undefined {
+  const iconKind = iconKindForTool(tool);
+  if (iconKind === 'read' || iconKind === 'search' || iconKind === 'edit' || iconKind === 'create' || iconKind === 'rename' || iconKind === 'delete' || iconKind === 'command' || iconKind === 'preview' || iconKind === 'plan' || iconKind === 'error') {
+    return iconKind;
+  }
+  if (iconKind === 'screenshot') return 'preview';
+  if (iconKind === 'test' || iconKind === 'process') return 'command';
+  return undefined;
+}
+
+function quoteSearchQuery(raw: string): string {
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith("'") && trimmed.endsWith("'")) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    return trimmed;
+  }
+  return `'${trimmed}'`;
+}
+
 export function toolCallHumanLine(call: ToolCall): string {
-  const { kind, target, summary, durationMs, args, result, error, diffFile } = call;
+  const { target, summary, durationMs, args, result, error, diffFile } = call;
+  const kind = call.kind ?? (error || call.status === 'failed' ? 'error' : inferToolCallKind(call.tool));
+  const argsRec = asRecord(args);
+  const resultRec = parseResultRecord(result);
   const dur = durationMs != null ? ` ${formatDurationMs(durationMs)}` : '';
   const withDur = (text: string) => text + dur;
+
   const exitCode =
-    args != null && typeof args === 'object' && 'exitCode' in args
-      ? (args as { exitCode?: number }).exitCode
-      : result != null && typeof result === 'object' && 'exitCode' in result
-        ? (result as { exitCode?: number }).exitCode
+    typeof argsRec?.exitCode === 'number'
+      ? argsRec.exitCode
+      : typeof resultRec?.exitCode === 'number'
+        ? resultRec.exitCode
         : undefined;
   const passed =
-    args != null && typeof args === 'object' && 'passed' in args
-      ? (args as { passed?: number }).passed
-      : result != null && typeof result === 'object' && 'passed' in result
-        ? (result as { passed?: number }).passed
+    typeof argsRec?.passed === 'number'
+      ? argsRec.passed
+      : typeof resultRec?.passed === 'number'
+        ? resultRec.passed
         : undefined;
+
+  const toolNameLower = (call.tool ?? '').toLowerCase();
+  const isErrored = Boolean(error || call.status === 'failed' || call.kind === 'error');
+  if (!isErrored) {
+    if (toolNameLower === 'multi_edit') {
+      const filesArr = Array.isArray(resultRec?.editedFiles)
+        ? resultRec.editedFiles
+        : Array.isArray(resultRec?.files)
+          ? resultRec.files
+          : undefined;
+      const editCount = Array.isArray(argsRec?.edits) ? argsRec.edits.length : undefined;
+      if (filesArr && filesArr.length > 0) {
+        return withDur(`Multi-edited ${filesArr.length} ${filesArr.length === 1 ? 'file' : 'files'}`);
+      }
+      if (editCount != null) {
+        return withDur(`Multi-edit (${editCount} edits)`);
+      }
+      return withDur(target ? `Multi-edited ${target}` : 'Multi-edit');
+    }
+    if (toolNameLower === 'code_outline') {
+      const symbolCount = Array.isArray(resultRec?.symbols) ? resultRec.symbols.length : undefined;
+      const base = target ? `Outlined ${target}` : 'Code outline';
+      return withDur(symbolCount != null ? `${base} (${symbolCount} symbols)` : base);
+    }
+    if (toolNameLower === 'find_references') {
+      const sym = typeof argsRec?.symbol === 'string' ? argsRec.symbol.trim() : '';
+      const total =
+        typeof resultRec?.total_matches === 'number'
+          ? resultRec.total_matches
+          : typeof resultRec?.total === 'number'
+            ? resultRec.total
+            : Array.isArray(resultRec?.matches)
+              ? resultRec.matches.length
+              : Array.isArray(resultRec?.references)
+                ? resultRec.references.length
+                : undefined;
+      const head = sym ? `Found references for ${quoteSearchQuery(sym)}` : 'Find references';
+      return withDur(total != null ? `${head} (${total} ${total === 1 ? 'match' : 'matches'})` : head);
+    }
+    if (toolNameLower === 'get_diagnostics') {
+      const total =
+        typeof resultRec?.errorCount === 'number'
+          ? resultRec.errorCount
+          : typeof resultRec?.total === 'number'
+            ? resultRec.total
+            : Array.isArray(resultRec?.diagnostics)
+              ? resultRec.diagnostics.length
+              : undefined;
+      if (total != null) {
+        return withDur(total === 0 ? 'Diagnostics: clean (0 issues)' : `Diagnostics: ${total} ${total === 1 ? 'issue' : 'issues'}`);
+      }
+      return withDur(summary ? `Diagnostics (${summary})` : 'Running diagnostics');
+    }
+    if (toolNameLower === 'review_changes') {
+      const filesArr = Array.isArray(resultRec?.files) ? resultRec.files : undefined;
+      const totalAdded = typeof resultRec?.totalAdded === 'number' ? resultRec.totalAdded : undefined;
+      const totalRemoved = typeof resultRec?.totalRemoved === 'number' ? resultRec.totalRemoved : undefined;
+      if (filesArr) {
+        const stats = totalAdded != null && totalRemoved != null ? ` +${totalAdded} -${totalRemoved}` : '';
+        return withDur(`Reviewed changes (${filesArr.length} ${filesArr.length === 1 ? 'file' : 'files'}${stats})`);
+      }
+      return withDur('Review changes');
+    }
+    if (toolNameLower === 'git_inspect') {
+      const action = typeof argsRec?.action === 'string' ? argsRec.action : typeof resultRec?.action === 'string' ? resultRec.action : 'status';
+      if (resultRec?.isGitRepo === false) {
+        return withDur(`Git inspect (${action}: not a git repo)`);
+      }
+      return withDur(`Git inspect (${action})`);
+    }
+    if (toolNameLower === 'web_fetch') {
+      const urlStr =
+        typeof argsRec?.url === 'string'
+          ? argsRec.url
+          : typeof resultRec?.url === 'string'
+            ? resultRec.url
+            : typeof resultRec?.finalUrl === 'string'
+              ? resultRec.finalUrl
+              : '';
+      return withDur(urlStr ? `Fetched ${urlStr}` : 'Web fetch');
+    }
+    if (toolNameLower === 'web_search') {
+      const q = typeof argsRec?.query === 'string' ? argsRec.query : typeof resultRec?.query === 'string' ? resultRec.query : '';
+      const srcCount = Array.isArray(resultRec?.sources) ? resultRec.sources.length : undefined;
+      const head = q ? `Searched web ${quoteSearchQuery(q)}` : 'Web search';
+      return withDur(srcCount != null ? `${head} (${srcCount} sources)` : head);
+    }
+    if (toolNameLower === 'ask_user') {
+      const q = typeof argsRec?.question === 'string' ? argsRec.question : typeof resultRec?.question === 'string' ? resultRec.question : '';
+      return withDur(q ? `Asked user: ${q}` : 'Ask user');
+    }
+    if (toolNameLower === 'update_project_notes') {
+      const sec = typeof argsRec?.section === 'string' ? argsRec.section : typeof resultRec?.section === 'string' ? resultRec.section : '';
+      return withDur(sec ? `Updated EREN.md (${sec})` : 'Updated EREN.md');
+    }
+    if (toolNameLower === 'preview_interact') {
+      if (resultRec?.skipped === true || resultRec?.available === false) {
+        return withDur('Preview interact (browser unavailable)');
+      }
+      const stepCount = Array.isArray(resultRec?.stepResults)
+        ? resultRec.stepResults.length
+        : Array.isArray(argsRec?.steps)
+          ? argsRec.steps.length
+          : undefined;
+      return withDur(stepCount != null ? `Preview interact (${stepCount} steps)` : 'Preview interact');
+    }
+  }
+
   switch (kind) {
     case 'read': {
-      const lines = summary ?? (diffFile ? `${diffFile.addedLines ?? 0} lines` : '');
-      return withDur(target ? `Read ${target}` : 'Read file') + (lines ? ` (${lines})` : '');
+      const startLine = typeof argsRec?.start_line === 'number' ? argsRec.start_line : typeof resultRec?.start_line === 'number' ? resultRec.start_line : undefined;
+      const endLine = typeof argsRec?.end_line === 'number' ? argsRec.end_line : typeof resultRec?.end_line === 'number' ? resultRec.end_line : undefined;
+      const rangeText = startLine != null && endLine != null ? `lines ${startLine}-${endLine}` : undefined;
+      const lines = summary ?? rangeText ?? (diffFile ? `${diffFile.addedLines ?? 0} lines` : '');
+      const base = target ? `Read ${target}` : 'Read file';
+      return withDur(lines ? `${base} (${lines})` : base);
     }
-    case 'edit':
-      return withDur(
-        target ? `Edited ${target}` : 'Edited file',
-      ) + (diffFile ? ` +${diffFile.addedLines ?? 0} -${diffFile.removedLines ?? 0}` : '');
-    case 'create':
-      return withDur(target ? `Created ${target}` : 'Created file') + (summary ? ` (${summary})` : '');
-    case 'search':
-      return withDur(summary ? `Searched '${summary}'` : 'Search');
+    case 'edit': {
+      const base = target ? `Edited ${target}` : 'Edited file';
+      const stats = diffFile ? ` +${diffFile.addedLines ?? 0} -${diffFile.removedLines ?? 0}` : '';
+      return withDur(`${base}${stats}`);
+    }
+    case 'create': {
+      const linesCount =
+        typeof resultRec?.linesCount === 'number'
+          ? `${resultRec.linesCount} lines`
+          : typeof argsRec?.content === 'string'
+            ? `${argsRec.content.split('\n').length} lines`
+            : undefined;
+      const info = summary ?? linesCount ?? (diffFile?.addedLines ? `${diffFile.addedLines} lines` : '');
+      const base = target ? `Created ${target}` : 'Created file';
+      return withDur(info ? `${base} (${info})` : base);
+    }
+    case 'search': {
+      const queryRaw =
+        typeof argsRec?.query === 'string' && argsRec.query.trim()
+          ? argsRec.query
+          : typeof resultRec?.query === 'string' && resultRec.query.trim()
+            ? resultRec.query
+            : summary;
+      const matchesArr = Array.isArray(resultRec?.matches) ? resultRec.matches : undefined;
+      const filesCount =
+        typeof resultRec?.filesCount === 'number'
+          ? resultRec.filesCount
+          : matchesArr
+            ? new Set(matchesArr.map((m) => (m && typeof m === 'object' ? (m as { path?: string }).path : '')).filter(Boolean)).size
+            : undefined;
+      const matchesCount =
+        typeof resultRec?.total_matches === 'number'
+          ? resultRec.total_matches
+          : matchesArr?.length;
+      if (queryRaw && filesCount != null && matchesCount != null) {
+        return withDur(`Searched ${quoteSearchQuery(queryRaw)} in ${filesCount} ${filesCount === 1 ? 'file' : 'files'}, ${matchesCount} ${matchesCount === 1 ? 'match' : 'matches'}`);
+      }
+      return withDur(queryRaw ? `Searched ${quoteSearchQuery(queryRaw)}` : 'Search');
+    }
     case 'command': {
-      const cmd = summary ?? (args != null && typeof args === 'object' && 'command' in args ? (args as { command?: string }).command : undefined) ?? verbOf(call) ?? 'command';
-      return withDur(`Ran \`${cmd}\``) + (exitCode != null ? ` exit ${exitCode}` : '') + (passed != null ? ` (${passed} passed)` : '');
+      const cmd =
+        (typeof argsRec?.command === 'string' && argsRec.command.trim() ? argsRec.command : undefined) ??
+        (typeof resultRec?.command === 'string' && resultRec.command.trim() ? resultRec.command : undefined) ??
+        summary ??
+        verbOf(call) ??
+        'command';
+      const exitPart = exitCode != null ? ` exit ${exitCode}` : '';
+      const passedPart = passed != null ? ` (${passed} passed)` : '';
+      return withDur(`Ran \`${cmd}\`${exitPart}${passedPart}`);
     }
-    case 'preview':
-      return withDur(summary ? `Viewed preview (${summary})` : 'Viewed preview');
-    case 'rename':
-      return withDur(target ? `Renamed ${target}` : 'Renamed') + (summary ? ` → ${summary}` : '');
+    case 'preview': {
+      const device =
+        summary ??
+        (typeof argsRec?.device === 'string' ? argsRec.device : undefined) ??
+        (resultRec?.overflow390px !== undefined || resultRec?.horizontal_overflow_at_390px !== undefined ? '390px' : undefined);
+      return withDur(device ? `Viewed preview (${device})` : 'Viewed preview');
+    }
+    case 'plan': {
+      const completed =
+        typeof resultRec?.completedCount === 'number'
+          ? resultRec.completedCount
+          : Array.isArray(argsRec?.steps)
+            ? argsRec.steps.filter((s) => s && typeof s === 'object' && (s as { status?: string }).status === 'completed').length
+            : undefined;
+      const total =
+        typeof resultRec?.stepsCount === 'number'
+          ? resultRec.stepsCount
+          : Array.isArray(argsRec?.steps)
+            ? argsRec.steps.length
+            : undefined;
+      const ratio = completed != null && total != null ? ` ${completed}/${total}` : summary ? ` ${summary}` : '';
+      return withDur(`Updated plan${ratio}`);
+    }
+    case 'rename': {
+      const fromPath = typeof argsRec?.from_path === 'string' ? argsRec.from_path : target;
+      const toPath = typeof argsRec?.to_path === 'string' ? argsRec.to_path : summary;
+      if (fromPath && toPath) {
+        return withDur(`Renamed ${fromPath} → ${toPath}`);
+      }
+      return withDur(target ? `Renamed ${target}` : 'Renamed');
+    }
     case 'delete':
       return withDur(target ? `Deleted ${target}` : 'Deleted');
     case 'error':
       return withDur(`Error: ${error ?? summary ?? 'Failed'}`);
     default:
-      return withDur(summary ?? call.tool);
+      return withDur(summary ?? call.label ?? call.tool);
   }
 }
 
@@ -224,18 +498,18 @@ export function ToolCallView({
   const human = toolCallHumanLine(grouped);
   const [expanded, setExpanded] = useState(open);
   const [raw, setRaw] = useState(false);
-  const iconKind = iconKindForTool(grouped.tool);
+  const iconKind = iconKindForTool(grouped.tool) ?? grouped.kind;
   const isRunning = grouped.status === 'running';
 
   return (
     <details
       className="agent-tool-call-view"
       open={expanded}
-      onToggle={() => setExpanded((prev) => !prev)}
+      onToggle={(e) => setExpanded((e.currentTarget as HTMLDetailsElement).open)}
       data-testid="agent-tool-call-view"
     >
       <summary className="agent-tool-call-summary" data-testid="agent-tool-call-summary">
-        <ToolIcon kind={iconKind ?? 'done'} size={13} strokeWidth={1.5} aria-hidden="true" />
+        <ToolIcon kind={iconKind ?? 'done'} tool={grouped.tool} status={grouped.status} size={16} strokeWidth={1.5} aria-hidden="true" />
         <span className="agent-tool-call-line"><strong>{human}</strong></span>
         {grouped.count > 1 && <span className="agent-tool-call-repeat" data-testid="agent-tool-call-repeat"> x {grouped.count}</span>}
         {isRunning && <span className="agent-tool-call-status" data-testid="agent-tool-call-running"> · Running</span>}
@@ -244,7 +518,14 @@ export function ToolCallView({
       <div className="agent-tool-call-body">
         {raw ? (
           <>
-            <pre className="agent-tool-call-raw" data-testid="agent-tool-call-raw">{formatJson(grouped.args ?? grouped.result ?? {})}</pre>
+            <pre className="agent-tool-call-raw" data-testid="agent-tool-call-raw">
+              {formatJson({
+                tool: grouped.tool,
+                ...(grouped.args !== undefined ? { args: grouped.args } : {}),
+                ...(grouped.result !== undefined ? { result: parseResultRecord(grouped.result) ?? grouped.result } : {}),
+                ...(grouped.error ? { error: grouped.error } : {}),
+              })}
+            </pre>
             <button type="button" className="agent-tool-call-raw-toggle" onClick={() => setRaw(false)}>Hide raw</button>
           </>
         ) : (
@@ -265,33 +546,291 @@ export interface ToolCallDetailPanelProps {
 }
 
 export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetailPanelProps) {
-  const { kind, target, diffFile, args, result, error, summary, timestamp } = call;
+  const { target, diffFile, args, result, error, summary, timestamp, detail, durationMs } = call;
+  const kind = call.kind ?? inferToolCallKind(call.tool);
+  const argsRec = asRecord(args);
+  const resultRec = parseResultRecord(result);
+
   const command =
-    args != null && typeof args === 'object' && 'command' in args ? (args as { command?: string }).command : undefined;
+    (typeof argsRec?.command === 'string' ? argsRec.command : undefined) ??
+    (typeof resultRec?.command === 'string' ? resultRec.command : undefined);
+  const exitCode =
+    typeof resultRec?.exitCode === 'number'
+      ? resultRec.exitCode
+      : typeof argsRec?.exitCode === 'number'
+        ? argsRec.exitCode
+        : undefined;
+  const cmdDurationMs =
+    typeof resultRec?.durationMs === 'number' ? resultRec.durationMs : durationMs;
+  const cmdStdout = typeof resultRec?.stdout === 'string' ? resultRec.stdout : '';
+  const cmdStderr = typeof resultRec?.stderr === 'string' ? resultRec.stderr : '';
+  const cmdOutput = typeof resultRec?.output === 'string' ? resultRec.output : (!cmdStdout && !cmdStderr && typeof result === 'string' && !resultRec ? result : '');
+  const cmdTruncated = Boolean(resultRec?.truncated);
+
+  const readFirstLines =
+    typeof resultRec?.content === 'string'
+      ? resultRec.content.split('\n').slice(0, 12).join('\n')
+      : detail ?? diffFile?.diff;
+  const readStart = typeof resultRec?.start_line === 'number' ? resultRec.start_line : typeof argsRec?.start_line === 'number' ? argsRec.start_line : undefined;
+  const readEnd = typeof resultRec?.end_line === 'number' ? resultRec.end_line : typeof argsRec?.end_line === 'number' ? argsRec.end_line : undefined;
+  const readTotal = typeof resultRec?.total_lines === 'number' ? resultRec.total_lines : undefined;
+  const readRangeLabel =
+    readStart != null && readEnd != null
+      ? `lines ${readStart}-${readEnd}${readTotal != null ? ` of ${readTotal}` : ''}`
+      : diffFile?.addedLines != null
+        ? `${diffFile.addedLines} lines`
+        : undefined;
+
+  const createFirstLines =
+    typeof resultRec?.firstLines === 'string'
+      ? resultRec.firstLines
+      : typeof argsRec?.content === 'string'
+        ? argsRec.content.split('\n').slice(0, 12).join('\n')
+        : detail ?? diffFile?.diff;
+
+  const searchMatches = Array.isArray(resultRec?.matches)
+    ? (resultRec.matches as Array<{ path?: string; line?: number; context?: string }>)
+    : [];
+
+  const fromPath = typeof argsRec?.from_path === 'string' ? argsRec.from_path : typeof resultRec?.from_path === 'string' ? resultRec.from_path : target;
+  const toPath = typeof argsRec?.to_path === 'string' ? argsRec.to_path : typeof resultRec?.to_path === 'string' ? resultRec.to_path : undefined;
+
+  const previewConsoleErrors = Array.isArray(resultRec?.consoleErrors)
+    ? resultRec.consoleErrors.length
+    : Array.isArray(resultRec?.console_errors)
+      ? resultRec.console_errors.length
+      : undefined;
+  const previewThumb =
+    typeof resultRec?.mobileScreenshotBase64 === 'string'
+      ? resultRec.mobileScreenshotBase64
+      : typeof resultRec?.desktopScreenshotBase64 === 'string'
+        ? resultRec.desktopScreenshotBase64
+        : undefined;
+  const previewDevice =
+    typeof argsRec?.device === 'string'
+      ? argsRec.device
+      : typeof resultRec?.mobileScreenshotBase64 === 'string' || resultRec?.horizontal_overflow_at_390px !== undefined || resultRec?.overflow390px !== undefined
+        ? '390px'
+        : summary ?? 'desktop';
+
+  const planSteps = Array.isArray(resultRec?.steps)
+    ? (resultRec.steps as Array<{ description?: string; status?: string }>)
+    : Array.isArray(argsRec?.steps)
+      ? (argsRec.steps as Array<{ description?: string; status?: string }>)
+      : [];
+
+  const [diffOpen, setDiffOpen] = useState(true);
+
   return (
     <div className="agent-tool-call-detail">
-      {target && (
+      {target && kind !== 'rename' && (
         <div className="agent-tool-call-field"><span className="agent-tool-call-label">Target</span><FileLink path={target} onOpenFile={onOpenFile} /></div>
+      )}
+      {kind === 'rename' && (
+        <>
+          {fromPath && <div className="agent-tool-call-field"><span className="agent-tool-call-label">From</span><FileLink path={fromPath} onOpenFile={onOpenFile} /></div>}
+          {toPath && <div className="agent-tool-call-field"><span className="agent-tool-call-label">To</span><FileLink path={toPath} onOpenFile={onOpenFile} /></div>}
+        </>
       )}
       {summary && <div className="agent-tool-call-field"><span className="agent-tool-call-label">Summary</span><span>{summary}</span></div>}
       {timestamp && <div className="agent-tool-call-field"><span className="agent-tool-call-label">Time</span><time>{timestamp}</time></div>}
-      {kind === 'read' && diffFile && (
-        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Range</span><span>{`${diffFile.addedLines ?? 0} lines`}</span></div>
+      {kind === 'read' && readRangeLabel && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Range</span><span>{readRangeLabel}</span></div>
+      )}
+      {kind === 'read' && readFirstLines && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Lines</span><pre className="agent-tool-call-preview">{readFirstLines}</pre></div>
       )}
       {kind === 'search' && (
-        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Query</span><span>{summary ?? ''}</span></div>
+        <>
+          <div className="agent-tool-call-field"><span className="agent-tool-call-label">Query</span><span>{typeof argsRec?.query === 'string' ? argsRec.query : summary ?? ''}</span></div>
+          {searchMatches.length > 0 && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Matches</span>
+              <ul className="agent-tool-call-matches" style={{ margin: 0, paddingLeft: 16, display: 'grid', gap: 4 }}>
+                {searchMatches.slice(0, 20).map((m, idx) => (
+                  <li key={idx} style={{ fontSize: 11 }}>
+                    {m.path ? <FileLink path={m.path} onOpenFile={onOpenFile} /> : null}
+                    {m.line != null ? `:${m.line}` : ''}
+                    {m.context ? ` — ${m.context}` : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
       )}
       {kind === 'edit' && diffFile && (
         <>
-          <div className="agent-tool-call-field"><span className="agent-tool-call-label">Change</span><span>{`+${diffFile.addedLines ?? 0} -${diffFile.removedLines ?? 0}`}</span></div>
-          <DiffView files={[diffFile]} scope="File edit" />
+          <div className="agent-tool-call-field">
+            <span className="agent-tool-call-label">Change</span>
+            <button
+              type="button"
+              className="agent-tool-call-diff-toggle"
+              data-testid={`button-action-diff-${call.id}`}
+              onClick={() => setDiffOpen((prev) => !prev)}
+            >
+              {`+${diffFile.addedLines ?? 0} -${diffFile.removedLines ?? 0}`}
+            </button>
+          </div>
+          {diffOpen && <DiffView files={[diffFile]} scope="File edit" />}
         </>
       )}
-      {(kind === 'read' || kind === 'create') && diffFile && (
-        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Preview</span><pre className="agent-tool-call-preview">{diffFile.diff ?? ''}</pre></div>
+      {kind === 'create' && createFirstLines && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Preview</span><pre className="agent-tool-call-preview">{createFirstLines}</pre></div>
       )}
       {kind === 'command' && (
-        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Command</span><CommandRow command={command ?? ''} onCopy={onCopy} /></div>
+        <>
+          <div className="agent-tool-call-field"><span className="agent-tool-call-label">Command</span><CommandRow command={command ?? ''} onCopy={onCopy} /></div>
+          {exitCode != null && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Exit code</span><span data-testid="agent-tool-call-exit-code">{exitCode}</span></div>
+          )}
+          {cmdDurationMs != null && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Duration</span><span>{formatDurationMs(cmdDurationMs)}</span></div>
+          )}
+          {cmdTruncated && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Truncated</span><span data-testid="agent-tool-call-truncated">Output truncated (~20 KB cap)</span></div>
+          )}
+          {(cmdStdout || cmdStderr || cmdOutput) && (
+            <details className="agent-tool-call-output-details" data-testid="agent-tool-call-command-output">
+              <summary>Output (stdout / stderr)</summary>
+              {cmdStdout && <pre className="agent-tool-call-preview">{cmdStdout}</pre>}
+              {cmdStderr && <pre className="agent-tool-call-preview agent-ui-output error">{cmdStderr}</pre>}
+              {!cmdStdout && !cmdStderr && cmdOutput && <pre className="agent-tool-call-preview">{cmdOutput}</pre>}
+            </details>
+          )}
+        </>
+      )}
+      {kind === 'preview' && (
+        <>
+          <div className="agent-tool-call-field"><span className="agent-tool-call-label">Device</span><span>{previewDevice}</span></div>
+          {previewConsoleErrors != null && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Console errors</span><span>{previewConsoleErrors}</span></div>
+          )}
+          {previewThumb && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Thumbnail</span>
+              <img src={`data:image/jpeg;base64,${previewThumb}`} alt={`Preview ${previewDevice}`} style={{ maxWidth: 220, borderRadius: 6 }} />
+            </div>
+          )}
+        </>
+      )}
+      {kind === 'plan' && planSteps.length > 0 && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">Steps</span>
+          <ul style={{ margin: 0, paddingLeft: 16 }}>
+            {planSteps.map((s, idx) => (
+              <li key={idx}>{`[${s.status ?? 'pending'}] ${s.description ?? ''}`}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {call.tool === 'multi_edit' && (Array.isArray(resultRec?.editedFiles) || Array.isArray(resultRec?.files)) && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">Files</span>
+          <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+            {((Array.isArray(resultRec.editedFiles) ? resultRec.editedFiles : resultRec.files) as Array<{ path?: string; addedLines?: number; removedLines?: number }>).map((f, idx) => (
+              <li key={idx}>
+                {f.path ? <FileLink path={f.path} onOpenFile={onOpenFile} /> : 'file'}
+                {` +${f.addedLines ?? 0} -${f.removedLines ?? 0}`}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {call.tool === 'code_outline' && Array.isArray(resultRec?.symbols) && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">Symbols</span>
+          <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+            {(resultRec.symbols as Array<{ name?: string; kind?: string; startLine?: number; endLine?: number }>).slice(0, 25).map((s, idx) => (
+              <li key={idx}>{`${s.kind ?? 'symbol'} ${s.name ?? ''} (L${s.startLine ?? '?'}-L${s.endLine ?? '?'})`}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {call.tool === 'find_references' && (Array.isArray(resultRec?.matches) || Array.isArray(resultRec?.references)) && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">References</span>
+          <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+            {((Array.isArray(resultRec.matches) ? resultRec.matches : resultRec.references) as Array<{ path?: string; line?: number; col?: number; snippet?: string }>).slice(0, 20).map((r, idx) => (
+              <li key={idx}>
+                {r.path ? <FileLink path={r.path} onOpenFile={onOpenFile} /> : null}
+                {`:${r.line ?? '?'}:${r.col ?? '?'} ${r.snippet ?? ''}`}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {call.tool === 'get_diagnostics' && Array.isArray(resultRec?.diagnostics) && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">Diagnostics</span>
+          {resultRec.diagnostics.length === 0 ? (
+            <span>No errors reported.</span>
+          ) : (
+            <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+              {(resultRec.diagnostics as Array<{ file?: string; line?: number; col?: number; message?: string }>).slice(0, 20).map((d, idx) => (
+                <li key={idx}>{`${d.file ?? '?'}:${d.line ?? 0}:${d.col ?? 0}: ${d.message ?? ''}`}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {call.tool === 'review_changes' && typeof resultRec?.patch === 'string' && resultRec.patch && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">Patch</span>
+          <pre className="agent-tool-call-preview">{resultRec.patch}</pre>
+        </div>
+      )}
+      {call.tool === 'git_inspect' && (typeof resultRec?.output === 'string' || typeof resultRec?.message === 'string') && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">Git</span>
+          <pre className="agent-tool-call-preview">{String(resultRec.output ?? resultRec.message ?? '')}</pre>
+        </div>
+      )}
+      {(typeof resultRec?.url === 'string' || typeof resultRec?.finalUrl === 'string') && call.tool === 'web_fetch' && (
+        <>
+          <div className="agent-tool-call-field"><span className="agent-tool-call-label">URL</span><span>{String(resultRec.url ?? resultRec.finalUrl)}</span></div>
+          {(typeof resultRec.statusCode === 'number' || typeof resultRec.status === 'number') && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">HTTP</span><span>{`${resultRec.statusCode ?? resultRec.status} (${resultRec.bytesFetched ?? resultRec.bytes ?? 0} bytes)`}</span></div>
+          )}
+        </>
+      )}
+      {call.tool === 'web_search' && Array.isArray(resultRec?.sources) && (
+        <div className="agent-tool-call-field">
+          <span className="agent-tool-call-label">Sources</span>
+          <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+            {(resultRec.sources as Array<{ title?: string; url?: string }>).map((src, idx) => (
+              <li key={idx}>{src.title ? `${src.title} — ${src.url ?? ''}` : src.url ?? ''}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {call.tool === 'ask_user' && typeof resultRec?.question === 'string' && (
+        <>
+          <div className="agent-tool-call-field"><span className="agent-tool-call-label">Question</span><span>{resultRec.question}</span></div>
+          {typeof resultRec.answer === 'string' && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Answer</span><span>{resultRec.answer}</span></div>
+          )}
+        </>
+      )}
+      {call.tool === 'update_project_notes' && typeof resultRec?.bytes === 'number' && (
+        <div className="agent-tool-call-field"><span className="agent-tool-call-label">Notes</span><span>{`EREN.md (${resultRec.bytes} / 8192 bytes)`}</span></div>
+      )}
+      {call.tool === 'preview_interact' && (Array.isArray(resultRec?.stepResults) || typeof resultRec?.reason === 'string') && (
+        <>
+          {typeof resultRec?.reason === 'string' && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Note</span><span>{resultRec.reason}</span></div>
+          )}
+          {Array.isArray(resultRec?.stepResults) && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Steps</span>
+              <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+                {(resultRec.stepResults as Array<{ action?: string; type?: string; ok?: boolean; detail?: string }>).map((sr, idx) => (
+                  <li key={idx}>{`${sr.ok ? '✓' : '✗'} ${sr.action ?? sr.type ?? 'step'}${sr.detail ? `: ${sr.detail}` : ''}`}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
       )}
       {error && <div className="agent-tool-call-field"><span className="agent-tool-call-label">Error</span><span className="agent-tool-call-error">{error}</span></div>}
     </div>
@@ -314,10 +853,22 @@ function FileLink({ path, onOpenFile }: { path: string; onOpenFile?: (path: stri
 }
 
 function CommandRow({ command, onCopy }: { command: string; onCopy?: (text: string) => void }) {
+  const [copied, setCopied] = useState(false);
+  const handleCopy = () => {
+    if (onCopy) {
+      onCopy(command);
+    } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(command).catch(() => undefined);
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  };
   return (
     <div className="agent-tool-call-command" data-testid="agent-tool-call-command">
       <code>{command}</code>
-      {onCopy && <button type="button" className="agent-tool-call-copy" onClick={() => onCopy(command)} data-testid="agent-tool-call-copy">Copy</button>}
+      <button type="button" className="agent-tool-call-copy" onClick={handleCopy} data-testid="agent-tool-call-copy">
+        {copied ? 'Copied' : 'Copy'}
+      </button>
     </div>
   );
 }
@@ -332,13 +883,13 @@ export type ToolCall = {
   id: string;
   tool: string;
   label?: string;
-  kind: 'read' | 'search' | 'edit' | 'create' | 'rename' | 'delete' | 'command' | 'preview' | 'error';
-  verb: string;
+  kind?: 'read' | 'search' | 'edit' | 'create' | 'rename' | 'delete' | 'command' | 'preview' | 'plan' | 'error';
+  verb?: string;
   target?: string;
   status: AgentUiStatus;
   summary?: string;
   args?: unknown;
-  result?: string;
+  result?: unknown;
   error?: string;
   durationMs?: number;
   timestamp?: string;
@@ -472,19 +1023,21 @@ export function groupConsecutiveToolCalls(calls: ToolCall[]): ToolCallGroup[] {
   return groups;
 }
 
-function statusLabel(status: AgentUiStatus | Stage['status'] | RunSummaryProps['status']): string {
+function statusLabel(status: AgentUiStatus | Stage['status'] | RunSummaryProps['status'] | 'working'): string {
   return status === 'success' || status === 'complete' || status === 'completed' ? 'Complete'
     : status === 'failed' ? 'Failed'
       : status === 'cancelled' ? 'Cancelled'
-        : status === 'running' || status === 'active' ? 'In progress'
+        : status === 'running' || status === 'active' || status === 'working' ? 'In progress'
           : status === 'waiting' ? 'Waiting' : status === 'blocked' ? 'Blocked' : 'Pending';
 }
 
-function StatusIcon({ status }: { status: AgentUiStatus | Stage['status'] | RunSummaryProps['status'] }) {
-  if (status === 'success' || status === 'complete' || status === 'completed') return <CircleCheck size={14} aria-hidden="true" />;
-  if (status === 'failed' || status === 'cancelled' || status === 'blocked') return <CircleAlert size={14} aria-hidden="true" />;
-  if (status === 'running' || status === 'active') return <LoaderCircle size={14} className="agent-ui-spin" aria-hidden="true" />;
-  return <Clock3 size={14} aria-hidden="true" />;
+function StatusIcon({ status }: { status: AgentUiStatus | Stage['status'] | RunSummaryProps['status'] | 'working' }) {
+  if (status === 'success' || status === 'complete' || status === 'completed') return <AppIcon name="states.success" size={14} />;
+  if (status === 'failed' || status === 'cancelled' || status === 'blocked') return <AppIcon name="states.error" size={14} />;
+  if (status === 'running' || status === 'active' || status === 'working') {
+    return <AnimatedIcon name="states.running" state="running" mode="loop" size={14} />;
+  }
+  return <AppIcon name="states.waiting" size={14} />;
 }
 
 function formatJson(value: unknown): string {
@@ -493,30 +1046,109 @@ function formatJson(value: unknown): string {
   try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
 
-function toolIconFor(tool: string, size = 16): ReactNode {
+function toolIconFor(tool: string, size = 16, status?: AgentUiStatus): ReactNode {
   const kind = iconKindForTool(tool);
-  if (kind) return <ToolIcon kind={kind} size={size} strokeWidth={1.5} aria-hidden="true" />;
+  const semantic = semanticForToolAction(tool, kind ?? undefined);
+  if (semantic) {
+    return status === 'running'
+      ? <AnimatedIcon name={semantic} state="running" mode="loop" size={size} />
+      : <AppIcon name={semantic} size={size} />;
+  }
   const normalized = tool.toLowerCase();
-  if (normalized.includes('diff') || normalized.includes('change') || normalized.includes('patch')) return <GitCompareArrows size={size} aria-hidden="true" />;
-  if (normalized.includes('approve') || normalized.includes('permission') || normalized.includes('write')) return <ShieldCheck size={size} aria-hidden="true" />;
-  return <Wrench size={size} aria-hidden="true" />;
+  if (normalized.includes('diff') || normalized.includes('change') || normalized.includes('patch')) {
+    return status === 'running'
+      ? <AnimatedIcon name="tools.diff" state="running" mode="loop" size={size} />
+      : <AppIcon name="tools.diff" size={size} />;
+  }
+  if (normalized.includes('approve') || normalized.includes('permission') || normalized.includes('write')) {
+    return status === 'running'
+      ? <AnimatedIcon name="tools.approve" state="running" mode="loop" size={size} />
+      : <AppIcon name="tools.approve" size={size} />;
+  }
+  return status === 'running'
+    ? <AnimatedIcon name="roles.fixer" state="running" mode="loop" size={size} />
+    : <AppIcon name="roles.fixer" size={size} />;
 }
 
-export function ToolGlyph({ tool, size = 17 }: { tool: string; size?: number }) {
-  return toolIconFor(tool, size);
+export function ToolGlyph({ tool, size = 17, status }: { tool: string; size?: number; status?: AgentUiStatus }) {
+  return toolIconFor(tool, size, status);
 }
 
 export function ToolCallCard({ call, defaultExpanded = false, icon }: { call: ToolCall | ToolCallGroup; defaultExpanded?: boolean; icon?: ReactNode }) {
   const [open, setOpen] = useState(defaultExpanded);
   const grouped = 'count' in call ? call : { ...call, count: 1, callIds: [call.id], equivalentCalls: [call] };
-  const detail = grouped.error ?? grouped.result ?? grouped.detail ?? formatJson(grouped.args);
-  // Format the human-readable detail line based on kind
-  let detailLine = "";
-  const kind = grouped.kind;
-    <div className="agent-ui-reasoning-body">
-      {summary && <p>{summary}</p>}
-      {content && <p>{content}</p>}
-    </div>
+  const detail =
+    grouped.error ??
+    (grouped.result !== undefined
+      ? typeof grouped.result === 'string'
+        ? grouped.result
+        : formatJson(grouped.result)
+      : undefined) ??
+    grouped.detail ??
+    formatJson(grouped.args);
+  const humanLine = grouped.label ?? toolCallHumanLine(grouped);
+  return (
+    <section className={`agent-ui-card agent-ui-tool-card ${grouped.status}`} data-testid={`card-tool-${grouped.id}`}>
+      <button
+        type="button"
+        className="agent-ui-tool-header"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+      >
+        <span className="agent-ui-tool-icon">{icon ?? toolIconFor(grouped.tool, 15, grouped.status)}</span>
+        <span className="agent-ui-tool-title">
+          <strong>{humanLine}</strong>
+          {grouped.summary && <small>{grouped.summary}</small>}
+        </span>
+        {grouped.count > 1 && (
+          <span className="agent-ui-tool-repeat">{grouped.count} calls</span>
+        )}
+        <span className="agent-ui-tool-status">
+          <StatusIcon status={grouped.status} />
+          <span>{statusLabel(grouped.status)}</span>
+        </span>
+        {detail && <AppIcon name="chrome.expand" size={14} className={open ? 'agent-ui-chevron open' : 'agent-ui-chevron'} />}
+      </button>
+      {open && detail && (
+        <pre className="agent-ui-tool-detail">{detail}</pre>
+      )}
+    </section>
+  );
+}
+
+export function ReasoningBlock({
+  title = 'Reasoning',
+  summary,
+  content,
+  status = 'complete',
+  defaultCollapsed = true,
+  stepCount,
+}: ReasoningBlockProps) {
+  const [open, setOpen] = useState(!defaultCollapsed);
+  return (
+    <details
+      className={`agent-ui-card agent-ui-reasoning ${status}`}
+      open={open}
+      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
+      data-testid="card-reasoning"
+    >
+      <summary className="agent-ui-reasoning-summary">
+        {status === 'working'
+          ? <AnimatedIcon name="tools.thinking" state="running" mode="loop" size={14} />
+          : <AppIcon name="tools.thinking" size={14} />}
+        <strong>{title}</strong>
+        {stepCount != null && <span className="agent-ui-reasoning-steps">{stepCount} steps</span>}
+        <span className="agent-ui-reasoning-status">
+          <StatusIcon status={status} />
+          <span>{statusLabel(status)}</span>
+        </span>
+      </summary>
+      <div className="agent-ui-reasoning-body">
+        {summary && <p>{summary}</p>}
+        {content && <p>{content}</p>}
+      </div>
+    </details>
+  );
 }
 
 function diffLineKind(line: string): 'added' | 'removed' | 'hunk' | 'context' {
@@ -577,15 +1209,15 @@ export function DiffView({ files, selectedPath, onSelect, scope = 'Current run' 
     }
   };
   return <section className="agent-ui-card agent-ui-diff-view" aria-label="File diff review" data-testid="view-diff">
-     <div className="agent-ui-section-heading"><div><span className="agent-ui-eyebrow"><GitCompareArrows size={12} /> File changes</span><strong>Line-level diff</strong></div><span className="agent-ui-diff-scope"><span>{scope}</span><strong>{files.length} {files.length === 1 ? 'file' : 'files'}</strong></span></div>
+     <div className="agent-ui-section-heading"><div><span className="agent-ui-eyebrow"><AppIcon name="tools.diff" size={12} /> File changes</span><strong>Line-level diff</strong></div><span className="agent-ui-diff-scope"><span>{scope}</span><strong>{files.length} {files.length === 1 ? 'file' : 'files'}</strong></span></div>
     <div className="agent-ui-diff-layout">
-       <nav className="agent-ui-file-list" aria-label="Changed files">{files.map((file) => <button type="button" key={file.path} className={file.path === activeFile.path ? 'selected' : ''} onClick={() => chooseFile(file.path)} data-testid={`button-diff-file-${file.path}`}><FileCode2 size={14} aria-hidden="true" /><span><strong>{file.path}</strong><small><em className={`agent-ui-operation ${file.operation ?? 'edit'}`}>{file.operation ?? 'edit'}</em><b>+{file.addedLines ?? 0}</b><i>−{file.removedLines ?? 0}</i></small></span>{file.path === activeFile.path && <ChevronRight size={14} aria-hidden="true" />}</button>)}</nav>
+       <nav className="agent-ui-file-list" aria-label="Changed files">{files.map((file) => <button type="button" key={file.path} className={file.path === activeFile.path ? 'selected' : ''} onClick={() => chooseFile(file.path)} data-testid={`button-diff-file-${file.path}`}><AppIcon name="chrome.fileCode" size={14} /><span><strong>{file.path}</strong><small><em className={`agent-ui-operation ${file.operation ?? 'edit'}`}>{file.operation ?? 'edit'}</em><b>+{file.addedLines ?? 0}</b><i>−{file.removedLines ?? 0}</i></small></span>{file.path === activeFile.path && <AppIcon name="chrome.chevronRight" size={14} />}</button>)}</nav>
       <div className="agent-ui-diff-main">
         <div className="agent-ui-diff-toolbar">
-          <span><Code2 size={13} /> {activeFile.language ?? activeFile.path.split('.').pop() ?? 'text'}</span>
+          <span><AppIcon name="chrome.code" size={13} /> {activeFile.language ?? activeFile.path.split('.').pop() ?? 'text'}</span>
           <span className="agent-ui-diff-stats"><b>+{activeFile.addedLines ?? 0}</b><i>−{activeFile.removedLines ?? 0}</i></span>
           <button type="button" className="agent-ui-copy-button" onClick={() => void copyDiff()} aria-label={copyState === 'failed' ? 'Copy diff failed' : copyState === 'copied' ? 'Diff copied' : 'Copy diff'} title={copyState === 'failed' ? 'Clipboard unavailable' : copyState === 'copied' ? 'Copied' : 'Copy diff'}>
-            {copyState === 'copied' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+            {copyState === 'copied' ? <AppIcon name="chrome.copied" size={13} /> : <AppIcon name="chrome.copy" size={13} />}
             <span>{copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy'}</span>
           </button>
         </div>
@@ -606,6 +1238,7 @@ export function ApprovalCard({
   onReject,
   approveLabel = 'Approve changes',
   rejectLabel = 'Reject',
+  approveBusy = false,
 }: {
   title: string;
   description: string;
@@ -616,13 +1249,14 @@ export function ApprovalCard({
   onReject?: () => void;
   approveLabel?: string;
   rejectLabel?: string;
+  approveBusy?: boolean;
 }) {
   const [showDiff, setShowDiff] = useState(false);
   const actionable = state === 'pending';
   return <section className={`agent-ui-card agent-ui-approval-card ${state}`} aria-label="Approval request" data-testid="card-approval">
-    <div className="agent-ui-approval-heading"><span className="agent-ui-card-icon"><LockKeyhole size={14} aria-hidden="true" /></span><div><span className="agent-ui-eyebrow"><ShieldCheck size={12} /> Approval boundary</span><h3>{title}</h3><p>{description}</p></div><span className="agent-ui-risk-label">{risk.toLowerCase()} risk</span></div>
-     {files.length > 0 && <div className="agent-ui-approval-files"><button type="button" className="agent-ui-disclosure-button" onClick={() => setShowDiff((value) => !value)} aria-expanded={showDiff} data-testid="button-approval-diff"><ChevronDown size={14} className={showDiff ? 'agent-ui-chevron open' : 'agent-ui-chevron'} />{showDiff ? 'Hide diff' : 'Review'} {files.length} changed {files.length === 1 ? 'file' : 'files'}</button>{showDiff && <DiffView files={files} scope="Approval request" />}</div>}
-    <div className="agent-ui-approval-footer"><span className="agent-ui-muted">{state === 'pending' ? 'Nothing is written until you approve.' : `Request ${state === 'approved' ? 'Complete' : state === 'rejected' ? 'Rejected' : 'Expired'}`}</span>{actionable && <div className="agent-ui-action-row"><button type="button" className="agent-ui-secondary-button" onClick={onReject} data-testid="button-approval-reject"><X size={14} />{rejectLabel}</button><button type="button" className="agent-ui-primary-button" onClick={onApprove} data-testid="button-approval-approve"><Check size={14} />{approveLabel}</button></div>}</div>
+    <div className="agent-ui-approval-heading"><span className="agent-ui-card-icon"><AppIcon name="chrome.lock" size={14} /></span><div><span className="agent-ui-eyebrow"><AppIcon name="tools.approve" size={12} /> Approval boundary</span><h3>{title}</h3><p>{description}</p></div><span className="agent-ui-risk-label">{risk.toLowerCase()} risk</span></div>
+     {files.length > 0 && <div className="agent-ui-approval-files"><button type="button" className="agent-ui-disclosure-button" onClick={() => setShowDiff((value) => !value)} aria-expanded={showDiff} data-testid="button-approval-diff"><AppIcon name="chrome.expand" size={14} className={showDiff ? 'agent-ui-chevron open' : 'agent-ui-chevron'} />{showDiff ? 'Hide diff' : 'Review'} {files.length} changed {files.length === 1 ? 'file' : 'files'}</button>{showDiff && <DiffView files={files} scope="Approval request" />}</div>}
+    <div className="agent-ui-approval-footer"><span className="agent-ui-muted">{state === 'pending' ? 'Nothing is written until you approve.' : `Request ${state === 'approved' ? 'Complete' : state === 'rejected' ? 'Rejected' : 'Expired'}`}</span>{actionable && <div className="agent-ui-action-row"><button type="button" className="agent-ui-secondary-button" onClick={onReject} disabled={approveBusy} data-testid="button-approval-reject"><AppIcon name="chrome.close" size={14} />{rejectLabel}</button><button type="button" className="agent-ui-primary-button" onClick={onApprove} disabled={approveBusy} data-testid="button-approval-approve">{approveBusy ? <AnimatedIcon name="tools.approve" state="running" mode="loop" size={14} /> : <AppIcon name="chrome.check" size={14} />}{approveLabel}</button></div>}</div>
   </section>;
 }
 
@@ -719,7 +1353,7 @@ export function AgentUiFoundationPreview() {
   const groupedCalls = useMemo(() => groupEquivalentToolCalls(agentUiFoundationMockData.toolCalls), []);
   const [approvalState, setApprovalState] = useState<ApprovalState>('pending');
   return <main className="agent-ui-preview" data-testid="agent-ui-foundation-preview">
-    <header className="agent-ui-preview-header"><div><span className="agent-ui-eyebrow"><Sparkles size={13} /> Standalone foundation preview</span><h1>Agent UI components</h1><p>Mock states only. These components are not connected to Chat, Normal Agent, Ruflo, or Antigravity yet.</p></div><span className="agent-ui-preview-note"><ShieldCheck size={14} /> Approval behavior stays callback-driven</span></header>
+    <header className="agent-ui-preview-header"><div><span className="agent-ui-eyebrow"><AppIcon name="chrome.sparkles" size={13} /> Standalone foundation preview</span><h1>Agent UI components</h1><p>Mock states only. These components are not connected to Chat, Normal Agent, Ruflo, or Antigravity yet.</p></div><span className="agent-ui-preview-note"><AppIcon name="tools.approve" size={14} /> Approval behavior stays callback-driven</span></header>
     <div className="agent-ui-preview-grid">
       <div className="agent-ui-preview-column"><h2>Tool and reasoning states</h2>{groupedCalls.map((call) => <ToolCallCard key={call.id} call={call} />)}<ReasoningBlock {...agentUiFoundationMockData.reasoning} stepCount={12} /><RunSummary title="Validation stopped safely" summary="The run is reviewable, but the failed stage needs a corrected proposal." status="failed" metrics={[{ label: 'Stages', value: '2/4', detail: 'complete' }, { label: 'Files', value: 2, detail: 'in scope' }, { label: 'Recovery', value: '0/2', detail: 'attempts used' }]} usage={{ inputTokens: 18420, outputTokens: 2690, totalTokens: 21110, estimatedCostUsd: 0.0142 }} onRetry={() => undefined} /></div>
       <div className="agent-ui-preview-column"><h2>Stages and approval</h2><StageLedger stages={agentUiFoundationMockData.stages} /><ApprovalCard title="Apply the reviewed foundation changes?" description="Review both files and approve only when the line-level diff matches the requested scope." files={agentUiFoundationMockData.files} state={approvalState} onApprove={() => setApprovalState('approved')} onReject={() => setApprovalState('rejected')} /></div>

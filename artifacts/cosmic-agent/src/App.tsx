@@ -26,18 +26,19 @@ import { ControlCenter } from '@/components/control-center';
 import { CopyButton } from '@/components/motion-primitives';
 import AntigravityPanel from '@/components/antigravity-panel';
 import { ErenPanel, ErenMultiTurnThread, type ErenChangedFile } from '@/components/eren-panel';
+import {
+  ErenLivePreviewPanel,
+  isHtmlPreviewPath,
+  loadPreviewPanelState,
+  savePreviewPanelState,
+} from '@/components/eren-live-preview-panel';
 import type { Stage, ToolCall } from '@/components/agent-ui-foundation';
 import type { NarrativeItem, NarrativeRunData } from '@/components/narrative-run';
 import { acceptRufloLiveEvent, parseRufloSseBlock } from './ruflo-live-client';
 import { RufloActivityPanel } from './ruflo-activity-panel';
 import { ProviderIcon, CosmicBrandMark } from '@/components/ai-brand-icons';
 import { MarkdownRenderer } from '@/components/markdown-renderer';
-import {
-  Aperture, Bot, Check, ChevronDown, CircleAlert, CircleCheck, Code2, Gauge, LockKeyhole, Menu, MoreHorizontal,
-  FileCode2, Layers,
-  Activity, Eye, GitBranch, Pencil, Plus, RefreshCw, Search, Send, ShieldCheck, Sparkles, Terminal, Trash2, Wrench, X, Square, Compass,
-  ArrowLeft, Github, KeyRound, LoaderCircle, LogIn, LogOut, Settings as SettingsIcon, Sun, Moon,
-} from 'lucide-react';
+import { AnimatedIcon, AppIcon } from './icons';
 import { Link, Route, Switch, useLocation, useParams, Router as WouterRouter } from 'wouter';
 
 import { PromptSkillsLibrary, type PromptItem, type SkillItem } from '@/components/prompt-skills-library';
@@ -47,6 +48,7 @@ const AgentUiFoundationPreview = lazy(() => import('@/components/agent-ui-founda
 const FileExplorerPage = lazy(() => import('@/pages/file-explorer'));
 const NarrativeRun = lazy(() => import('@/components/narrative-run').then((module) => ({ default: module.NarrativeRun })));
 const IndependentAgentWorkspace = lazy(() => import('@/components/independent-agent-workspace'));
+const DevIconsPage = lazy(() => import('@/pages/dev-icons'));
 
 const queryClient = new QueryClient();
 type Role = 'user' | 'assistant';
@@ -170,7 +172,7 @@ type ThemeMode = 'dark' | 'light';
 function ThemeToggle({ theme, onToggle }: { theme: ThemeMode; onToggle: () => void }) {
   const light = theme === 'light';
   return <button type="button" className="theme-toggle" onClick={onToggle} aria-label={light ? 'Switch to dark mode' : 'Switch to light mode'} aria-pressed={light} title={light ? 'Switch to dark mode' : 'Switch to light mode'}>
-    <span className="theme-toggle-icon">{light ? <Sun size={14} /> : <Moon size={14} />}</span>
+    <span className="theme-toggle-icon">{light ? <AppIcon name="chrome.theme.light" size={14} /> : <AppIcon name="chrome.theme.dark" size={14} />}</span>
     <span>{light ? 'Sky Glass' : 'Dark mode'}</span>
   </button>;
 }
@@ -247,8 +249,8 @@ function AuthScreen({ onAuthenticated, theme, onToggleTheme }: { onAuthenticated
   };
   return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={onToggleTheme} /><section className="auth-card">
      <div className="auth-brand"><ProductBrand expanded iconSize={17} /></div><AnonymousPrompt />
-    <div className="auth-heading"><span className="repo-kicker"><LogIn size={12} /> Private workspace</span><h1>{mode === 'login' ? 'Welcome back' : 'Create your workspace'}</h1><p>{mode === 'login' ? 'Sign in to continue your private, reviewable coding sessions.' : 'Create an account to keep your sessions and integrations private.'}</p></div>
-     <form className="auth-form" onSubmit={submit}><label>Email<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required /></label><label>Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={8} required /></label>{error && <div className="auth-error" role="alert" aria-live="polite">{error}</div>}<button className="auth-submit" disabled={busy} aria-busy={busy}>{busy ? <LoaderCircle className="spin" size={15} /> : <LogIn size={15} />}{mode === 'login' ? 'Sign in' : 'Register'}</button></form>
+    <div className="auth-heading"><span className="repo-kicker"><AppIcon name="chrome.login" size={12} /> Private workspace</span><h1>{mode === 'login' ? 'Welcome back' : 'Create your workspace'}</h1><p>{mode === 'login' ? 'Sign in to continue your private, reviewable coding sessions.' : 'Create an account to keep your sessions and integrations private.'}</p></div>
+     <form className="auth-form" onSubmit={submit}><label>Email<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required /></label><label>Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={8} required /></label>{error && <div className="auth-error" role="alert" aria-live="polite">{error}</div>}<button className="auth-submit" disabled={busy} aria-busy={busy}>{busy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={15} /> : <AppIcon name="chrome.login" size={15} />}{mode === 'login' ? 'Sign in' : 'Register'}</button></form>
     <button className="auth-switch" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setError(''); }}>{mode === 'login' ? 'Need an account? Register' : 'Already have an account? Sign in'}</button>
   </section></main>;
 }
@@ -284,26 +286,29 @@ function AnonymousPrompt() {
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Sign in to continue.'); }
     finally { setBusy(false); }
   };
-  return <div className="anonymous-prompt"><form onSubmit={submit}><label>Try one informational question<input value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask a general question…" disabled={busy} /></label><button className="auth-submit" disabled={busy || !prompt.trim()}>{busy ? <LoaderCircle className="spin" size={15} /> : <Send size={15} />} Ask without signing in</button></form>{answer && <div className="anonymous-answer" role="status"><strong>Answer</strong><p>{answer}</p><small>Sign in to ask another question or use your private workspace.</small></div>}{error && <div className="auth-error" role="alert">{error}</div>}</div>;
+  return <div className="anonymous-prompt"><form onSubmit={submit}><label>Try one informational question<input value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask a general question…" disabled={busy} /></label><button className="auth-submit" disabled={busy || !prompt.trim()}>{busy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={15} /> : <AppIcon name="chrome.send" size={15} />} Ask without signing in</button></form>{answer && <div className="anonymous-answer" role="status"><strong>Answer</strong><p>{answer}</p><small>Sign in to ask another question or use your private workspace.</small></div>}{error && <div className="auth-error" role="alert">{error}</div>}</div>;
 }
 
-function ComposerModePicker({ mode, open, onToggle, onChange }: { mode: ComposerMode; open: boolean; onToggle: () => void; onChange: (mode: ComposerMode) => void }) {
+function ComposerModePicker({ mode, open, isRunning = false, onToggle, onChange }: { mode: ComposerMode; open: boolean; isRunning?: boolean; onToggle: () => void; onChange: (mode: ComposerMode) => void }) {
   const label = mode === 'ruflo' ? 'Ruflo Mode' : mode === 'agent' ? 'Normal Agent' : mode === 'antigravity' ? 'Antigravity' : mode === 'eren' ? 'Eren' : mode === 'independent-agent' ? 'Agent Mode' : 'Chat';
   const options: Array<{ value: ComposerMode; label: string; description: string; icon: ReactNode }> = [
-    { value: 'chat', label: 'Chat', description: 'Conversation and technical reasoning', icon: <Bot size={13} /> },
-    { value: 'agent', label: 'Normal Agent', description: 'Approval-gated repository changes', icon: <Terminal size={13} /> },
-    { value: 'ruflo', label: 'Ruflo Mode', description: 'Bounded inspection, approval-gated changes', icon: <Activity size={13} /> },
-    { value: 'antigravity', label: 'Antigravity', description: 'Read your project and propose approval-gated changes', icon: <Compass size={13} /> },
-    { value: 'eren', label: 'Eren', description: 'Eren: fast single agent, edits files directly, undo available', icon: <Sparkles size={13} /> },
-    { value: 'independent-agent', label: 'Agent Mode', description: 'Autonomous coding with real workspace tools', icon: <Code2 size={13} /> },
+    { value: 'chat', label: 'Chat', description: 'Conversation and technical reasoning', icon: <AppIcon name="modes.chat" size={13} /> },
+    { value: 'agent', label: 'Normal Agent', description: 'Approval-gated repository changes', icon: <AppIcon name="modes.agent" size={13} /> },
+    { value: 'ruflo', label: 'Ruflo Mode', description: 'Bounded inspection, approval-gated changes', icon: <AppIcon name="modes.ruflo" size={13} /> },
+    { value: 'antigravity', label: 'Antigravity', description: 'Read your project and propose approval-gated changes', icon: <AppIcon name="modes.antigravity" size={13} /> },
+    { value: 'eren', label: 'Eren', description: 'Eren: fast single agent, edits files directly, undo available', icon: <AppIcon name="modes.eren" size={13} /> },
+    { value: 'independent-agent', label: 'Agent Mode', description: 'Autonomous coding with real workspace tools', icon: <AppIcon name="modes.independent-agent" size={13} /> },
   ];
   const activeOption = options.find((opt) => opt.value === mode);
+  const triggerIcon = isRunning
+    ? <AnimatedIcon name={`modes.${mode}.running`} state="running" mode="loop" size={13} />
+    : activeOption?.icon;
   return <div className="composer-mode-picker">
-    <button type="button" className="composer-plus" onClick={onToggle} aria-label="Choose agent mode" aria-haspopup="listbox" aria-expanded={open}><Plus size={15} /></button>
+    <button type="button" className="composer-plus" onClick={onToggle} aria-label="Choose agent mode" aria-haspopup="listbox" aria-expanded={open}><AppIcon name="chrome.plus" size={15} /></button>
     <button type="button" className={`mode-trigger ${mode}`} onClick={onToggle} aria-haspopup="listbox" aria-expanded={open} data-testid="button-mode-switcher">
-      <span className="mode-trigger-icon">{activeOption?.icon}</span>
+      <span className="mode-trigger-icon">{triggerIcon}</span>
       <span>{label}</span>
-      <ChevronDown size={13} />
+      <AppIcon name="chrome.expand" size={13} />
     </button>
     {open && <div className="composer-mode-menu" role="listbox" aria-label="Agent mode">{options.map((option) => (
       <button
@@ -320,7 +325,7 @@ function ComposerModePicker({ mode, open, onToggle, onChange }: { mode: Composer
           <strong>{option.label}</strong>
           <small>{option.description}</small>
         </span>
-        {mode === option.value && <Check size={14} className="mode-option-check" />}
+        {mode === option.value && <AppIcon name="chrome.check" size={14} className="mode-option-check" />}
       </button>
     ))}</div>}
   </div>;
@@ -342,7 +347,7 @@ function GitHubSettings({ onClose, onBack, notify, embedded = false }: { onClose
   const validate = async () => { setBusy(true); setError(''); try { const next = await apiJson<GitHubStatus>('/api/settings/github/validate', { method: 'POST' }); setStatus(next); notify(next.status === 'connected' ? 'GitHub token is valid.' : `GitHub status: ${next.status.replace('_', ' ')}`); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not validate GitHub token.'); } finally { setBusy(false); } };
   const remove = async () => { setBusy(true); setError(''); try { setStatus(await apiJson<GitHubStatus>('/api/settings/github', { method: 'DELETE' })); notify('GitHub disconnected.'); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not remove GitHub token.'); } finally { setBusy(false); } };
   const label = status?.status === 'not_connected' || !status ? 'Not Connected' : status.status === 'rate_limited' ? 'Rate Limited' : status.status === 'invalid' ? 'Invalid' : status.status === 'unavailable' ? 'Unavailable' : 'Connected';
-  return <aside className={`settings-panel ${embedded ? 'control-center-embedded-settings' : ''}`}><div className="settings-head"><div><span className="repo-kicker"><SettingsIcon size={12} /> {embedded ? 'Control Center / Integrations' : 'Settings'}</span><strong>Integrations</strong></div><div className="settings-head-actions">{onBack && <button className="icon-button" onClick={onBack} aria-label="Back to integrations overview"><ArrowLeft size={16} /></button>}<button className="icon-button" onClick={onClose} aria-label="Close settings"><X size={17} /></button></div></div><div className="settings-content"><div className="integration-title"><Github size={22} /><div><strong>GitHub</strong><small>Repository access for private projects</small></div><span className={`integration-status ${status?.status ?? 'not_connected'}`}>{label}</span></div><form className="github-form" onSubmit={save}><label>GitHub Personal Access Token<input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder="ghp_••••••••••••" autoComplete="off" required /></label><small className="settings-note"><KeyRound size={13} /> Encrypted on the server. It never appears in responses, logs, or agent context.</small><div className="settings-actions"><button className="settings-primary" disabled={busy || !token.trim()}>{busy ? <LoaderCircle className="spin" size={14} /> : null}Save</button>{status?.status !== 'not_connected' && <><button type="button" className="settings-button" onClick={() => void validate()} disabled={busy}>Validate</button><button type="button" className="settings-danger" onClick={() => void remove()} disabled={busy}>Remove</button></>}</div></form>{error && <div className="auth-error" role="alert">{error}</div>}</div></aside>;
+  return <aside className={`settings-panel ${embedded ? 'control-center-embedded-settings' : ''}`}><div className="settings-head"><div><span className="repo-kicker"><AppIcon name="chrome.settings" size={12} /> {embedded ? 'Control Center / Integrations' : 'Settings'}</span><strong>Integrations</strong></div><div className="settings-head-actions">{onBack && <button className="icon-button" onClick={onBack} aria-label="Back to integrations overview"><AppIcon name="chrome.back" size={16} /></button>}<button className="icon-button" onClick={onClose} aria-label="Close settings"><AppIcon name="chrome.close" size={17} /></button></div></div><div className="settings-content"><div className="integration-title"><AppIcon name="chrome.github" size={22} /><div><strong>GitHub</strong><small>Repository access for private projects</small></div><span className={`integration-status ${status?.status ?? 'not_connected'}`}>{label}</span></div><form className="github-form" onSubmit={save}><label>GitHub Personal Access Token<input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder="ghp_••••••••••••" autoComplete="off" required /></label><small className="settings-note"><AppIcon name="chrome.key" size={13} /> Encrypted on the server. It never appears in responses, logs, or agent context.</small><div className="settings-actions"><button className="settings-primary" disabled={busy || !token.trim()}>{busy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={14} /> : null}Save</button>{status?.status !== 'not_connected' && <><button type="button" className="settings-button" onClick={() => void validate()} disabled={busy}>Validate</button><button type="button" className="settings-danger" onClick={() => void remove()} disabled={busy}>Remove</button></>}</div></form>{error && <div className="auth-error" role="alert">{error}</div>}</div></aside>;
 }
 
 function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview, onBrowseFiles, onConnectRepository, onOpenLibrary }: {
@@ -367,35 +372,35 @@ function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview
   return <div className="explore-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}>
     <section className="explore-dialog" role="dialog" aria-modal="true" aria-labelledby="explore-dialog-title">
       <div className="explore-dialog-head">
-        <div className="explore-dialog-title"><div className="explore-dialog-icon"><Compass size={17} /></div><div><span className="repo-kicker">Workspace explorer</span><h2 id="explore-dialog-title">Explore your project</h2></div></div>
-        <button className="icon-button" type="button" onClick={onClose} aria-label="Close Explore"><X size={17} /></button>
+        <div className="explore-dialog-title"><div className="explore-dialog-icon"><AppIcon name="chrome.compass" size={17} /></div><div><span className="repo-kicker">Workspace explorer</span><h2 id="explore-dialog-title">Explore your project</h2></div></div>
+        <button className="icon-button" type="button" onClick={onClose} aria-label="Close Explore"><AppIcon name="chrome.close" size={17} /></button>
       </div>
       <p className="explore-dialog-intro">Choose how you want to inspect the project. Live previews use the existing approved runtime; GitHub browsing stays read-only.</p>
       <div className="explore-source-grid">
         <article className="explore-source-card local">
-          <div className="explore-source-heading"><div className="explore-source-mark"><Eye size={15} /></div><div><strong>Local workspace</strong><span>{localPreviewAvailable ? 'Approved runtime available' : 'Approval required for live preview'}</span></div></div>
+          <div className="explore-source-heading"><div className="explore-source-mark"><AppIcon name="chrome.eye" size={15} /></div><div><strong>Local workspace</strong><span>{localPreviewAvailable ? 'Approved runtime available' : 'Approval required for live preview'}</span></div></div>
           <p>{localPreviewAvailable ? 'Open the current approved workspace build in the dedicated preview runtime.' : 'A live workspace preview becomes available after a change is approved and validated. No unapproved code is executed.'}</p>
           <div className="explore-source-actions">
-            <button type="button" className="explore-primary" onClick={onPreview} disabled={!localPreviewAvailable}><Eye size={14} /> {localPreviewAvailable ? 'Open live preview' : 'Preview not ready'}</button>
-            <button type="button" className="explore-secondary" onClick={onBrowseFiles}><FileCode2 size={14} /> Browse workspace</button>
+            <button type="button" className="explore-primary" onClick={onPreview} disabled={!localPreviewAvailable}><AppIcon name="chrome.eye" size={14} /> {localPreviewAvailable ? 'Open live preview' : 'Preview not ready'}</button>
+            <button type="button" className="explore-secondary" onClick={onBrowseFiles}><AppIcon name="chrome.fileCode" size={14} /> Browse workspace</button>
           </div>
         </article>
         <article className="explore-source-card github">
-          <div className="explore-source-heading"><div className="explore-source-mark"><Github size={15} /></div><div><strong>{repository ? `${repository.owner}/${repository.name}` : 'GitHub repository'}</strong><span>{repository ? 'Read-only source view' : 'Not connected'}</span></div></div>
+          <div className="explore-source-heading"><div className="explore-source-mark"><AppIcon name="chrome.github" size={15} /></div><div><strong>{repository ? `${repository.owner}/${repository.name}` : 'GitHub repository'}</strong><span>{repository ? 'Read-only source view' : 'Not connected'}</span></div></div>
           <p>{repository ? 'Arbitrary GitHub repositories are not executed here. Browse their tree and source safely in the read-only file explorer.' : 'Connect GitHub to browse a repository without granting this workspace permission to run arbitrary remote code.'}</p>
           <div className="explore-source-actions">
-            {repository ? <button type="button" className="explore-secondary" onClick={onBrowseFiles}><FileCode2 size={14} /> Browse GitHub files</button> : <button type="button" className="explore-secondary" onClick={onConnectRepository}><Github size={14} /> Connect GitHub</button>}
+            {repository ? <button type="button" className="explore-secondary" onClick={onBrowseFiles}><AppIcon name="chrome.fileCode" size={14} /> Browse GitHub files</button> : <button type="button" className="explore-secondary" onClick={onConnectRepository}><AppIcon name="chrome.github" size={14} /> Connect GitHub</button>}
           </div>
         </article>
         <article className="explore-source-card library">
-          <div className="explore-source-heading"><div className="explore-source-mark"><Sparkles size={15} /></div><div><strong>Prompt &amp; Skills</strong><span>Curated AI library · 270+ Prompts · 450+ Skills</span></div></div>
+          <div className="explore-source-heading"><div className="explore-source-mark"><AppIcon name="chrome.sparkles" size={15} /></div><div><strong>Prompt &amp; Skills</strong><span>Curated AI library · 270+ Prompts · 450+ Skills</span></div></div>
           <p>Discover high-quality prompts and reusable Agent Skills. Attach them with one click to guide any AI agent mode in your workspace.</p>
           <div className="explore-source-actions">
-            <button type="button" className="explore-primary" onClick={onOpenLibrary}><Sparkles size={14} /> Open Prompt &amp; Skills</button>
+            <button type="button" className="explore-primary" onClick={onOpenLibrary}><AppIcon name="chrome.sparkles" size={14} /> Open Prompt &amp; Skills</button>
           </div>
         </article>
       </div>
-      <div className="explore-dialog-note"><ShieldCheck size={14} /><span>Preview access remains tied to the existing approval and validation checks.</span></div>
+      <div className="explore-dialog-note"><AppIcon name="chrome.shield" size={14} /><span>Preview access remains tied to the existing approval and validation checks.</span></div>
     </section>
   </div>;
 }
@@ -468,8 +473,20 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     } catch { return ''; }
   });
   const [erenOptimisticPrompt, setErenOptimisticPrompt] = useState<{ task: string; timestamp?: string } | null>(null);
-  const [erenStatus, setErenStatus] = useState<'running' | 'completed' | 'failed' | 'cancelled' | 'paused' | null>(null);
+  const [erenStatus, setErenStatus] = useState<'running' | 'completed' | 'failed' | 'cancelled' | 'paused' | 'waiting_for_user' | null>(null);
   const [isStartingEren, setIsStartingEren] = useState(false);
+  const [erenChangedFiles, setErenChangedFiles] = useState<ErenChangedFile[]>([]);
+  const [erenPreviewOpen, setErenPreviewOpen] = useState<boolean>(() =>
+    Boolean(loadPreviewPanelState(user.id, localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default').open),
+  );
+  const [erenPreviewDismissed, setErenPreviewDismissed] = useState<boolean>(() =>
+    Boolean(loadPreviewPanelState(user.id, localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default').dismissed),
+  );
+  const [erenPreviewSplitPct, setErenPreviewSplitPct] = useState<number>(() =>
+    loadPreviewPanelState(user.id, localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default').splitWidthPct,
+  );
+  const [erenPreviewTargetPath, setErenPreviewTargetPath] = useState<string | null>(null);
+  const chatAppRef = useRef<HTMLDivElement>(null);
   const [editingId, setEditingId] = useState('');
   const [repository, setRepository] = useState<RepositoryRef | null>(() => {
     try { return JSON.parse(localStorage.getItem(repositoryKey) ?? 'null') as RepositoryRef | null; } catch { return null; }
@@ -506,6 +523,12 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   // retry / double-fire of the same intent hits the server-side idempotency
   // registry and returns the existing session instead of starting a duplicate.
   const erenClientRequestIdRef = useRef<string | null>(null);
+  const erenSendInFlightRef = useRef(false);
+  const isComposingRef = useRef(false);
+  const createClientRequestId = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const active = conversations.find((conversation) => conversation.id === activeId) ?? null;
@@ -532,6 +555,60 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       }
     } catch { /* ignore */ }
   }, [erenConversationId, erenSessionId, erenTask, erenStorageKey]);
+
+  useEffect(() => {
+    const saved = loadPreviewPanelState(user.id, projectId);
+    setErenPreviewOpen(Boolean(saved.open));
+    setErenPreviewDismissed(Boolean(saved.dismissed));
+    setErenPreviewSplitPct(saved.splitWidthPct);
+    setErenChangedFiles([]);
+  }, [user.id, projectId]);
+
+  useEffect(() => {
+    savePreviewPanelState(user.id, projectId, {
+      open: erenPreviewOpen,
+      dismissed: erenPreviewDismissed,
+      splitWidthPct: erenPreviewSplitPct,
+    });
+  }, [user.id, projectId, erenPreviewOpen, erenPreviewDismissed, erenPreviewSplitPct]);
+
+  useEffect(() => {
+    if (composerMode !== 'eren' || erenPreviewDismissed || erenPreviewOpen) return;
+    if (erenChangedFiles.some((cf) => isHtmlPreviewPath(cf.path))) {
+      setErenPreviewOpen(true);
+      return;
+    }
+    let cancelled = false;
+    void fetch(`/api/eren/preview/info?projectId=${encodeURIComponent(projectId)}`, withSessionInit())
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { hasEntryFile?: boolean } | null) => {
+        if (!cancelled && data?.hasEntryFile && !erenPreviewDismissed) {
+          setErenPreviewOpen(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [composerMode, projectId, erenChangedFiles, erenPreviewDismissed, erenPreviewOpen]);
+
+  const startErenPreviewResize = (event: React.MouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const container = chatAppRef.current;
+    if (!container) return;
+    const onMove = (moveEvent: MouseEvent) => {
+      const rect = container.getBoundingClientRect();
+      const rawPct = ((rect.right - moveEvent.clientX) / Math.max(1, rect.width)) * 100;
+      const clamped = Math.min(68, Math.max(26, Math.round(rawPct)));
+      setErenPreviewSplitPct(clamped);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   useEffect(() => {
     if (!modelOpen && !composerMenuOpen) return;
@@ -969,136 +1046,161 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
         : composerMode === 'independent-agent'
           ? 'Autonomous coding · real workspace tools'
       : 'Conversation and technical reasoning';
+
+  const startErenTurn = async (text: string, options?: { alreadyLocked?: boolean }) => {
+    if (!selectedModel || !text.trim()) {
+      if (options?.alreadyLocked) {
+        erenSendInFlightRef.current = false;
+        erenClientRequestIdRef.current = null;
+      }
+      return;
+    }
+    if (!options?.alreadyLocked && (erenSendInFlightRef.current || isStartingEren)) return;
+    erenSendInFlightRef.current = true;
+    const executionEpoch = executionEpochRef.current;
+    setProposalRequest(text);
+    setErenTask(text);
+    setErenOptimisticPrompt({ task: text, timestamp: new Date().toISOString() });
+    setErenSessionId('');
+    setErenStatus('running');
+    setIsStartingEren(true);
+    const targetConvId = erenConversationId || (active?.mode === 'eren' ? active.id : undefined);
+    const clientRequestId =
+      erenClientRequestIdRef.current ?? createClientRequestId();
+    erenClientRequestIdRef.current = clientRequestId;
+
+    try {
+      const next = await apiJson<{
+        sessionId: string;
+        conversationId: string;
+        status: string;
+        deduplicated?: boolean;
+        replayed?: boolean;
+        clientRequestId?: string;
+      }>('/api/eren/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task: text,
+          projectId,
+          model: selectedModel.id,
+          clientRequestId,
+          ...(targetConvId ? { conversationId: targetConvId } : {}),
+        }),
+      });
+      if (!next.sessionId) throw new Error('Eren did not return a session.');
+      if (executionEpoch !== executionEpochRef.current) return;
+      setErenSessionId(next.sessionId);
+      if (next.conversationId) {
+        setErenConversationId(next.conversationId);
+        setActiveId(next.conversationId);
+        setConversations((current) => {
+          const exists = current.some((c) => c.id === next.conversationId);
+          if (exists) {
+            return current.map((c) =>
+              c.id === next.conversationId
+                ? { ...c, updatedAt: Date.now() }
+                : c,
+            );
+          }
+          return [
+            {
+              id: next.conversationId,
+              title: text.slice(0, 100),
+              modelId: selectedModel.id,
+              mode: 'eren',
+              messages: [],
+              updatedAt: Date.now(),
+              projectId,
+            },
+            ...current,
+          ];
+        });
+      }
+    } catch (error) {
+      if (executionEpoch === executionEpochRef.current) {
+        notify(error instanceof Error ? error.message : 'Could not start Eren.');
+        setErenTask('');
+        setErenStatus(null);
+        setErenOptimisticPrompt(null);
+      }
+    } finally {
+      erenSendInFlightRef.current = false;
+      erenClientRequestIdRef.current = null;
+      if (executionEpoch === executionEpochRef.current) setIsStartingEren(false);
+    }
+  };
+
    const handleSend = async (event?: FormEvent) => {
     event?.preventDefault();
     const rawDraft = draft.trim();
     if ((!rawDraft && !attachedPrompt) || !historyReady || isStreaming || isProposing || isStartingRuflo || isStartingAntigravity || isStartingEren || !selectedModel) return;
+    if (composerMode === 'eren' && erenSendInFlightRef.current) return;
 
-    const promptItem = attachedPrompt;
-    const skillsToInject = [...selectedSkills];
-
-    let baseTask = rawDraft;
-    if (promptItem) {
-      baseTask = rawDraft ? `${promptItem.content}\n\n[User Additional Instructions]:\n${rawDraft}` : promptItem.content;
+    const lockedErenSend = composerMode === 'eren';
+    let handedOffToErenTurn = false;
+    if (lockedErenSend) {
+      erenSendInFlightRef.current = true;
+      erenClientRequestIdRef.current = erenClientRequestIdRef.current ?? createClientRequestId();
     }
 
-    let effectiveTask = baseTask;
-    let injectedSkillNames: string[] = [];
+    try {
+      const promptItem = attachedPrompt;
+      const skillsToInject = [...selectedSkills];
 
-    if (skillsToInject.length > 0) {
-      try {
-        const resolution = await apiJson<{ contextBlock: string; injectedSkills: string[]; missingDependencies: string[] }>(
-          '/api/library/skills/resolve-context',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              skillIds: skillsToInject.map((s) => s.id),
-              task: baseTask,
-            }),
-          }
-        );
-        if (resolution.contextBlock) {
-          effectiveTask = `${resolution.contextBlock}\n\n${baseTask}`;
-          injectedSkillNames = resolution.injectedSkills;
-        }
-      } catch (err) {
-        console.warn('Could not resolve skills context:', err);
+      let baseTask = rawDraft;
+      if (promptItem) {
+        baseTask = rawDraft ? `${promptItem.content}\n\n[User Additional Instructions]:\n${rawDraft}` : promptItem.content;
       }
-    }
 
-    if (promptItem) {
-      void apiJson('/api/library/saved/recent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ itemType: 'prompt', itemId: promptItem.id }),
-      }).catch(() => {});
-    }
-    for (const skill of skillsToInject) {
-      void apiJson('/api/library/saved/recent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ itemType: 'skill', itemId: skill.id }),
-      }).catch(() => {});
-    }
+      let effectiveTask = baseTask;
+      let injectedSkillNames: string[] = [];
 
-    setAttachedPrompt(null);
-    const text = effectiveTask;
-    if (composerMode === 'eren') {
-      const executionEpoch = executionEpochRef.current;
-      setProposalRequest(text);
-      setDraft('');
-      setErenTask(text);
-      setErenOptimisticPrompt({ task: text, timestamp: new Date().toISOString() });
-      setErenSessionId('');
-      setErenStatus('running');
-      setIsStartingEren(true);
-      const targetConvId = erenConversationId || (active?.mode === 'eren' ? active.id : undefined);
-      const clientRequestId =
-        erenClientRequestIdRef.current ?? crypto.randomUUID();
-      erenClientRequestIdRef.current = clientRequestId;
+      if (skillsToInject.length > 0) {
+        try {
+          const resolution = await apiJson<{ contextBlock: string; injectedSkills: string[]; missingDependencies: string[] }>(
+            '/api/library/skills/resolve-context',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                skillIds: skillsToInject.map((s) => s.id),
+                task: baseTask,
+              }),
+            }
+          );
+          if (resolution.contextBlock) {
+            effectiveTask = `${resolution.contextBlock}\n\n${baseTask}`;
+            injectedSkillNames = resolution.injectedSkills;
+          }
+        } catch (err) {
+          console.warn('Could not resolve skills context:', err);
+        }
+      }
 
-      try {
-        const next = await apiJson<{
-          sessionId: string;
-          conversationId: string;
-          status: string;
-          deduplicated?: boolean;
-          replayed?: boolean;
-          clientRequestId?: string;
-        }>('/api/eren/sessions', {
+      if (promptItem) {
+        void apiJson('/api/library/saved/recent', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            task: text,
-            projectId,
-            model: selectedModel.id,
-            clientRequestId,
-            ...(targetConvId ? { conversationId: targetConvId } : {}),
-          }),
-        });
-        if (!next.sessionId) throw new Error('Eren did not return a session.');
-        if (executionEpoch !== executionEpochRef.current) return;
-        setErenSessionId(next.sessionId);
-        erenClientRequestIdRef.current = null;
-        if (next.conversationId) {
-          setErenConversationId(next.conversationId);
-          setActiveId(next.conversationId);
-          setConversations((current) => {
-            const exists = current.some((c) => c.id === next.conversationId);
-            if (exists) {
-              return current.map((c) =>
-                c.id === next.conversationId
-                  ? { ...c, updatedAt: Date.now() }
-                  : c,
-              );
-            }
-            return [
-              {
-                id: next.conversationId,
-                title: text.slice(0, 100),
-                modelId: selectedModel.id,
-                mode: 'eren',
-                messages: [],
-                updatedAt: Date.now(),
-                projectId,
-              },
-              ...current,
-            ];
-          });
-        }
-      } catch (error) {
-        if (executionEpoch === executionEpochRef.current) {
-          notify(error instanceof Error ? error.message : 'Could not start Eren.');
-          setErenTask('');
-          setErenStatus(null);
-          setErenOptimisticPrompt(null);
-        }
-      } finally {
-        if (executionEpoch === executionEpochRef.current) setIsStartingEren(false);
+          body: JSON.stringify({ itemType: 'prompt', itemId: promptItem.id }),
+        }).catch(() => {});
       }
-      return;
-    }
+      for (const skill of skillsToInject) {
+        void apiJson('/api/library/saved/recent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ itemType: 'skill', itemId: skill.id }),
+        }).catch(() => {});
+      }
+
+      setAttachedPrompt(null);
+      const text = effectiveTask;
+      if (composerMode === 'eren') {
+        setDraft('');
+        handedOffToErenTurn = true;
+        await startErenTurn(text, { alreadyLocked: true });
+        return;
+      }
     if (composerMode === 'antigravity') {
       const executionEpoch = executionEpochRef.current;
       setProposalRequest(text);
@@ -1234,12 +1336,32 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
          catch (persistError) { notify(persistError instanceof Error ? `Response could not be saved: ${persistError.message}` : 'Response could not be saved.'); }
        }
     } finally { setIsStreaming(false); abortRef.current = null; }
+    } finally {
+      if (lockedErenSend && !handedOffToErenTurn) {
+        erenSendInFlightRef.current = false;
+        erenClientRequestIdRef.current = null;
+      }
+    }
   };
   const retry = (message: ChatMessage) => {
     const previous = active?.messages[active.messages.findIndex((item) => item.id === message.id) - 1];
     if (previous?.role === 'user') { setDraft(previous.content); window.setTimeout(() => void handleSend(), 0); }
   };
-  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void handleSend(); } };
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const native = event.nativeEvent as globalThis.KeyboardEvent;
+    if (
+      native.isComposing ||
+      isComposingRef.current ||
+      event.keyCode === 229 ||
+      native.keyCode === 229
+    ) {
+      return;
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      void handleSend();
+    }
+  };
   const onScroll = () => { if (!scrollRef.current) return; const distance = scrollRef.current.scrollHeight - scrollRef.current.scrollTop - scrollRef.current.clientHeight; stickToBottom.current = distance < 120; };
   const chatNarrative: NarrativeRunData | undefined = active?.messages.length ? {
     id: active.id,
@@ -1350,45 +1472,81 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     </Suspense>;
   }
 
-  return <div className="chat-app">
+  return <div
+    ref={chatAppRef}
+    className={`chat-app ${composerMode === 'eren' && erenPreviewOpen ? 'has-eren-preview' : ''}`}
+    style={composerMode === 'eren' && erenPreviewOpen ? ({ '--eren-preview-width': `${erenPreviewSplitPct}%` } as React.CSSProperties) : undefined}
+  >
     <aside className={`conversation-sidebar ${sidebarOpen ? 'is-open' : ''}`}>
-       <div className="sidebar-brand"><ProductBrand expanded /><button className="icon-button mobile-close" onClick={() => setSidebarOpen(false)} aria-label="Close conversation history"><X size={17} /></button></div>
-       <div className="project-switcher"><select aria-label="Switch project" value={projectId} onChange={(event) => selectProject(event.target.value)}><option value="default">Default project</option>{projects.filter((item) => item.projectId !== 'default').map((item) => <option value={item.projectId} key={item.projectId}>{item.name}</option>)}</select><button type="button" onClick={() => void createProject()} aria-label="Create project"><Plus size={14} /></button>{activeProject?.role === 'owner' && activeProject.projectId !== 'default' && <button type="button" onClick={() => void renameProject()} aria-label="Rename project"><Pencil size={14} /></button>}</div>
-      <button className="new-chat-button" onClick={newChat}><Plus size={17} /> New chat <span>⌘ K</span></button>
-      <label className="conversation-search"><Search size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search conversations" aria-label="Search conversations" /></label>
+       <div className="sidebar-brand"><ProductBrand expanded /><button className="icon-button mobile-close" onClick={() => setSidebarOpen(false)} aria-label="Close conversation history"><AppIcon name="chrome.close" size={17} /></button></div>
+       <div className="project-switcher"><select aria-label="Switch project" value={projectId} onChange={(event) => selectProject(event.target.value)}><option value="default">Default project</option>{projects.filter((item) => item.projectId !== 'default').map((item) => <option value={item.projectId} key={item.projectId}>{item.name}</option>)}</select><button type="button" onClick={() => void createProject()} aria-label="Create project"><AppIcon name="chrome.plus" size={14} /></button>{activeProject?.role === 'owner' && activeProject.projectId !== 'default' && <button type="button" onClick={() => void renameProject()} aria-label="Rename project"><AppIcon name="chrome.edit" size={14} /></button>}</div>
+      <button className="new-chat-button" onClick={newChat}><AppIcon name="chrome.plus" size={17} /> New chat <span>⌘ K</span></button>
+      <label className="conversation-search"><AppIcon name="chrome.search" size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search conversations" aria-label="Search conversations" /></label>
       <div className="history-label">Recent conversations</div>
       <div className="history-list">{filteredConversations.length ? filteredConversations.map((conversation) => <div className={`history-item ${conversation.id === activeId ? 'active' : ''}`} key={conversation.id}>
         {editingId === conversation.id ? <input autoFocus defaultValue={conversation.title} onBlur={(event) => { const value = event.target.value.trim(); if (value) setConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, title: value } : item)); setEditingId(''); }} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} /> : <button className="history-main" onClick={() => selectConversation(conversation.id)}><span>{conversation.title}</span><small>{conversation.messages.length ? `${conversation.messages.length} messages` : 'Empty chat'}</small></button>}
-        <div className="history-actions"><button onClick={() => { setEditingId(conversation.id); }} aria-label={`Rename ${conversation.title}`}><Pencil size={13} /></button><button onClick={() => deleteConversation(conversation.id)} aria-label={`Delete ${conversation.title}`}><Trash2 size={13} /></button></div>
+        <div className="history-actions"><button onClick={() => { setEditingId(conversation.id); }} aria-label={`Rename ${conversation.title}`}><AppIcon name="chrome.edit" size={13} /></button><button onClick={() => deleteConversation(conversation.id)} aria-label={`Delete ${conversation.title}`}><AppIcon name="chrome.trash" size={13} /></button></div>
       </div>) : <div className="history-empty">{search ? 'No matching chats' : 'Your conversations will appear here.'}</div>}</div>
        <div className="sidebar-bottom">
         <div className="sidebar-workspace-tools">
           {repository && <button className="context-indicator" onClick={() => setRepositoryOpen(true)}><span className="status-dot" /> {repository.owner}/{repository.name}{contextPaths.length ? ` · ${contextPaths.length} files` : ''}</button>}
-          {previewProposalId && <Link className="preview-toggle" href={`/preview/${encodeURIComponent(previewProposalId)}`}><Eye size={14} /> Preview</Link>}
-          <button className="resource-toggle" onClick={() => setResourceOpen((open) => !open)} aria-label="Toggle resource status"><Activity size={15} /> Resources</button>
-          <button className="repo-toggle" onClick={() => setRepositoryOpen((open) => !open)} aria-label="Toggle repository explorer"><GitBranch size={15} /> Repository</button>
+          {previewProposalId && <Link className="preview-toggle" href={`/preview/${encodeURIComponent(previewProposalId)}`}><AppIcon name="chrome.eye" size={14} /> Preview</Link>}
+          <button className="resource-toggle" onClick={() => setResourceOpen((open) => !open)} aria-label="Toggle resource status"><AppIcon name="chrome.activity" size={15} /> Resources</button>
+          <button className="repo-toggle" onClick={() => setRepositoryOpen((open) => !open)} aria-label="Toggle repository explorer"><AppIcon name="chrome.branch" size={15} /> Repository</button>
         </div>
-        <button className="clear-history" onClick={() => { if (window.confirm('Clear all conversation history?')) { setConversations([]); setActiveId(''); notify('Conversation history cleared'); } }}><Trash2 size={15} /> Clear history</button>
-        <div className="sidebar-account"><div className="account-avatar">{user.email.slice(0, 2).toUpperCase()}</div><div><strong>{user.email}</strong><small>Private workspace</small></div><button className="account-menu-button" onClick={() => setSettingsOpen(true)} aria-label="Open settings"><SettingsIcon size={15} /></button><button className="account-menu-button" onClick={() => void apiJson('/api/auth/logout', { method: 'POST' }).then(onLogout)} aria-label="Sign out"><LogOut size={15} /></button></div>
+        <button className="clear-history" onClick={() => { if (window.confirm('Clear all conversation history?')) { setConversations([]); setActiveId(''); notify('Conversation history cleared'); } }}><AppIcon name="chrome.trash" size={15} /> Clear history</button>
+        <div className="sidebar-account"><div className="account-avatar">{user.email.slice(0, 2).toUpperCase()}</div><div><strong>{user.email}</strong><small>Private workspace</small></div><button className="account-menu-button" onClick={() => setSettingsOpen(true)} aria-label="Open settings"><AppIcon name="chrome.settings" size={15} /></button><button className="account-menu-button" onClick={() => void apiJson('/api/auth/logout', { method: 'POST' }).then(onLogout)} aria-label="Sign out"><AppIcon name="chrome.logout" size={15} /></button></div>
        </div>
     </aside>
     {sidebarOpen && <button className="drawer-overlay" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar" />}
      <main className="chat-main">
           <header className="chat-header">
             <div className="header-title">
-              <button className="icon-button menu-button" onClick={() => setSidebarOpen(true)} aria-label="Back to conversations"><ArrowLeft size={18} /></button>
+              <button className="icon-button menu-button" onClick={() => setSidebarOpen(true)} aria-label="Back to conversations"><AppIcon name="chrome.back" size={18} /></button>
               <strong className="header-mode-name">{composerMode === 'ruflo' ? 'Ruflo Mode' : composerMode === 'agent' ? 'Normal Agent' : composerMode === 'antigravity' ? 'Antigravity' : composerMode === 'eren' ? 'Eren' : 'Chat'}</strong>
               {composerMode === 'eren' && erenStatus && (
                 <span className={`eren-header-status status-${erenStatus}`} data-testid="status-eren-header">
-                  {erenStatus === 'running' ? 'Running' : erenStatus === 'completed' ? 'Ready' : erenStatus === 'failed' ? 'Stopped' : 'Cancelled'}
+                  {erenStatus === 'running'
+                    ? 'Running'
+                    : erenStatus === 'waiting_for_user'
+                      ? 'Waiting'
+                      : erenStatus === 'paused'
+                        ? 'Paused'
+                        : erenStatus === 'completed'
+                          ? 'Ready'
+                          : erenStatus === 'failed'
+                            ? 'Stopped'
+                            : 'Cancelled'}
                 </span>
               )}
             </div>
-            <div className="header-actions"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>
+            <div className="header-actions">
+              {composerMode === 'eren' && (
+                <button
+                  type="button"
+                  className={`preview-toggle ${erenPreviewOpen ? 'active' : ''}`}
+                  onClick={() => {
+                    if (erenPreviewOpen) {
+                      setErenPreviewOpen(false);
+                      setErenPreviewDismissed(true);
+                    } else {
+                      setErenPreviewDismissed(false);
+                      setErenPreviewOpen(true);
+                    }
+                  }}
+                  aria-pressed={erenPreviewOpen}
+                  data-testid="button-toggle-eren-preview"
+                >
+                  <AppIcon name="chrome.eye" size={14} />
+                  <span>{erenPreviewOpen ? 'Hide preview' : 'Live preview'}</span>
+                </button>
+              )}
+              <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+            </div>
           </header>
         <div className="message-scroll" ref={scrollRef} onScroll={onScroll}>
        <div className="message-column">
-         {!chatNarrative && !proposal && !rufloProposal && !antigravityProposal && !isProposing && !isStartingRuflo && !agentSession && !rufloSession && !antigravitySessionId && !isStartingAntigravity && !erenSessionId && !isStartingEren
+         {!chatNarrative && !proposal && !rufloProposal && !antigravityProposal && !isProposing && !isStartingRuflo && !agentSession && !rufloSession && !antigravitySessionId && !isStartingAntigravity && !erenConversationId && !erenSessionId && !isStartingEren
            ? <EmptyState onPrompt={(prompt) => setDraft(prompt)} />
            : <>
              {composerMode === 'chat' && !isProposing && chatNarrative && <NarrativeRun run={chatNarrative} />}
@@ -1415,11 +1573,22 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                        setErenOptimisticPrompt(null);
                      }
                    }}
-                   onOpenPreview={(_files: ErenChangedFile[]) => {
-                     if (erenSessionId && !previewProposalId) {
-                       setPreviewProposalId(`eren-${erenSessionId}`);
+                   onChangedFiles={(files: ErenChangedFile[]) => setErenChangedFiles(files)}
+                   onOpenFile={(filePath: string) => {
+                     if (isHtmlPreviewPath(filePath)) {
+                       setErenPreviewDismissed(false);
+                       setErenPreviewTargetPath(filePath);
+                       setErenPreviewOpen(true);
+                       return;
                      }
-                     setExploreOpen(true);
+                     setLocation(`/files?projectId=${encodeURIComponent(projectId)}&path=${encodeURIComponent(filePath)}&readonly=1`);
+                   }}
+                   onOpenPreview={(files: ErenChangedFile[]) => {
+                     setErenChangedFiles(files);
+                     setErenPreviewDismissed(false);
+                     const firstHtml = files.find((f) => isHtmlPreviewPath(f.path));
+                     if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
+                     setErenPreviewOpen(true);
                    }}
                  />
                ) : (
@@ -1428,11 +1597,22 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                    projectId={projectId}
                    activeTask={erenTask || proposalRequest}
                    onStatusChange={(nextStatus) => setErenStatus(nextStatus)}
-                   onOpenPreview={(_files: ErenChangedFile[]) => {
-                     if (erenSessionId && !previewProposalId) {
-                       setPreviewProposalId(`eren-${erenSessionId}`);
+                   onChangedFiles={(files) => setErenChangedFiles(files)}
+                   onOpenFile={(filePath: string) => {
+                     if (isHtmlPreviewPath(filePath)) {
+                       setErenPreviewDismissed(false);
+                       setErenPreviewTargetPath(filePath);
+                       setErenPreviewOpen(true);
+                       return;
                      }
-                     setExploreOpen(true);
+                     setLocation(`/files?projectId=${encodeURIComponent(projectId)}&path=${encodeURIComponent(filePath)}&readonly=1`);
+                   }}
+                   onOpenPreview={(files: ErenChangedFile[]) => {
+                     setErenChangedFiles(files);
+                     setErenPreviewDismissed(false);
+                     const firstHtml = files.find((f) => isHtmlPreviewPath(f.path));
+                     if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
+                     setErenPreviewOpen(true);
                    }}
                  />
                )
@@ -1447,12 +1627,12 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
        </div>
        </div>
        <div className="composer-wrap">
-         {contextPaths.length > 0 && <div className="context-chips" aria-label="Selected repository context">{contextPaths.map((path) => <button key={path} onClick={() => setContextPaths((current) => current.filter((item) => item !== path))}>@{path} <X size={11} /></button>)}</div>}
+         {contextPaths.length > 0 && <div className="context-chips" aria-label="Selected repository context">{contextPaths.map((path) => <button key={path} onClick={() => setContextPaths((current) => current.filter((item) => item !== path))}>@{path} <AppIcon name="chrome.close" size={11} /></button>)}</div>}
          {(attachedPrompt || selectedSkills.length > 0) && (
             <div className="composer-attachments-row" aria-label="Active prompt and skills">
               {attachedPrompt && (
                 <div className="composer-attachment-pill prompt-pill">
-                  <Sparkles size={12} />
+                  <AppIcon name="chrome.sparkles" size={12} />
                   <span className="attachment-title">Prompt: <strong>{attachedPrompt.title}</strong></span>
                   <button
                     type="button"
@@ -1468,13 +1648,13 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                     onClick={() => setAttachedPrompt(null)}
                     aria-label="Remove prompt"
                   >
-                    <X size={12} />
+                    <AppIcon name="chrome.close" size={12} />
                   </button>
                 </div>
               )}
               {selectedSkills.map((skill) => (
                 <div key={skill.id} className="composer-attachment-pill skill-pill">
-                  <Layers size={12} />
+                  <AppIcon name="chrome.layers" size={12} />
                   <span className="attachment-title">Skill: <strong>{skill.name}</strong></span>
                   <button
                     type="button"
@@ -1482,7 +1662,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                     onClick={() => setSelectedSkills((current) => current.filter((s) => s.id !== skill.id))}
                     aria-label={`Remove ${skill.name}`}
                   >
-                    <X size={12} />
+                    <AppIcon name="chrome.close" size={12} />
                   </button>
                 </div>
               ))}
@@ -1490,15 +1670,30 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           )}
          <form className="composer" onSubmit={handleSend}>
            <div className="composer-input-row">
-             <button type="button" className="explore-trigger" onClick={() => setExploreOpen(true)} aria-haspopup="dialog" aria-expanded={exploreOpen}><Compass size={15} /><span>Explore</span></button>
-             <button type="button" className="library-quick-trigger" onClick={() => setLibraryOpen(true)} title="Open Prompt &amp; Skills Library (Ctrl/Cmd+K)" aria-label="Open Prompt &amp; Skills Library"><Sparkles size={14} /><span>Skills</span></button>
-              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKeyDown} placeholder={composerMode === 'ruflo' ? 'Describe what Ruflo should inspect…' : composerMode === 'antigravity' ? 'Give Antigravity a research or sandbox task…' : composerMode === 'eren' ? 'Tell Eren what to edit or build…' : repository ? 'Ask about this repository…' : 'Ask Cosmic Agent anything…'} rows={1} aria-label="Message Cosmic Agent" />
+             <button type="button" className="explore-trigger" onClick={() => setExploreOpen(true)} aria-haspopup="dialog" aria-expanded={exploreOpen}><AppIcon name="chrome.compass" size={15} /><span>Explore</span></button>
+             <button type="button" className="library-quick-trigger" onClick={() => setLibraryOpen(true)} title="Open Prompt &amp; Skills Library (Ctrl/Cmd+K)" aria-label="Open Prompt &amp; Skills Library"><AppIcon name="chrome.sparkles" size={14} /><span>Skills</span></button>
+              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKeyDown} onCompositionStart={() => { isComposingRef.current = true; }} onCompositionEnd={() => { isComposingRef.current = false; }} placeholder={composerMode === 'ruflo' ? 'Describe what Ruflo should inspect…' : composerMode === 'antigravity' ? 'Give Antigravity a research or sandbox task…' : composerMode === 'eren' ? 'Tell Eren what to edit or build…' : repository ? 'Ask about this repository…' : 'Ask Cosmic Agent anything…'} rows={1} aria-label="Message Cosmic Agent" />
            </div>
            <div className="composer-bottom">
              <div className="composer-meta">
-               <ComposerModePicker mode={composerMode} open={composerMenuOpen} onToggle={() => setComposerMenuOpen((open) => !open)} onChange={selectComposerMode} />
+               <ComposerModePicker
+                 mode={composerMode}
+                 open={composerMenuOpen}
+                 isRunning={
+                   isStreaming ||
+                   isProposing ||
+                   isStartingRuflo ||
+                   isStartingAntigravity ||
+                   isStartingEren ||
+                   (composerMode === 'agent' && agentSession?.status === 'running') ||
+                   (composerMode === 'ruflo' && rufloSession?.status === 'running') ||
+                   (composerMode === 'eren' && erenStatus === 'running')
+                 }
+                 onToggle={() => setComposerMenuOpen((open) => !open)}
+                 onChange={selectComposerMode}
+               />
                <div className="model-picker">
-                 <button type="button" className="model-trigger" onClick={() => setModelOpen((open) => !open)} aria-haspopup="listbox" aria-expanded={modelOpen}><ProviderIcon provider={selectedModel.provider} modelId={selectedModel.id} size={14} colored /><span>{selectedModel.displayName}</span><ChevronDown size={14} /></button>
+                 <button type="button" className="model-trigger" onClick={() => setModelOpen((open) => !open)} aria-haspopup="listbox" aria-expanded={modelOpen}><ProviderIcon provider={selectedModel.provider} modelId={selectedModel.id} size={14} colored /><span>{selectedModel.displayName}</span><AppIcon name="chrome.expand" size={14} /></button>
                  {modelOpen && <div className="model-menu">
                    <section className="model-gateway-status" aria-label="Gateway status">
                      <div className="model-gateway-status-heading">
@@ -1510,7 +1705,9 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                          disabled={refreshGatewayModelsMutation.isPending}
                          onClick={() => void refreshGatewayCatalogs()}
                        >
-                         <RefreshCw size={13} className={refreshGatewayModelsMutation.isPending ? 'gateway-refresh-spinning' : ''} />
+                         {refreshGatewayModelsMutation.isPending
+                           ? <AnimatedIcon name="chrome.refresh" state="running" mode="loop" size={13} />
+                           : <AppIcon name="chrome.refresh" size={13} />}
                        </button>
                      </div>
                      {gatewayStatuses?.map((status) => <div className="model-gateway-row" key={status.provider}>
@@ -1555,7 +1752,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                                <em className="paid-slower-badge" style={{ fontSize: '10px', opacity: 0.75, marginRight: '4px' }}>paid/slower</em>
                              ) : null}
                              {model.releaseStage === 'preview' && <em>Preview</em>}
-                             {isSelected && <Check size={14} />}
+                             {isSelected && <AppIcon name="chrome.check" size={14} />}
                            </span>
                          </button>
                        );
@@ -1566,15 +1763,43 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                <span className="composer-hint">Enter to send · Shift + Enter for newline</span>
              </div>
              {isStreaming || isProposing
-               ? <button type="button" className="stop-button" onClick={() => { abortRef.current?.abort(); setIsProposing(false); }}><Square size={13} fill="currentColor" /> Stop</button>
+               ? <button type="button" className="stop-button" onClick={() => { abortRef.current?.abort(); setIsProposing(false); }}><AppIcon name="chrome.stop" size={13} fill="currentColor" /> Stop</button>
                 : isStartingRuflo || isStartingAntigravity || isStartingEren
-                  ? <button type="button" className={`send-button ${composerMode === 'antigravity' ? 'antigravity-send-button' : ''}`} disabled aria-label={composerMode === 'antigravity' ? 'Starting Antigravity' : composerMode === 'eren' ? 'Starting Eren' : 'Starting Ruflo'}><LoaderCircle className="spin" size={16} /></button>
-                 : <button type="submit" className="send-button" disabled={!draft.trim() && !attachedPrompt} aria-label="Send message"><Send size={16} /></button>}
+                  ? <button type="button" className={`send-button ${composerMode === 'antigravity' ? 'antigravity-send-button' : ''}`} disabled aria-label={composerMode === 'antigravity' ? 'Starting Antigravity' : composerMode === 'eren' ? 'Starting Eren' : 'Starting Ruflo'}><AnimatedIcon name="states.running" state="running" mode="loop" size={16} /></button>
+                 : <button type="submit" className="send-button" disabled={!draft.trim() && !attachedPrompt} aria-label="Send message"><AppIcon name="chrome.send" size={16} /></button>}
            </div>
          </form>
           <p className="composer-disclaimer">{composerMode === 'eren' ? modeDescription : `${modeDescription} · ${composerMode === 'ruflo' ? 'Changes require explicit approval.' : composerMode === 'antigravity' ? 'Antigravity can read your project and propose changes — nothing is applied without your explicit approval' : 'Approval never writes without your confirmation.'}`}</p>
        </div>
     </main>
+    {composerMode === 'eren' && erenPreviewOpen && (
+      <>
+        <div
+          className="eren-preview-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize live preview panel"
+          onMouseDown={startErenPreviewResize}
+        />
+        <div className="eren-live-preview-dock">
+          <ErenLivePreviewPanel
+            open={erenPreviewOpen}
+            projectId={projectId}
+            userId={user.id}
+            changedFiles={erenChangedFiles}
+            requestedPath={erenPreviewTargetPath}
+            onConsumeRequestedPath={() => setErenPreviewTargetPath(null)}
+            onDismiss={() => {
+              setErenPreviewOpen(false);
+              setErenPreviewDismissed(true);
+            }}
+            onAskErenToFix={(fixPrompt) => {
+              void startErenTurn(fixPrompt);
+            }}
+          />
+        </div>
+      </>
+    )}
     <RepositoryPanel open={repositoryOpen} repository={repository} onRepositoryChange={(next) => { setRepository(next); if (!next) setContextPaths([]); }} contextPaths={contextPaths} onAddContext={(path) => setContextPaths((current) => current.includes(path) ? current : [...current, path])} onRemoveContext={(path) => setContextPaths((current) => current.filter((item) => item !== path))} onClose={() => setRepositoryOpen(false)} />
      {resourceOpen && <button className="drawer-overlay resource-overlay" onClick={() => setResourceOpen(false)} aria-label="Close resource status" />}
      <ResourceStatusPanel open={resourceOpen} onClose={() => setResourceOpen(false)} />
@@ -1611,7 +1836,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                 <span className="repo-kicker">Prompt Attachment</span>
                 <h3 id="edit-prompt-title">{editingPrompt.title}</h3>
               </div>
-              <button type="button" className="icon-button" onClick={() => setEditingPrompt(null)} aria-label="Close edit"><X size={16} /></button>
+              <button type="button" className="icon-button" onClick={() => setEditingPrompt(null)} aria-label="Close edit"><AppIcon name="chrome.close" size={16} /></button>
             </div>
             <div className="prompt-edit-body">
               <textarea
@@ -1638,10 +1863,10 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
 
 function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void }) {
   const suggestions: Array<{ label: string; prompt: string; icon: ReactNode }> = [
-    { label: 'Explain this code', prompt: 'Walk me through a piece of code and highlight the most important decisions.', icon: <Code2 size={15} /> },
-    { label: 'Help me build a React component', prompt: 'Help me build a polished, accessible React component from scratch.', icon: <Sparkles size={15} /> },
-    { label: 'Debug this error', prompt: 'Help me understand this error and create a focused fix.', icon: <Wrench size={15} /> },
-    { label: 'Design an architecture', prompt: 'Help me compare architecture options for a new software project.', icon: <Compass size={15} /> },
+    { label: 'Explain this code', prompt: 'Walk me through a piece of code and highlight the most important decisions.', icon: <AppIcon name="chrome.code" size={15} /> },
+    { label: 'Help me build a React component', prompt: 'Help me build a polished, accessible React component from scratch.', icon: <AppIcon name="chrome.sparkles" size={15} /> },
+    { label: 'Debug this error', prompt: 'Help me understand this error and create a focused fix.', icon: <AppIcon name="roles.fixer" size={15} /> },
+    { label: 'Design an architecture', prompt: 'Help me compare architecture options for a new software project.', icon: <AppIcon name="chrome.compass" size={15} /> },
   ];
   return <div className="empty-state">
     <div className="empty-orb"><CosmicBrandMark size={38} /></div>
@@ -1655,7 +1880,7 @@ function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void }) {
             <strong>{label}</strong>
             <small>{prompt}</small>
           </span>
-          <Send size={13} className="prompt-card-arrow" />
+          <AppIcon name="chrome.send" size={13} className="prompt-card-arrow" />
         </button>
       ))}
     </div>
@@ -1791,7 +2016,7 @@ function MessageBubble({ message, onRetry, onEdit, userEmail }: { message: ChatM
       {message.error ? (
         <div className="error-panel">
           <p>{message.content}</p>
-          <button onClick={onRetry}><RefreshCw size={14} /> Retry</button>
+          <button onClick={onRetry}><AppIcon name="chrome.refresh" size={14} /> Retry</button>
         </div>
       ) : message.role === 'assistant' ? (
         <MarkdownRenderer content={message.content} />
@@ -1801,12 +2026,12 @@ function MessageBubble({ message, onRetry, onEdit, userEmail }: { message: ChatM
             <div className="message-applied-meta" aria-label="Attached prompt and skills">
               {message.attachedPromptTitle && (
                 <span className="message-applied-pill prompt">
-                  <Sparkles size={11} /> {message.attachedPromptTitle}
+                  <AppIcon name="chrome.sparkles" size={11} /> {message.attachedPromptTitle}
                 </span>
               )}
               {message.attachedSkills?.map((skillName) => (
                 <span key={skillName} className="message-applied-pill skill">
-                  <Layers size={11} /> {skillName}
+                  <AppIcon name="chrome.layers" size={11} /> {skillName}
                 </span>
               ))}
             </div>
@@ -1819,9 +2044,9 @@ function MessageBubble({ message, onRetry, onEdit, userEmail }: { message: ChatM
         <div className="message-actions">
           <CopyButton text={message.content} />
           {message.role === 'assistant' ? (
-            <button onClick={onRetry} title="Regenerate response"><RefreshCw size={13} /> Regenerate</button>
+            <button onClick={onRetry} title="Regenerate response"><AppIcon name="chrome.refresh" size={13} /> Regenerate</button>
           ) : (
-            <button onClick={() => onEdit(message.content)} title="Edit prompt"><Pencil size={13} /> Edit</button>
+            <button onClick={() => onEdit(message.content)} title="Edit prompt"><AppIcon name="chrome.edit" size={13} /> Edit</button>
           )}
         </div>
       )}
@@ -1846,15 +2071,15 @@ function isCodingRequest(text: string) {
 function PreviewPage() {
   const { proposalId = '' } = useParams<{ proposalId: string }>();
   const [, setLocation] = useLocation();
-  return <main className="preview-page"><header className="preview-page-header"><Link className="preview-back" href="/"><CosmicBrandMark size={16} /> Cosmic Agent</Link><div><span className="repo-kicker"><Eye size={12} /> Dedicated application preview</span><strong>Approved project runtime</strong></div><span className="preview-page-id">{proposalId}</span></header><div className="preview-page-content"><PreviewPanel proposalId={proposalId} onClose={() => setLocation('/')} /></div></main>;
+  return <main className="preview-page"><header className="preview-page-header"><Link className="preview-back" href="/"><CosmicBrandMark size={16} /> Cosmic Agent</Link><div><span className="repo-kicker"><AppIcon name="chrome.eye" size={12} /> Dedicated application preview</span><strong>Approved project runtime</strong></div><span className="preview-page-id">{proposalId}</span></header><div className="preview-page-content"><PreviewPanel proposalId={proposalId} onClose={() => setLocation('/')} /></div></main>;
 }
 function RouteLoading() {
-  return <main className="route-loading" role="status" aria-live="polite"><LoaderCircle className="spin" size={18} /><span>Opening workspace…</span></main>;
+  return <main className="route-loading" role="status" aria-live="polite"><AnimatedIcon name="states.running" state="running" mode="loop" size={18} /><span>Opening workspace…</span></main>;
 }
 function Router({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onLogout: () => void; theme: ThemeMode; onToggleTheme: () => void }) {
   const projectId = new URLSearchParams(window.location.search).get('projectId') ?? 'default';
   const [location] = useLocation();
-  return <ErrorBoundary><Suspense fallback={<RouteLoading />}><Switch><Route path="/" component={() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />} /><Route path="/files" component={() => <FileExplorerPage user={user} projectId={projectId} />} /><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run" component={() => <NarrativeRun />} /><Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
+  return <ErrorBoundary resetKey={location}><Suspense fallback={<RouteLoading />}><Switch><Route path="/">{() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />}</Route><Route path="/files">{() => <FileExplorerPage user={user} projectId={projectId} />}</Route><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run">{() => <NarrativeRun />}</Route>{import.meta.env.DEV && <Route path="/dev/icons" component={DevIconsPage} />}<Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
 }
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);
@@ -1886,8 +2111,8 @@ function App() {
   };
   useEffect(() => { checkAuthentication(); }, []);
   const logout = () => { setUser(null); queryClient.clear(); };
-  if (checking) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><LoaderCircle className="spin" size={22} /></main>;
-  if (authCheckError) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><section className="auth-card"><div className="auth-brand"><ProductBrand expanded iconSize={17} /></div><div className="auth-heading"><span className="repo-kicker"><CircleAlert size={12} /> Session check</span><h1>We hit a connection problem</h1><p>{authCheckError}</p></div><button className="auth-submit" onClick={checkAuthentication}><RefreshCw size={15} /> Try again</button></section></main>;
+  if (checking) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><AnimatedIcon name="states.running" state="running" mode="loop" size={22} /></main>;
+  if (authCheckError) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><section className="auth-card"><div className="auth-brand"><ProductBrand expanded iconSize={17} /></div><div className="auth-heading"><span className="repo-kicker"><AppIcon name="states.error" size={12} /> Session check</span><h1>We hit a connection problem</h1><p>{authCheckError}</p></div><button className="auth-submit" onClick={checkAuthentication}><AppIcon name="chrome.refresh" size={15} /> Try again</button></section></main>;
   const toggleTheme = () => {
     document.documentElement.classList.add('theme-switching');
     window.setTimeout(() => document.documentElement.classList.remove('theme-switching'), 360);

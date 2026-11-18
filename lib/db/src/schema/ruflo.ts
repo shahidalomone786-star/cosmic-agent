@@ -597,3 +597,31 @@ export const rufloToolExecutionAuditTable = pgTable(
     ),
   }),
 );
+
+export const erenClientRequestsTable = pgTable(
+  "eren_client_requests",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull(),
+    clientRequestId: text("client_request_id").notNull(),
+    conversationId: text("conversation_id"),
+    projectId: text("project_id").notNull(),
+    promptHash: text("prompt_hash").notNull(),
+    sessionId: text("session_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => ({
+    userClientReqUnique: uniqueIndex(
+      "eren_client_requests_user_client_request_unique",
+    ).on(table.userId, table.clientRequestId),
+    convPromptHashIdx: index("eren_client_requests_conv_prompt_hash_idx").on(
+      table.userId,
+      table.conversationId,
+      table.promptHash,
+      table.createdAt,
+    ),
+  }),
+);
+

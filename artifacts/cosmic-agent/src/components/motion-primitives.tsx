@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { AppIcon } from '../icons';
 
 async function copyToClipboard(text: string) {
   if (navigator.clipboard?.writeText) {
@@ -44,7 +44,7 @@ export function CopyButton({ text }: { text: string }) {
       aria-label={copied ? 'Copied' : failed ? 'Copy failed' : 'Copy'}
       aria-live="polite"
     >
-      {copied ? <Check size={13} /> : <Copy size={13} />}
+      {copied ? <AppIcon name="chrome.copied" size={13} /> : <AppIcon name="chrome.copy" size={13} />}
       <span>{copied ? 'Copied' : failed ? 'Try again' : 'Copy'}</span>
     </button>
   );

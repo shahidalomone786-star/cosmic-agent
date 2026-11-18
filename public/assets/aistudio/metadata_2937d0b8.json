@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix Remix Remix Remix  OpenCore Engine",
+  "description": "A modular, mobile-ready 3D game engine foundation built with TypeScript, Vite, and Three.js for open-world development.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

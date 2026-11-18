@@ -11,12 +11,13 @@ import pixStudioRouter from "./pix-studio";
 import rufloRouter from "./ruflo";
 import chatRouter from "./chat";
 import independentAgentRouter from "./independent-agent";
-import erenRouter from "./eren";
+import erenRouter, { erenPreviewPublicRouter } from "./eren";
 import libraryRouter from "./library";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
+router.use(erenPreviewPublicRouter);
 router.use(aiRouter);
 router.use(repositoryRouter);
 router.use(authRouter);

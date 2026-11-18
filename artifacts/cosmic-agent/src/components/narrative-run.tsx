@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react';
-import { Brain, Check, ChevronLeft, ChevronRight, Clipboard, ClipboardCheck, FileCode2, RotateCcw } from 'lucide-react';
+import { AnimatedIcon, AppIcon, type SemanticIconName } from '../icons';
 import {
   ApprovalCard,
   groupConsecutiveToolCalls,
   RunSummary,
   ToolCallView,
   ToolGlyph,
+  ToolIcon,
   iconKindForTool,
   type ApprovalState,
   type DiffFile,
@@ -170,7 +171,7 @@ function CopyControl({ value, label }: { value: string; label: string }) {
     }
   };
   return <button className="narrative-copy-control" type="button" onClick={copy} aria-label={`Copy ${label}`} title={state === 'failed' ? 'Clipboard unavailable' : state === 'copied' ? 'Copied' : `Copy ${label}`}>
-    {state === 'copied' ? <ClipboardCheck size={13} /> : <Clipboard size={13} />}
+    {state === 'copied' ? <AppIcon name="chrome.clipboardCheck" size={13} /> : <AppIcon name="chrome.clipboard" size={13} />}
     <span aria-live="polite">{state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy'}</span>
   </button>;
 }
@@ -199,9 +200,9 @@ function CodeArtifact({ artifact }: { artifact: NonNullable<NarrativeBeat['code'
 function NarrativeReasoningView({ item }: { item: NarrativeReasoning }) {
   return <details className="narrative-thinking-tool" data-testid={`details-narrative-thinking-${item.id}`}>
     <summary>
-      <Brain className="narrative-thinking-icon" size={13} aria-hidden="true" />
+      <AppIcon name="tools.thinking" className="narrative-thinking-icon" size={13} />
       <span className="narrative-thinking-label">{item.title || 'Thinking'}</span>
-      <ChevronRight className="narrative-thinking-chevron" size={12} aria-hidden="true" />
+      <AppIcon name="chrome.chevronRight" className="narrative-thinking-chevron" size={12} />
     </summary>
     <div className="narrative-thinking-content">
       {item.summary && <p className="narrative-thinking-detail">{item.summary}</p>}
@@ -214,26 +215,52 @@ function latestRunningCall(groupedCalls: ToolCallGroup[]): ToolCallGroup | undef
   return [...groupedCalls].reverse().find((call) => call.status === 'running');
 }
 
-function ActionGroupLine({ call }: { call: ToolCallGroup }) {
-  return <ToolCallView call={call} />;
+function formatRunningPeek(call: ToolCallGroup): string {
+  const raw = (call.label ?? call.tool ?? '').trim();
+  if (!raw) return 'Running…';
+  if (/^(Reading|Editing|Writing|Creating|Deleting|Renaming|Listing|Searching|Running|Viewing|Checking|Updating)\b/i.test(raw)) {
+    return raw;
+  }
+  const converted = raw
+    .replace(/^Edit\s+/i, 'Editing ')
+    .replace(/^Read\s+/i, 'Reading ')
+    .replace(/^Write\s+/i, 'Writing ')
+    .replace(/^Create\s+/i, 'Creating ')
+    .replace(/^Delete\s+/i, 'Deleting ')
+    .replace(/^Rename\s+/i, 'Renaming ')
+    .replace(/^List\s+/i, 'Listing ')
+    .replace(/^Search\s+/i, 'Searching ')
+    .replace(/^Run\s+/i, 'Running ')
+    .replace(/^View\s+/i, 'Viewing ')
+    .replace(/^Update\s+/i, 'Updating ');
+  if (converted !== raw) return converted;
+  if (call.target) {
+    const kind = call.kind ?? iconKindForTool(call.tool);
+    if (kind === 'edit') return `Editing ${call.target}`;
+    if (kind === 'read') return `Reading ${call.target}`;
+    if (kind === 'create') return `Creating ${call.target}`;
+    if (kind === 'delete') return `Deleting ${call.target}`;
+    if (kind === 'rename') return `Renaming ${call.target}`;
+  }
+  return raw;
 }
 
-function ActionGroup({ item }: { item: NarrativeActions }) {
+function ActionGroup({ item, onOpenFile }: { item: NarrativeActions; onOpenFile?: (path: string) => void }) {
   const count = item.calls.length;
   const groupedCalls = groupConsecutiveToolCalls(item.calls);
   const running = latestRunningCall(groupedCalls);
-  const peek = running ? running.label ?? running.tool : null;
+  const peek = running ? formatRunningPeek(running) : null;
   return (
     <details className="narrative-actions" data-testid={`details-narrative-actions-${item.id}`}>
       <summary aria-label={`Show ${count} ${count === 1 ? 'action' : 'actions'}`} className="narrative-action-summary">
         <span className="narrative-action-icons" aria-hidden="true">{groupedCalls.slice(0, 6).map((call) => (
-          <ToolIcon key={call.id} kind={iconKindForTool(call.tool) ?? 'time'} size={13} strokeWidth={1.5} aria-hidden="true" />
+          <ToolIcon key={call.id} kind={iconKindForTool(call.tool) ?? 'time'} tool={call.tool} status={call.status} size={13} strokeWidth={1.5} aria-hidden="true" />
         ))}</span>
         <span className="narrative-action-count">{count} {count === 1 ? 'action' : 'actions'}</span>
-        {running && peek && <span className="narrative-action-peek">{peek}</span>}
+        {running && peek && <span className="narrative-action-peek" data-testid="narrative-action-peek">{peek}</span>}
       </summary>
       <div className="narrative-action-list">
-        {groupedCalls.map((call) => <ToolCallView key={call.id} call={call} />)}
+        {groupedCalls.map((call) => <ToolCallView key={call.id} call={call} onOpenFile={onOpenFile} />)}
       </div>
     </details>
   );
@@ -251,7 +278,7 @@ function NarrativeEditTool({ item }: { item: NarrativeEdit }) {
   return <section className="an-edit-tool-card narrative-edit-tool" aria-label={`${operationLabel} ${file.path}`} data-testid={`edit-narrative-file-${item.id}`}>
     <header className="an-edit-tool-header">
       <span className="an-edit-tool-title">
-        <FileCode2 size={12} aria-hidden="true" />
+        <AppIcon name="chrome.fileCode" size={12} />
         <span>{operationLabel} {fileName}</span>
       </span>
       <span className="an-edit-tool-stats" aria-label={`${file.addedLines ?? 0} lines added, ${file.removedLines ?? 0} lines removed`}>
@@ -271,22 +298,39 @@ function NarrativeEditTool({ item }: { item: NarrativeEdit }) {
   </section>;
 }
 
+function roleSemanticIcon(role: string): SemanticIconName {
+  const r = role.trim().toLowerCase();
+  if (r.includes('plan')) return 'roles.planner';
+  if (r.includes('code')) return 'roles.coder';
+  if (r.includes('review')) return 'roles.reviewer';
+  if (r.includes('validat') || r.includes('test')) return 'roles.validator';
+  return 'roles.fixer';
+}
+
 function NarrativeSubagentsView({ item }: { item: NarrativeSubagents }) {
   return <div className="narrative-subagents" data-testid={`subagents-${item.id}`}>
     {item.agents.map((agent) => {
       const statusLabel = agent.status === 'active' ? 'Running Subagent'
         : agent.status === 'failed' ? 'Failed Subagent' : 'Completed Subagent';
+      const roleIcon = roleSemanticIcon(agent.role);
       const row = <div className="narrative-tool-row">
+        {agent.status === 'active'
+          ? <AnimatedIcon name={roleIcon} state="running" mode="loop" size={12} />
+          : <AppIcon name={roleIcon} size={12} />}
         <span className="narrative-tool-label">{statusLabel}</span>
         <span className="narrative-tool-detail">{agent.role}</span>
-        {agent.activities.length > 0 && <ChevronRight className="narrative-tool-chevron" size={12} aria-hidden="true" />}
+        {agent.activities.length > 0 && <AppIcon name="chrome.chevronRight" className="narrative-tool-chevron" size={12} />}
       </div>;
       return agent.activities.length > 0
         ? <details className="narrative-subagent" key={agent.id} data-status={agent.status}>
           <summary>{row}</summary>
           <div className="narrative-subagent-activities">
             {agent.activities.map((activity) => <div className="narrative-subagent-activity" key={activity.id} data-status={activity.status}>
-              <ToolGlyph tool={activity.label} size={12} />
+              <ToolGlyph
+                tool={activity.label}
+                size={12}
+                status={activity.status === 'active' ? 'running' : activity.status === 'failed' ? 'failed' : 'success'}
+              />
               <span>{activity.label}</span>
             </div>)}
           </div>
@@ -296,10 +340,11 @@ function NarrativeSubagentsView({ item }: { item: NarrativeSubagents }) {
   </div>;
 }
 
-export function NarrativeRun({ run, handoff, afterTranscript }: {
+export function NarrativeRun({ run, handoff, afterTranscript, onOpenFile }: {
   run?: NarrativeRunData;
   handoff?: ReactNode;
   afterTranscript?: ReactNode;
+  onOpenFile?: (path: string) => void;
 } = {}) {
   const [selectedId, setSelectedId] = useState(rufloRun.id);
   const fixture = run ?? narrativeRunFixtures.find((scenario) => scenario.id === selectedId) ?? rufloRun;
@@ -315,7 +360,7 @@ export function NarrativeRun({ run, handoff, afterTranscript }: {
   };
    return <main className={`narrative-run-page ${isPreview ? 'is-preview' : 'is-live'}${isErenLive ? ' is-eren' : ''}`}>
       {isPreview && <header className="narrative-context">
-        <a className="narrative-back" href="/" aria-label={`Back from ${fixture.mode} transcript`}><ChevronLeft size={17} aria-hidden="true" /><span>Back</span></a>
+        <a className="narrative-back" href="/" aria-label={`Back from ${fixture.mode} transcript`}><AppIcon name="chrome.chevronLeft" size={17} /><span>Back</span></a>
         <strong className="narrative-mode-title">{fixture.mode}</strong>
       </header>}
     <div className="narrative-run-shell">
@@ -336,7 +381,7 @@ export function NarrativeRun({ run, handoff, afterTranscript }: {
             {item.kind === 'user' ? <div className="narrative-user-bubble"><p>{item.text}</p>{item.timestamp && <time>{new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>}</div>
                : item.kind === 'beat' ? <><p className="narrative-beat">{renderInlineProse(item.text)}</p>{item.artifact && <CopyArtifact value={item.artifact} />}{item.code && <CodeArtifact artifact={item.code} />}</>
               : item.kind === 'reasoning' ? <NarrativeReasoningView item={item} />
-                  : item.kind === 'actions' ? <ActionGroup item={item} />
+                  : item.kind === 'actions' ? <ActionGroup item={item} onOpenFile={onOpenFile} />
                     : item.kind === 'edit' ? <NarrativeEditTool item={item} />
                       : item.kind === 'subagents' ? <NarrativeSubagentsView item={item} /> : item.content}
           </div>
@@ -348,7 +393,7 @@ export function NarrativeRun({ run, handoff, afterTranscript }: {
         {handoff && <div className="narrative-approval-content">{handoff}</div>}
 
         {isPreview && fixture.approval && <div className="narrative-approval-content">
-          <p className="narrative-handoff"><Check size={14} /> Proposal prepared <span>·</span> no files written</p>
+          <p className="narrative-handoff"><AppIcon name="chrome.check" size={14} /> Proposal prepared <span>·</span> no files written</p>
           <ApprovalCard
             title={fixture.approval.title}
             description={fixture.approval.description}
@@ -366,7 +411,7 @@ export function NarrativeRun({ run, handoff, afterTranscript }: {
          status={state}
       />}
 
-       {isPreview && <footer className="narrative-footer"><span>Transcript order follows the work.</span><button type="button" onClick={() => changeScenario(fixture.id)} aria-label="Reset current preview scenario"><RotateCcw size={13} /> Reset preview</button></footer>}
+       {isPreview && <footer className="narrative-footer"><span>Transcript order follows the work.</span><button type="button" onClick={() => changeScenario(fixture.id)} aria-label="Reset current preview scenario"><AppIcon name="chrome.rotateCcw" size={13} /> Reset preview</button></footer>}
     </div>
   </main>;
 }
