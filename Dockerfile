@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM node:22-bookworm-slim AS base
 
-# Install OS sandbox tools (util-linux unshare/setpriv/prlimit, bubblewrap, git, curl, ca-certificates, python3)
+# Install OS sandbox tools + headless Chromium (no Firefox/WebKit bloat) for Eren preview tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -10,7 +10,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     util-linux \
     procps \
     python3 \
+    chromium \
+    fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
+
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
 
 WORKDIR /app/applet
 
@@ -46,4 +51,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -fsS http://127.0.0.1:${PORT}/api/healthz || exit 1
 
-CMD ["node", "artifacts/api-server/dist/index.cjs"]
+CMD ["node", "--enable-source-maps", "artifacts/api-server/dist/index.mjs"]

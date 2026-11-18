@@ -27,6 +27,7 @@ import {
   EREN_DEFAULT_MODEL,
   EREN_FULL_TOOL_RESULTS_WINDOW,
   EREN_MAX_EVENTS,
+  EREN_MAX_INLINE_IMAGES_IN_CONTEXT,
   EREN_MAX_RUNTIME_MS,
   EREN_MAX_TURNS,
   type ErenEvent,
@@ -37,6 +38,7 @@ import {
   type ErenModelTurnResponse,
   type ErenSessionState,
   type ErenStatus,
+  type ErenToolMediaAttachment,
   type ErenUndoResult,
   type GeminiContent,
   type GeminiPart,
@@ -343,25 +345,31 @@ export function buildOneLineToolResultStub(
 }
 
 /**
- * Keep full output only for the last `windowSize` (default 6) tool results.
- * Older tool results are replaced with a one-line stub while preserving all
- * model parts (including Gemini 3.x thoughtSignature & thought) unchanged.
- * Compressing large write_file args in historical model functionCall parts is
- * intentionally avoided because mutating prior model parts invalidates
- * Gemini thoughtSignature checks and busts implicit prefix caching.
+ * Keep full output only for the last `windowSize` (default 6) tool results,
+ * and keep raw multimodal `inlineData` only for the latest `maxInlineImages`
+ * (default 2) screenshots across user turns.
+ * Older tool results are replaced with a one-line stub and older `inlineData`
+ * parts are stripped to compact placeholders while preserving all model parts
+ * (including Gemini 3.x thoughtSignature & thought) unchanged.
  */
 export function pruneContentsToolResults(
   contents: GeminiContent[],
   windowSize = EREN_FULL_TOOL_RESULTS_WINDOW,
+  maxInlineImages = EREN_MAX_INLINE_IMAGES_IN_CONTEXT,
 ): GeminiContent[] {
   const cloned = structuredClone(contents);
   const functionResponseRefs: Array<{ part: GeminiPart }> = [];
+  const inlineImageRefs: Array<{ turn: GeminiContent; partIndex: number }> = [];
 
   for (const turn of cloned) {
     if (turn.role !== "user") continue;
-    for (const part of turn.parts) {
+    for (let partIndex = 0; partIndex < turn.parts.length; partIndex += 1) {
+      const part = turn.parts[partIndex]!;
       if (part.functionResponse) {
         functionResponseRefs.push({ part });
+      }
+      if (part.inlineData) {
+        inlineImageRefs.push({ turn, partIndex });
       }
     }
   }
@@ -377,7 +385,68 @@ export function pruneContentsToolResults(
     };
   }
 
+  const boundedMaxImages = Math.max(0, Math.floor(maxInlineImages));
+  const imageCutoff = Math.max(0, inlineImageRefs.length - boundedMaxImages);
+  for (let i = 0; i < imageCutoff; i += 1) {
+    const ref = inlineImageRefs[i]!;
+    const oldMime = ref.turn.parts[ref.partIndex]?.inlineData?.mimeType ?? "image";
+    ref.turn.parts[ref.partIndex] = {
+      text: `[earlier ${oldMime} screenshot inlineData omitted to keep context within multimodal budget]`,
+    };
+  }
+
   return cloned;
+}
+
+export function buildToolResponseParts(
+  outcomes: Array<{
+    call: { id?: string; name: string; args: Record<string, unknown> };
+    ok: boolean;
+    result: Record<string, unknown>;
+    media?: ErenToolMediaAttachment[];
+  }>,
+  correctiveMessages: string[] = [],
+): GeminiPart[] {
+  const parts: GeminiPart[] = outcomes.map((item) => ({
+    functionResponse: {
+      ...(item.call.id ? { id: item.call.id } : {}),
+      name: item.call.name,
+      response: item.result,
+    },
+  }));
+
+  for (const item of outcomes) {
+    if (!item.media || item.media.length === 0) continue;
+    const total = item.media.length;
+    for (let i = 0; i < total; i += 1) {
+      const att = item.media[i]!;
+      const dims =
+        typeof att.width === "number" && typeof att.height === "number"
+          ? `${att.width}x${att.height}`
+          : "captured";
+      const cssDims =
+        typeof att.cssWidth === "number" && typeof att.cssHeight === "number"
+          ? `, CSS ${att.cssWidth}x${att.cssHeight}`
+          : "";
+      parts.push({
+        text: `[Attached ${item.call.name} screenshot ${i + 1}/${total}: ${att.label} (${dims} ${att.mimeType}${cssDims})${att.entryPath ? ` for ${att.entryPath}` : ""}]`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: att.mimeType,
+          data: att.data,
+        },
+      });
+    }
+  }
+
+  if (correctiveMessages.length > 0) {
+    parts.push({
+      text: correctiveMessages.join("\n"),
+    });
+  }
+
+  return parts;
 }
 
 function targetPathLockKey(toolName: string, args: Record<string, unknown>): string | null {
@@ -405,6 +474,7 @@ async function executeToolBatchInParallel(input: {
     call: { id?: string; name: string; args: Record<string, unknown> };
     ok: boolean;
     result: Record<string, unknown>;
+    media?: ErenToolMediaAttachment[];
   }>
 > {
   const { session, readSet, calls, config, signal } = input;
@@ -458,6 +528,18 @@ async function executeToolBatchInParallel(input: {
         },
       });
 
+      // Keep Gemini functionResponse 100% base64-free; attach at most one compact UI thumbnail ONLY on the SSE event copy.
+      const uiThumb = outcome.media?.length
+        ? (outcome.media.find((m) => m.viewport === "mobile") ?? outcome.media[0])
+        : undefined;
+      const eventOutput = uiThumb
+        ? {
+            ...outcome.result,
+            previewThumbnailBase64: uiThumb.data,
+            previewThumbnailMimeType: uiThumb.mimeType,
+          }
+        : outcome.result;
+
       appendErenEvent(
         session,
         outcome.ok ? "tool_completed" : "tool_failed",
@@ -468,12 +550,17 @@ async function executeToolBatchInParallel(input: {
           tool: call.name,
           toolCallId: resolvedCallId,
           input: call.args,
-          output: outcome.result,
+          output: eventOutput,
           status: outcome.ok ? "completed" : "failed",
         },
       );
 
-      return { call, ok: outcome.ok, result: outcome.result };
+      return {
+        call,
+        ok: outcome.ok,
+        result: outcome.result,
+        ...(outcome.media && outcome.media.length > 0 ? { media: outcome.media } : {}),
+      };
     } finally {
       releaseLock?.();
     }
@@ -495,6 +582,8 @@ export async function runErenLoop(input: {
   const maxRuntimeMs = input.config?.maxRuntimeMs ?? EREN_MAX_RUNTIME_MS;
   const fullWindow =
     input.config?.fullToolResultsWindow ?? EREN_FULL_TOOL_RESULTS_WINDOW;
+  const maxInlineImages =
+    input.config?.maxInlineImagesInContext ?? EREN_MAX_INLINE_IMAGES_IN_CONTEXT;
   const deadlineAt = Date.now() + maxRuntimeMs;
 
   if (input.signal?.aborted) {
@@ -601,7 +690,7 @@ export async function runErenLoop(input: {
         status: "running",
       });
 
-      const prunedContents = pruneContentsToolResults(contents, fullWindow);
+      const prunedContents = pruneContentsToolResults(contents, fullWindow, maxInlineImages);
       let turnResponse!: ErenModelTurnResponse;
       const onNarrationChunk = (chunk: string) => {
         appendErenEvent(session, "narration_chunk", chunk, {
@@ -800,18 +889,10 @@ export async function runErenLoop(input: {
       );
 
       if (askItem) {
-        const siblingResponses: GeminiPart[] = batchOutcomes
-          .filter((item) => item !== askItem)
-          .map((item) => ({
-            functionResponse: {
-              ...(item.call.id ? { id: item.call.id } : {}),
-              name: item.call.name,
-              response: item.result,
-            },
-          }));
-        if (correctiveMessages.length > 0) {
-          siblingResponses.push({ text: correctiveMessages.join("\n") });
-        }
+        const siblingResponses = buildToolResponseParts(
+          batchOutcomes.filter((item) => item !== askItem),
+          correctiveMessages,
+        );
 
         const resolvedCallId = askItem.call.id || `ask-${session.turn}-${Date.now()}`;
         const questionText = String(askItem.result.question ?? "");
@@ -845,18 +926,7 @@ export async function runErenLoop(input: {
         return session;
       }
 
-      const responseParts: GeminiPart[] = batchOutcomes.map((item) => ({
-        functionResponse: {
-          ...(item.call.id ? { id: item.call.id } : {}),
-          name: item.call.name,
-          response: item.result,
-        },
-      }));
-      if (correctiveMessages.length > 0) {
-        responseParts.push({
-          text: correctiveMessages.join("\n"),
-        });
-      }
+      const responseParts = buildToolResponseParts(batchOutcomes, correctiveMessages);
 
       contents.push({
         role: "user",
@@ -972,6 +1042,7 @@ export function createInitialErenSessionState(input: {
     events: [],
     eventSequence: 0,
     readFilesInRun: [],
+    previewScreenshotCount: 0,
     ...(input.priorTurnsSummary ? { priorTurnsSummary: input.priorTurnsSummary } : {}),
   };
 

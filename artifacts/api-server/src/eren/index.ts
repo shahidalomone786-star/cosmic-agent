@@ -2,6 +2,7 @@ export * from "./eren-types";
 export * from "./eren-undo";
 export * from "./eren-terminal";
 export * from "./eren-preview";
+export * from "./eren-browser";
 export * from "./eren-tools-7b";
 export * from "./eren-tools";
 export * from "./eren-gemini-client";
