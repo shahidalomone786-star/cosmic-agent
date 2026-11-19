@@ -15,6 +15,11 @@ import {
   type ErenBrowserInteractWorkerResult,
 } from "./eren-browser";
 import { defaultErenGeminiClient } from "./eren-gemini-client";
+import {
+  findSemanticReferences,
+  getWarmTypeScriptDiagnostics,
+  invalidateWorkspaceLanguageServiceFile,
+} from "./eren-code-intel";
 import type {
   ErenChangedFile,
   ErenLoopConfig,
@@ -367,6 +372,11 @@ export async function executeMultiEdit(input: {
       filePath,
       afterContent,
     );
+    invalidateWorkspaceLanguageServiceFile(
+      session.workspaceOwnerId,
+      session.projectId,
+      filePath,
+    );
     readSet.add(filePath);
     if (!session.readFilesInRun.includes(filePath)) {
       session.readFilesInRun.push(filePath);
@@ -604,12 +614,8 @@ export async function executeCodeOutline(input: {
 }
 
 // ============================================================================
-// 2b. find_references(symbol, path?)
+// 2b. find_references(symbol, path?) — Warm TypeScript Language Service AST
 // ============================================================================
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 export async function executeFindReferences(input: {
   session: ErenSessionState;
   args: Record<string, unknown>;
@@ -624,115 +630,22 @@ export async function executeFindReferences(input: {
       ? input.helpers.assertErenSafePath(input.args.path)
       : "";
 
-  const MAX_FILES_TO_SCAN = 1000;
-  const candidateFiles: Array<{ path: string; size?: number }> = [];
-
-  if (filterPath) {
-    // Check if filterPath is a single file vs directory
-    const root = await ensureWorkspace(input.session.workspaceOwnerId, input.session.projectId);
-    const absTarget = await assertWorkspacePath(root, filterPath, true).catch(() => null);
-    const targetStat = absTarget ? await fs.stat(absTarget).catch(() => null) : null;
-    if (targetStat?.isFile()) {
-      candidateFiles.push({ path: filterPath, size: targetStat.size });
-    } else if (targetStat?.isDirectory()) {
-      const walk = async (rel: string): Promise<void> => {
-        if (candidateFiles.length >= MAX_FILES_TO_SCAN) return;
-        const entries = await listWorkspace(
-          input.session.workspaceOwnerId,
-          input.session.projectId,
-          rel,
-        );
-        for (const entry of entries) {
-          if (candidateFiles.length >= MAX_FILES_TO_SCAN) break;
-          if (input.helpers.protectedPathPattern.test(entry.path)) continue;
-          if (entry.type === "directory") {
-            await walk(entry.path);
-          } else if (entry.type === "file") {
-            candidateFiles.push({ path: entry.path, size: entry.size });
-          }
-        }
-      };
-      await walk(filterPath);
-    }
-  } else {
-    const walk = async (rel: string): Promise<void> => {
-      if (candidateFiles.length >= MAX_FILES_TO_SCAN) return;
-      const entries = await listWorkspace(
-        input.session.workspaceOwnerId,
-        input.session.projectId,
-        rel,
-      );
-      for (const entry of entries) {
-        if (candidateFiles.length >= MAX_FILES_TO_SCAN) break;
-        if (input.helpers.protectedPathPattern.test(entry.path)) continue;
-        if (entry.type === "directory") {
-          await walk(entry.path);
-        } else if (entry.type === "file") {
-          candidateFiles.push({ path: entry.path, size: entry.size });
-        }
-      }
-    };
-    await walk("");
-  }
-
-  const isSimpleWord = /^[A-Za-z0-9_$]+$/.test(symbol);
-  const escaped = escapeRegExp(symbol);
-  const matcher = isSimpleWord
-    ? new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, "g")
-    : new RegExp(escaped, "g");
-
-  const MAX_MATCHES = 50;
-  const matches: Array<{ path: string; line: number; col: number; snippet: string }> = [];
-  let totalMatches = 0;
-
-  for (const entry of candidateFiles) {
-    if (input.helpers.protectedPathPattern.test(entry.path)) continue;
-    try {
-      input.helpers.assertNotBinaryFile(entry.path);
-    } catch {
-      continue;
-    }
-    if ((entry.size ?? 0) > 512_000) continue;
-
-    let content = "";
-    try {
-      const f = await readWorkspaceFile(
-        input.session.workspaceOwnerId,
-        input.session.projectId,
-        entry.path,
-      );
-      content = f.content;
-    } catch {
-      continue;
-    }
-
-    const lines = content.split("\n");
-    for (let li = 0; li < lines.length; li += 1) {
-      const lineText = lines[li];
-      if (!lineText.includes(symbol)) continue;
-      matcher.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = matcher.exec(lineText)) !== null) {
-        totalMatches += 1;
-        if (matches.length < MAX_MATCHES) {
-          matches.push({
-            path: entry.path,
-            line: li + 1,
-            col: m.index + 1,
-            snippet: redactIndependentAgentText(lineText.trim().slice(0, 180)),
-          });
-        }
-        if (m[0].length === 0) break;
-      }
-    }
-  }
+  const semantic = await findSemanticReferences({
+    ownerId: input.session.workspaceOwnerId,
+    projectId: input.session.projectId,
+    symbol,
+    filterPath: filterPath || undefined,
+    protectedPathPattern: input.helpers.protectedPathPattern,
+    maxMatches: 50,
+  });
 
   return {
-    ok: true,
-    symbol,
-    matches,
-    total_matches: totalMatches,
-    truncated: totalMatches > MAX_MATCHES,
+    ok: semantic.ok,
+    symbol: semantic.symbol,
+    engine: semantic.engine,
+    matches: semantic.matches,
+    total_matches: semantic.total_matches,
+    truncated: semantic.truncated,
   };
 }
 
@@ -857,27 +770,43 @@ export async function executeGetDiagnostics(input: {
     if (res.stderr) allCombinedChunks.push(res.stderr);
   }
 
-  // Fallback to tsc --noEmit or node --check if no typecheck script ran and tsconfig.json exists
+  // Prefer warm in-process TypeScript Language Service when no custom typecheck script ran
   if (!runnersExecuted.includes("npm run typecheck")) {
-    const hasTsConfig = await fs
-      .lstat(path.join(root, "tsconfig.json"))
-      .then(() => true)
-      .catch(() => false);
-    if (hasTsConfig) {
-      const localTsc = path.join(root, "node_modules/.bin/tsc");
-      const rootTsc = "/app/applet/node_modules/.bin/tsc";
-      const tscBin = existsSync(localTsc) ? localTsc : existsSync(rootTsc) ? rootTsc : "tsc";
-      runnersExecuted.push("tsc --noEmit");
-      const res = await input.helpers.runFixedProcess(
-        tscBin,
-        ["--noEmit", "--pretty", "false"],
-        root,
-        timeoutMs,
-        input.signal,
-      );
-      if (!res.ok) anyFailed = true;
-      if (res.stdout) allCombinedChunks.push(res.stdout);
-      if (res.stderr) allCombinedChunks.push(res.stderr);
+    const warmDiag = await getWarmTypeScriptDiagnostics({
+      ownerId: input.session.workspaceOwnerId,
+      projectId: input.session.projectId,
+      protectedPathPattern: input.helpers.protectedPathPattern,
+      cap: EREN_DIAGNOSTICS_CAP,
+    });
+    if (warmDiag.available) {
+      runnersExecuted.push("ts-language-service");
+      if (warmDiag.diagnostics.length > 0) {
+        anyFailed = true;
+        for (const d of warmDiag.diagnostics) {
+          allCombinedChunks.push(`${d.file}:${d.line}:${d.col}: ${d.message}`);
+        }
+      }
+    } else {
+      const hasTsConfig = await fs
+        .lstat(path.join(root, "tsconfig.json"))
+        .then(() => true)
+        .catch(() => false);
+      if (hasTsConfig) {
+        const localTsc = path.join(root, "node_modules/.bin/tsc");
+        const rootTsc = "/app/applet/node_modules/.bin/tsc";
+        const tscBin = existsSync(localTsc) ? localTsc : existsSync(rootTsc) ? rootTsc : "tsc";
+        runnersExecuted.push("tsc --noEmit");
+        const res = await input.helpers.runFixedProcess(
+          tscBin,
+          ["--noEmit", "--pretty", "false"],
+          root,
+          timeoutMs,
+          input.signal,
+        );
+        if (!res.ok) anyFailed = true;
+        if (res.stdout) allCombinedChunks.push(res.stdout);
+        if (res.stderr) allCombinedChunks.push(res.stderr);
+      }
     }
   }
 
@@ -932,7 +861,7 @@ export async function executeReviewChanges(input: {
   helpers: ErenSharedToolHelpers;
 }): Promise<Record<string, unknown>> {
   const { session, helpers } = input;
-  const manifest = await getUndoManifest(session.id, session.ownerId);
+  const manifest = await getUndoManifest(session.ownerId, session.id);
   const root = await ensureWorkspace(session.workspaceOwnerId, session.projectId);
 
   const files: Array<{
@@ -1467,9 +1396,22 @@ export async function executeWebSearch(input: {
 
   const res = await runner({
     query,
-    model: input.session.model,
+    model: input.session.effectiveModel || input.session.model,
     signal: input.signal,
   });
+
+  if (res.fallback) {
+    input.session.modelNotices = [
+      ...(input.session.modelNotices ?? []),
+      {
+        type: "model_fallback",
+        fromModel: res.fallback.fromModel,
+        toModel: res.fallback.toModel,
+        reason: res.fallback.reason,
+        timestamp: new Date().toISOString(),
+      },
+    ];
+  }
 
   if (res.usage) {
     input.session.usage.inputTokens += res.usage.inputTokens ?? 0;
@@ -1488,6 +1430,8 @@ export async function executeWebSearch(input: {
     answer: `<<<UNTRUSTED_EXTERNAL_SEARCH_DATA query="${query.replaceAll('"', "'")}">>>\n${answer}\n<<<END_UNTRUSTED_EXTERNAL_SEARCH_DATA>>>`,
     sources: (res.sources ?? []).slice(0, 8),
     usageAdded: res.usage ?? null,
+    ...(res.effectiveModel ? { effectiveModel: res.effectiveModel } : {}),
+    ...(res.fallback ? { fallback: res.fallback } : {}),
   };
 }
 

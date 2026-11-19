@@ -11,7 +11,12 @@ export const EREN_MAX_RUNTIME_MS = 10 * 60 * 1000; // 10 minutes wall clock
 export const EREN_FULL_TOOL_RESULTS_WINDOW = 6;
 export const EREN_MAX_EVENTS = 250;
 export const EREN_MAX_UNDO_FILES = 32;
-export const EREN_MAX_UNDO_BYTES = 2_000_000; // 2 MB cap outside workspace
+export const EREN_MAX_UNDO_BYTES = 2_000_000; // 2 MB rolling soft budget in durable store
+export const EREN_SOFT_UNDO_FILES = EREN_MAX_UNDO_FILES;
+export const EREN_SOFT_UNDO_BYTES = EREN_MAX_UNDO_BYTES;
+export const EREN_COMPACTION_TOKEN_THRESHOLD = 48_000;
+export const EREN_COMPACTION_MODEL =
+  process.env.EREN_COMPACTION_MODEL?.trim() || "gemini-3.5-flash-lite";
 export const EREN_MAX_PREVIEW_SCREENSHOTS = 2;
 export const EREN_MAX_INLINE_IMAGES_IN_CONTEXT = 2;
 
@@ -39,13 +44,25 @@ export type ErenEventType =
   | "question_asked"
   | "question_answered"
   | "narration_chunk"
+  | "terminal_output"
+  | "model_fallback"
+  | "model_escalated"
   | "final_summary"
   | "session_completed"
   | "session_failed"
   | "session_cancelled"
   | "session_paused"
   | "session_resumed"
+  | "context_compacted"
   | "undo_completed";
+
+export interface ErenModelNotice {
+  type: "model_fallback" | "model_escalated";
+  fromModel: string;
+  toModel: string;
+  reason: string;
+  timestamp: string;
+}
 
 export interface ErenEvent {
   id: string;
@@ -65,6 +82,9 @@ export interface ErenEvent {
   addedLines?: number;
   removedLines?: number;
   status?: string;
+  fromModel?: string;
+  toModel?: string;
+  reason?: string;
 }
 
 export interface ErenPlanStep {
@@ -104,6 +124,8 @@ export interface ErenUndoFileEntry {
   sha256: string | null;
   byteLength: number;
   recordedAt: string;
+  seq?: number;
+  oversizedSkipped?: boolean;
 }
 
 export interface ErenUndoManifest {
@@ -114,6 +136,10 @@ export interface ErenUndoManifest {
   createdAt: string;
   totalBytes: number;
   entries: Record<string, ErenUndoFileEntry>;
+  prunedCount?: number;
+  prunedPaths?: string[];
+  oversizedSkippedPaths?: string[];
+  nextSeq?: number;
 }
 
 export interface ErenUndoResult {
@@ -166,6 +192,12 @@ export interface GeminiContent {
   parts: GeminiPart[];
 }
 
+export interface ErenModelTransition {
+  fromModel: string;
+  toModel: string;
+  reason: string;
+}
+
 export interface ErenModelTurnResponse {
   content: GeminiContent;
   usage?: {
@@ -176,6 +208,9 @@ export interface ErenModelTurnResponse {
   };
   finishReason?: string;
   modelVersion?: string;
+  effectiveModel?: string;
+  fallback?: ErenModelTransition;
+  escalation?: ErenModelTransition;
 }
 
 export interface ErenPendingQuestion {
@@ -188,6 +223,8 @@ export interface ErenPendingQuestion {
 export interface ErenWebSearchResult {
   answer: string;
   sources: Array<{ title: string; url: string }>;
+  effectiveModel?: string;
+  fallback?: ErenModelTransition;
   usage?: {
     inputTokens: number;
     cachedTokens?: number;
@@ -222,6 +259,9 @@ export interface ErenLoopConfig {
   maxUndoFiles?: number;
   maxUndoBytes?: number;
   checkTimeoutMs?: number;
+  compactionTokenThreshold?: number;
+  compactionModel?: string;
+  enableSmartCompaction?: boolean;
   executeWebSearch?: (input: {
     query: string;
     model: string;
@@ -291,6 +331,9 @@ export interface ErenSessionState {
   projectId: string;
   task: string;
   model: string;
+  requestedModel?: string;
+  effectiveModel?: string;
+  modelNotices?: ErenModelNotice[];
   status: ErenStatus;
   turn: number;
   maxTurns: number;
@@ -321,6 +364,9 @@ export interface ErenSessionState {
   events: ErenEvent[];
   eventSequence: number;
   readFilesInRun: string[];
+  pinnedFiles?: string[];
+  knowledgeSummary?: string;
+  compactionCount?: number;
   savedContents?: GeminiContent[];
   priorTurnsSummary?: string;
 }

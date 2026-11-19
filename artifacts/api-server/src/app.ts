@@ -108,17 +108,32 @@ const jsonParser = express.json({ limit: "2mb" });
 const urlencodedParser = express.urlencoded({ extended: true, limit: "2mb" });
 const isWorkbenchProxyPath = (reqPath: string): boolean =>
   /^\/api\/pix-studio\/[^/]+\/workbench(\/|$)/.test(reqPath);
+const RESERVED_EREN_PREVIEW_ROUTES = new Set([
+  "token",
+  "info",
+  "files",
+  "file",
+  "events",
+  "dev-server",
+]);
+const isErenPreviewProxyPath = (reqPath: string): boolean => {
+  const match = /^\/api\/eren\/preview\/([^/]+)(\/|$)/.exec(reqPath);
+  if (!match) return false;
+  return !RESERVED_EREN_PREVIEW_ROUTES.has(match[1] ?? "");
+};
+const isRawProxyPath = (reqPath: string): boolean =>
+  isWorkbenchProxyPath(reqPath) || isErenPreviewProxyPath(reqPath);
 
 app.use(cookieParser());
 app.use((req, res, next) => {
-  if (isWorkbenchProxyPath(req.path)) {
+  if (isRawProxyPath(req.path)) {
     next();
     return;
   }
   jsonParser(req, res, next);
 });
 app.use((req, res, next) => {
-  if (isWorkbenchProxyPath(req.path)) {
+  if (isRawProxyPath(req.path)) {
     next();
     return;
   }

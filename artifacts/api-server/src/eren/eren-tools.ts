@@ -7,6 +7,7 @@ import {
   commandMatchesDenyList,
   DEFAULT_COMMAND_TIMEOUT_MS,
   isShellTerminalMode,
+  MAX_PROCESSES_PER_PROJECT,
   readProcessLogs,
   runCommand,
   startProcessWithPort,
@@ -50,6 +51,10 @@ import {
   type ErenToolMediaAttachment,
 } from "./eren-types";
 import { recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
+import {
+  fastSearchWorkspace,
+  invalidateWorkspaceLanguageServiceFile,
+} from "./eren-code-intel";
 import {
   EREN_7B_FUNCTION_DECLARATIONS,
   EREN_MAX_ASK_USER_CALLS,
@@ -207,21 +212,29 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "search_files",
     description:
-      "Search text across project files and return bounded matching lines.",
+      "Fast search across workspace files (respects .gitignore; supports glob and regex).",
     parameters: {
       type: "OBJECT",
       properties: {
         query: {
           type: "STRING",
-          description: "Case-insensitive substring to search for.",
+          description: "Search string or regex pattern.",
         },
         path: {
           type: "STRING",
-          description: "Optional project-relative directory or file prefix filter.",
+          description: "Optional relative directory or file filter.",
+        },
+        glob: {
+          type: "STRING",
+          description: "Optional file glob filter (e.g. '*.ts', 'src/**/*.tsx').",
+        },
+        is_regex: {
+          type: "BOOLEAN",
+          description: "Treat query as a regex pattern (default false).",
         },
         max_results: {
           type: "INTEGER",
-          description: "Optional maximum number of matches (default 50, max 100).",
+          description: "Optional max matches (default 50, max 100).",
         },
       },
       required: ["query"],
@@ -348,7 +361,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "start_process",
     description:
-      "Start a long-lived shell process in the project workspace (terminal mode only). Max 1 running process per project; the server picks a free port and passes it as PORT; stopped on Stop, session end or 15 min idle. Shell mode is not a sandbox; real multi-user hosting needs a per-run container.",
+      `Start a long-lived shell process in the project workspace (terminal mode only). Up to ${MAX_PROCESSES_PER_PROJECT} concurrent processes per project (e.g., backend API + frontend Vite dev server + worker); the server picks a free port and passes it as PORT. Processes persist after the turn finishes so live preview stays active, and are stopped on stop_process or after 15 min of inactivity. Shell mode is not a sandbox; real multi-user hosting needs a per-run container.`,
     parameters: {
       type: "OBJECT",
       properties: {
@@ -390,7 +403,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "stop_process",
     description:
-      "Stop a long-lived process started via start_process. Max 1 running process per project.",
+      `Stop a long-lived process started via start_process (up to ${MAX_PROCESSES_PER_PROJECT} concurrent running processes per project).`,
     parameters: {
       type: "OBJECT",
       properties: {
@@ -1547,7 +1560,7 @@ export async function executeErenToolCall(input: {
   config?: ErenLoopConfig;
   signal?: AbortSignal;
   onEvent?: (
-    type: "file_changed" | "check_completed" | "plan_updated",
+    type: "file_changed" | "check_completed" | "plan_updated" | "terminal_output",
     message: string,
     extra?: Record<string, unknown>,
   ) => void;
@@ -1681,31 +1694,31 @@ export async function executeErenToolCall(input: {
           typeof args.path === "string" && args.path.trim() && args.path.trim() !== "."
             ? assertErenSafePath(args.path)
             : "";
+        const glob = typeof args.glob === "string" ? args.glob.trim() : "";
+        const isRegex = Boolean(args.is_regex);
         const maxResults =
           typeof args.max_results === "number" && Number.isFinite(args.max_results)
             ? Math.max(1, Math.min(MAX_SEARCH_RESULTS_HARD, Math.floor(args.max_results)))
             : MAX_SEARCH_RESULTS_DEFAULT;
 
-        const rawMatches = await searchWorkspace(
-          session.workspaceOwnerId,
-          session.projectId,
+        const searchResult = await fastSearchWorkspace({
+          ownerId: session.workspaceOwnerId,
+          projectId: session.projectId,
           query,
-        );
-        const filtered = rawMatches.filter(
-          (m) =>
-            !PROTECTED_PATH_PATTERN.test(m.path) &&
-            (!filterPath || m.path === filterPath || m.path.startsWith(`${filterPath}/`)),
-        );
+          filterPath: filterPath || undefined,
+          glob: glob || undefined,
+          isRegex,
+          maxResults,
+          protectedPathPattern: PROTECTED_PATH_PATTERN,
+          signal,
+        });
         output = {
           ok: true,
           query,
-          matches: filtered.slice(0, maxResults).map((m) => ({
-            path: m.path,
-            line: m.line,
-            context: redactIndependentAgentText(m.context.slice(0, 300)),
-          })),
-          total_matches: filtered.length,
-          truncated: filtered.length > maxResults,
+          engine: searchResult.engine,
+          matches: searchResult.matches,
+          total_matches: searchResult.total_matches,
+          truncated: searchResult.truncated,
         };
         break;
       }
@@ -1770,6 +1783,11 @@ export async function executeErenToolCall(input: {
           session.projectId,
           safePath,
           updatedContent,
+        );
+        invalidateWorkspaceLanguageServiceFile(
+          session.workspaceOwnerId,
+          session.projectId,
+          safePath,
         );
         readSet.add(safePath);
         if (!session.readFilesInRun.includes(safePath)) {
@@ -1852,6 +1870,11 @@ export async function executeErenToolCall(input: {
           safePath,
           content,
         );
+        invalidateWorkspaceLanguageServiceFile(
+          session.workspaceOwnerId,
+          session.projectId,
+          safePath,
+        );
         readSet.add(safePath);
         if (!session.readFilesInRun.includes(safePath)) {
           session.readFilesInRun.push(safePath);
@@ -1910,6 +1933,11 @@ export async function executeErenToolCall(input: {
           maxUndoBytes: config?.maxUndoBytes,
         });
         await removeWorkspacePath(
+          session.workspaceOwnerId,
+          session.projectId,
+          safePath,
+        );
+        invalidateWorkspaceLanguageServiceFile(
           session.workspaceOwnerId,
           session.projectId,
           safePath,
@@ -1989,6 +2017,16 @@ export async function executeErenToolCall(input: {
           session.workspaceOwnerId,
           session.projectId,
           fromPath,
+          toPath,
+        );
+        invalidateWorkspaceLanguageServiceFile(
+          session.workspaceOwnerId,
+          session.projectId,
+          fromPath,
+        );
+        invalidateWorkspaceLanguageServiceFile(
+          session.workspaceOwnerId,
+          session.projectId,
           toPath,
         );
         if (readSet.has(fromPath)) {
@@ -2077,6 +2115,13 @@ export async function executeErenToolCall(input: {
           cwd: typeof args.cwd === "string" ? args.cwd : ".",
           timeoutMs: typeof args.timeout_ms === "number" && args.timeout_ms > 0 ? args.timeout_ms : DEFAULT_COMMAND_TIMEOUT_MS,
           signal,
+          onOutput: (chunk) => {
+            onEvent?.("terminal_output", chunk.text, {
+              stream: chunk.stream,
+              truncated: chunk.truncated,
+              totalBytes: chunk.totalBytes,
+            });
+          },
         });
         const payload = { ...result };
         onEvent?.(
@@ -2109,6 +2154,16 @@ export async function executeErenToolCall(input: {
           name: rawName,
           command: rawCommand,
           cwd: typeof args.cwd === "string" ? args.cwd : ".",
+          onOutput: (chunk) => {
+            if (signal?.aborted) return;
+            if (session.status !== "running" && session.status !== "queued") return;
+            onEvent?.("terminal_output", chunk.text, {
+              stream: chunk.stream,
+              truncated: chunk.truncated,
+              totalBytes: chunk.totalBytes,
+              processName: rawName,
+            });
+          },
         });
         const payload = { ...result };
         onEvent?.(

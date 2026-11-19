@@ -31,14 +31,26 @@ export const AiModelReleaseStage = {
 
 export interface AiModel {
   id: string;
+  apiModelId?: string;
   displayName: string;
   provider: string;
+  family?: string;
   releaseStage: AiModelReleaseStage;
   capabilities: string[];
   /** @nullable */
   contextWindow: number | null;
   enabled: boolean;
   recommended: boolean;
+  tier?: 1 | 2 | 3;
+  tierLabel?: string;
+  quotaHint?: string;
+  rpm?: number;
+  tpm?: number;
+  rpd?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+  supportsThinking?: boolean;
+  recommendedFor?: string;
 }
 
 export type AiGatewayStatusProvider = typeof AiGatewayStatusProvider[keyof typeof AiGatewayStatusProvider];
@@ -264,6 +276,18 @@ export interface RepositoryContextUsed {
 export interface AiChatResponse {
   id: string;
   model: string;
+  requestedModel?: string;
+  effectiveModel?: string;
+  modelFallback?: {
+    fromModel: string;
+    toModel: string;
+    reason: string;
+  };
+  modelEscalated?: {
+    fromModel: string;
+    toModel: string;
+    reason: string;
+  };
   content: string;
   provider: string;
   toolCalls?: AiToolCall[];

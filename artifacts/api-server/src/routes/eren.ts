@@ -44,7 +44,8 @@ import {
   canWriteWorkspace,
   resolveWorkspaceAccess,
 } from "../ruflo/phase13-governance";
-import { EREN_BENCHMARK_MODELS, EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
+import { getFreeCodingModel } from "@workspace/api-zod";
+import { EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
 
 const router: IRouter = Router();
 
@@ -57,14 +58,24 @@ function requireUserId(req: Request, res: Response): string | null {
   return userId;
 }
 
-function normalizeModel(raw: unknown): string {
-  if (
-    typeof raw === "string" &&
-    (EREN_BENCHMARK_MODELS as readonly string[]).includes(raw.trim())
-  ) {
-    return raw.trim();
+function resolveRequestedErenModel(
+  raw: unknown,
+): { ok: true; model: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
+    return { ok: true, model: EREN_DEFAULT_MODEL };
   }
-  return EREN_DEFAULT_MODEL;
+  if (typeof raw !== "string") {
+    return { ok: false, error: "Invalid model parameter: expected a string model ID." };
+  }
+  const trimmed = raw.trim();
+  const spec = getFreeCodingModel(trimmed);
+  if (!spec) {
+    return {
+      ok: false,
+      error: `Model '${trimmed}' is not in the approved free coding model registry.`,
+    };
+  }
+  return { ok: true, model: spec.id };
 }
 
 type RouteStartOutcome = {
@@ -91,7 +102,12 @@ router.post("/eren/sessions", async (req, res) => {
         : typeof req.body?.goal === "string"
           ? req.body.goal.trim()
           : "";
-    const model = normalizeModel(req.body?.model);
+    const resolvedModel = resolveRequestedErenModel(req.body?.model);
+    if (!resolvedModel.ok) {
+      res.status(400).json({ error: resolvedModel.error, code: "invalid_model" });
+      return;
+    }
+    const model = resolvedModel.model;
     const clientRequestId =
       typeof req.body?.clientRequestId === "string" &&
       req.body.clientRequestId.trim()
@@ -402,6 +418,9 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
     turnOrder: session.turnOrder,
     status: session.status,
     model: session.model,
+    requestedModel: session.requestedModel ?? session.model,
+    effectiveModel: session.effectiveModel ?? session.model,
+    modelNotices: session.modelNotices ?? [],
     turn: session.turn,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
@@ -1055,10 +1074,15 @@ router.post("/eren/preview/dev-server/stop", async (req, res) => {
     return;
   }
 
+  const requestedName =
+    typeof req.body?.name === "string" && req.body.name.trim()
+      ? req.body.name.trim()
+      : getRunningProcessForProject(access.projectId, access.ownerId)?.name ?? "eren-preview-dev";
+
   const result = stopProcess({
     userId: access.ownerId,
     projectId: access.projectId,
-    name: "eren-preview-dev",
+    name: requestedName,
   });
   res.status(200).json(result);
 });
@@ -1074,8 +1098,9 @@ const RESERVED_EREN_PREVIEW_SEGMENTS = new Set([
 
 export const erenPreviewPublicRouter: IRouter = Router();
 
-// GET/HEAD /api/eren/preview/<token> and /api/eren/preview/<token>/*
-// Token-authorized read-only preview server (no cookie auth required because
+// ALL HTTP methods (GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS) on /api/eren/preview/<token>/*
+// Token-authorized preview proxy (full HTTP methods + WS upgrade when a dev server is running;
+// read-only GET/HEAD for static workspace fallback; no host cookie auth required because
 // sandboxed iframes without allow-same-origin have an opaque null origin).
 erenPreviewPublicRouter.use("/eren/preview/:token", async (req, res, next) => {
   const rawParam = req.params.token || "";

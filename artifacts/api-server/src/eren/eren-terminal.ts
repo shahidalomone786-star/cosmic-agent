@@ -32,6 +32,19 @@ export function isShellTerminalMode(): boolean {
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 20_000;
 export const PROCESS_IDLE_MS = 15 * 60 * 1000;
+export const MAX_PROCESSES_PER_PROJECT = 3;
+export const MAX_LIVE_STREAM_EMIT_BYTES = 64 * 1024;
+export const MAX_LIVE_CHUNK_BYTES = 2_048;
+export const LIVE_STREAM_RATE_WINDOW_MS = 1_000;
+export const MAX_LIVE_CHUNKS_PER_WINDOW = 20;
+
+export function getProcessIdleTtlMs(): number {
+  const raw = Number(process.env.EREN_PROCESS_IDLE_TTL_MS);
+  if (Number.isFinite(raw) && raw >= 1_000 && raw <= 60 * 60 * 1000) {
+    return Math.floor(raw);
+  }
+  return PROCESS_IDLE_MS;
+}
 
 export const TERMINAL_DENY_PATTERNS: RegExp[] = [
   /\bsudo\b/,
@@ -97,6 +110,139 @@ export function capCommandOutput(
   };
 }
 
+export interface TerminalOutputChunk {
+  stream: "stdout" | "stderr";
+  text: string;
+  truncated: boolean;
+  totalBytes: number;
+  processName?: string;
+}
+
+export interface LiveStreamLimiterOptions {
+  maxTotalBytes?: number;
+  maxChunkBytes?: number;
+  windowMs?: number;
+  maxChunksPerWindow?: number;
+  processName?: string;
+}
+
+/**
+ * Real-time rate & byte limiter for live terminal SSE streaming.
+ * Prevents runaway console spam from overwhelming mobile clients or event buffers
+ * while still forwarding live progress chunks immediately.
+ */
+export function createLiveStreamLimiter(
+  emit: (chunk: TerminalOutputChunk) => void,
+  options?: LiveStreamLimiterOptions,
+): {
+  push: (stream: "stdout" | "stderr", text: string) => void;
+  wasTruncated: () => boolean;
+} {
+  const maxTotalBytes = options?.maxTotalBytes ?? MAX_LIVE_STREAM_EMIT_BYTES;
+  const maxChunkBytes = options?.maxChunkBytes ?? MAX_LIVE_CHUNK_BYTES;
+  const windowMs = options?.windowMs ?? LIVE_STREAM_RATE_WINDOW_MS;
+  const maxChunksPerWindow = options?.maxChunksPerWindow ?? MAX_LIVE_CHUNKS_PER_WINDOW;
+
+  let emittedBytes = 0;
+  let totalSeenBytes = 0;
+  let byteCapNoticeSent = false;
+  let truncated = false;
+  let windowStart = Date.now();
+  let chunksInWindow = 0;
+  let windowThrottleNoticeSent = false;
+
+  const safeEmit = (chunk: TerminalOutputChunk) => {
+    try {
+      emit(chunk);
+    } catch {
+      // Never crash terminal execution if SSE subscriber throws
+    }
+  };
+
+  return {
+    push(stream: "stdout" | "stderr", rawText: string) {
+      if (!rawText) return;
+      const buf = Buffer.from(rawText, "utf8");
+      totalSeenBytes += buf.byteLength;
+
+      if (emittedBytes >= maxTotalBytes) {
+        truncated = true;
+        if (!byteCapNoticeSent) {
+          byteCapNoticeSent = true;
+          safeEmit({
+            stream,
+            text: `\n[... live terminal output truncated after ${maxTotalBytes} bytes; full head+tail summary will appear on completion ...]\n`,
+            truncated: true,
+            totalBytes: totalSeenBytes,
+            ...(options?.processName ? { processName: options.processName } : {}),
+          });
+        }
+        return;
+      }
+
+      const now = Date.now();
+      if (now - windowStart >= windowMs) {
+        windowStart = now;
+        chunksInWindow = 0;
+        windowThrottleNoticeSent = false;
+      }
+
+      if (chunksInWindow >= maxChunksPerWindow) {
+        truncated = true;
+        if (!windowThrottleNoticeSent) {
+          windowThrottleNoticeSent = true;
+          safeEmit({
+            stream,
+            text: "\n[... live output rate-throttled due to rapid console output ...]\n",
+            truncated: true,
+            totalBytes: totalSeenBytes,
+            ...(options?.processName ? { processName: options.processName } : {}),
+          });
+        }
+        return;
+      }
+
+      const remaining = maxTotalBytes - emittedBytes;
+      const sliceLimit = Math.min(maxChunkBytes, remaining);
+      let chunkText = rawText;
+      let chunkTruncated = false;
+
+      if (buf.byteLength > sliceLimit) {
+        chunkTruncated = true;
+        truncated = true;
+        chunkText = buf.subarray(0, sliceLimit).toString("utf8").replace(/\uFFFD+$/, "");
+      }
+
+      const chunkByteLen = Buffer.byteLength(chunkText, "utf8");
+      emittedBytes += chunkByteLen;
+      chunksInWindow += 1;
+
+      safeEmit({
+        stream,
+        text: chunkText,
+        truncated: chunkTruncated || emittedBytes >= maxTotalBytes,
+        totalBytes: totalSeenBytes,
+        ...(options?.processName ? { processName: options.processName } : {}),
+      });
+
+      if (emittedBytes >= maxTotalBytes && !byteCapNoticeSent) {
+        byteCapNoticeSent = true;
+        truncated = true;
+        safeEmit({
+          stream,
+          text: `\n[... live terminal output capped at ${maxTotalBytes} bytes to protect client bandwidth ...]\n`,
+          truncated: true,
+          totalBytes: totalSeenBytes,
+          ...(options?.processName ? { processName: options.processName } : {}),
+        });
+      }
+    },
+    wasTruncated() {
+      return truncated;
+    },
+  };
+}
+
 export interface TerminalProcess {
   name: string;
   projectId: string;
@@ -113,8 +259,16 @@ export interface TerminalProcess {
 
 const runningProcesses = new Map<string, TerminalProcess>();
 
-function processKey(ownerId: string, projectId: string): string {
+function processProjectKey(ownerId: string, projectId: string): string {
   return `${ownerId}::${projectId}`;
+}
+
+function processSlotKey(ownerId: string, projectId: string, name: string): string {
+  return `${ownerId}::${projectId}::${name}`;
+}
+
+function isEntryAlive(entry: TerminalProcess): boolean {
+  return entry.child.exitCode === null && entry.child.signalCode === null && !entry.stopRequested;
 }
 
 export type ProcessUpdateEvent =
@@ -125,7 +279,7 @@ export type ProcessUpdateEvent =
 const processListeners = new Map<string, Set<(ev: ProcessUpdateEvent) => void>>();
 
 function emitProcessUpdate(ev: ProcessUpdateEvent): void {
-  const keys = ev.ownerId ? [processKey(ev.ownerId, ev.projectId), ev.projectId] : [ev.projectId];
+  const keys = ev.ownerId ? [processProjectKey(ev.ownerId, ev.projectId), ev.projectId] : [ev.projectId];
   for (const key of keys) {
     const listeners = processListeners.get(key);
     if (!listeners) continue;
@@ -144,7 +298,7 @@ export function subscribeProcessUpdates(
   listener: (ev: ProcessUpdateEvent) => void,
   ownerId?: string,
 ): () => void {
-  const key = ownerId ? processKey(ownerId, projectId) : projectId;
+  const key = ownerId ? processProjectKey(ownerId, projectId) : projectId;
   let set = processListeners.get(key);
   if (!set) {
     set = new Set();
@@ -161,40 +315,113 @@ export function subscribeProcessUpdates(
   };
 }
 
-function findProcessEntry(projectId: string, ownerId?: string): TerminalProcess | undefined {
-  if (ownerId) {
-    return runningProcesses.get(processKey(ownerId, projectId));
+function listProjectProcessEntries(projectId: string, ownerId?: string): TerminalProcess[] {
+  const matches: TerminalProcess[] = [];
+  for (const [key, entry] of runningProcesses.entries()) {
+    if (entry.projectId !== projectId) continue;
+    if (ownerId && entry.ownerId !== ownerId) continue;
+    if (!isEntryAlive(entry)) {
+      runningProcesses.delete(key);
+      continue;
+    }
+    matches.push(entry);
   }
-  for (const entry of runningProcesses.values()) {
-    if (entry.projectId === projectId) return entry;
+  return matches.sort((a, b) => a.startedAt - b.startedAt);
+}
+
+function rankPrimaryPreviewProcess(name: string): number {
+  const lower = name.toLowerCase();
+  if (lower === "eren-preview-dev") return 0;
+  if (/(^|[-_])(frontend|web|client|vite|next|ui|dev)($|[-_])/.test(lower)) return 1;
+  if (/(^|[-_])(app|server|api|backend)($|[-_])/.test(lower)) return 2;
+  return 3;
+}
+
+function findProcessEntry(
+  projectId: string,
+  ownerId?: string,
+  name?: string,
+): TerminalProcess | undefined {
+  if (name) {
+    if (ownerId) {
+      const exact = runningProcesses.get(processSlotKey(ownerId, projectId, name));
+      if (exact && isEntryAlive(exact)) return exact;
+    }
+    const candidates = listProjectProcessEntries(projectId, ownerId);
+    return candidates.find((entry) => entry.name === name);
   }
-  return undefined;
+  const candidates = listProjectProcessEntries(projectId, ownerId);
+  if (candidates.length === 0) return undefined;
+  return [...candidates].sort((a, b) => {
+    const rankDiff = rankPrimaryPreviewProcess(a.name) - rankPrimaryPreviewProcess(b.name);
+    return rankDiff !== 0 ? rankDiff : a.startedAt - b.startedAt;
+  })[0];
+}
+
+export interface RunningProcessSnapshot {
+  name: string;
+  projectId: string;
+  ownerId: string;
+  port: number;
+  pid: number;
+  running: boolean;
+  logs: string[];
+  startedAt: number;
+  lastActivityAt: number;
 }
 
 export function getRunningProcessForProject(
   projectId: string,
   ownerId?: string,
-): {
-  name: string;
-  projectId: string;
-  ownerId: string;
-  port: number;
-  running: boolean;
-  logs: string[];
-  startedAt: number;
-} | undefined {
-  const entry = findProcessEntry(projectId, ownerId);
+  name?: string,
+): RunningProcessSnapshot | undefined {
+  const entry = findProcessEntry(projectId, ownerId, name);
   if (!entry) return undefined;
-  const running = entry.child.exitCode === null && entry.child.signalCode === null && !entry.stopRequested;
+  const running = isEntryAlive(entry);
   return {
     name: entry.name,
     projectId: entry.projectId,
     ownerId: entry.ownerId,
     port: entry.port,
+    pid: entry.child.pid ?? -1,
     running,
     logs: [...entry.logs],
     startedAt: entry.startedAt,
+    lastActivityAt: entry.lastActivityAt,
   };
+}
+
+export function getRunningProcessesForProject(
+  projectId: string,
+  ownerId?: string,
+): RunningProcessSnapshot[] {
+  return listProjectProcessEntries(projectId, ownerId).map((entry) => ({
+    name: entry.name,
+    projectId: entry.projectId,
+    ownerId: entry.ownerId,
+    port: entry.port,
+    pid: entry.child.pid ?? -1,
+    running: isEntryAlive(entry),
+    logs: [...entry.logs],
+    startedAt: entry.startedAt,
+    lastActivityAt: entry.lastActivityAt,
+  }));
+}
+
+export function touchProcessActivity(
+  projectId: string,
+  ownerId?: string,
+  name?: string,
+  nowMs = Date.now(),
+): void {
+  if (name) {
+    const entry = findProcessEntry(projectId, ownerId, name);
+    if (entry) entry.lastActivityAt = nowMs;
+    return;
+  }
+  for (const entry of listProjectProcessEntries(projectId, ownerId)) {
+    entry.lastActivityAt = nowMs;
+  }
 }
 
 function pickFreePort(): Promise<number> {
@@ -210,18 +437,19 @@ function pickFreePort(): Promise<number> {
   });
 }
 
-function logProcess(process: TerminalProcess, line: string): void {
-  const entry = `[${new Date().toISOString()}] ${line}`;
-  process.logs.push(entry);
-  if (process.logs.length > 1000) {
-    process.logs.splice(0, process.logs.length - 1000);
+function logProcess(proc: TerminalProcess, line: string): void {
+  const clippedLine = line.length > 4_000 ? `${line.slice(0, 4_000)}... [line truncated]` : line;
+  const entry = `[${new Date().toISOString()}] ${clippedLine}`;
+  proc.logs.push(entry);
+  if (proc.logs.length > 1000) {
+    proc.logs.splice(0, proc.logs.length - 1000);
   }
-  process.lastActivityAt = Date.now();
+  proc.lastActivityAt = Date.now();
   emitProcessUpdate({
     type: "log",
-    ownerId: process.ownerId,
-    projectId: process.projectId,
-    name: process.name,
+    ownerId: proc.ownerId,
+    projectId: proc.projectId,
+    name: proc.name,
     line: entry,
   });
 }
@@ -304,6 +532,8 @@ export interface RunCommandInput {
   cwd?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  onOutput?: (chunk: TerminalOutputChunk) => void;
+  liveStreamOptions?: LiveStreamLimiterOptions;
 }
 
 export interface RunCommandResult {
@@ -312,6 +542,7 @@ export interface RunCommandResult {
   durationMs: number;
   timedOut: boolean;
   truncated: boolean;
+  liveStreamTruncated?: boolean;
   stdout: string;
   stderr: string;
   output: string;
@@ -320,7 +551,7 @@ export interface RunCommandResult {
 }
 
 export async function runCommand(input: RunCommandInput): Promise<RunCommandResult> {
-  const { userId, projectId, command, timeoutMs, signal } = input;
+  const { userId, projectId, command, timeoutMs, signal, onOutput, liveStreamOptions } = input;
 
   if (!isShellTerminalMode()) {
     await auditTerminal(userId, projectId, "run_command", "denied", {
@@ -369,6 +600,10 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
   let streamTruncated = false;
   const MAX_STREAM_CAPTURE_CHARS = MAX_COMMAND_OUTPUT_BYTES * 8;
   let exitCode = 1;
+
+  const liveLimiter = onOutput
+    ? createLiveStreamLimiter(onOutput, liveStreamOptions)
+    : undefined;
 
   const env = buildShellEnv();
 
@@ -421,26 +656,33 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.byteLength;
-      stdout = appendStream(stdout, redactIndependentAgentText(chunk.toString("utf8")));
+      const redacted = redactIndependentAgentText(chunk.toString("utf8"));
+      stdout = appendStream(stdout, redacted);
+      liveLimiter?.push("stdout", redacted);
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderrBytes += chunk.byteLength;
-      stderr = appendStream(stderr, redactIndependentAgentText(chunk.toString("utf8")));
+      const redacted = redactIndependentAgentText(chunk.toString("utf8"));
+      stderr = appendStream(stderr, redacted);
+      liveLimiter?.push("stderr", redacted);
     });
 
     child.once("error", (err: Error) => {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
       const durationMs = Date.now() - startedAt;
+      const safeErr = redactIndependentAgentText(err.message);
+      liveLimiter?.push("stderr", safeErr);
       const result: RunCommandResult = {
         ok: false,
         exitCode: 1,
         durationMs,
         timedOut: false,
         truncated: false,
+        liveStreamTruncated: liveLimiter?.wasTruncated() ?? false,
         stdout: "",
-        stderr: redactIndependentAgentText(err.message),
-        output: redactIndependentAgentText(err.message),
+        stderr: safeErr,
+        output: safeErr,
         command: trimmed,
         cwd: absoluteCwd,
       };
@@ -469,6 +711,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         durationMs,
         timedOut,
         truncated: streamTruncated || capped.truncated || stdoutCapped.truncated || stderrCapped.truncated,
+        liveStreamTruncated: liveLimiter?.wasTruncated() ?? false,
         stdout: stdoutCapped.output,
         stderr: stderrCapped.output,
         output: capped.output,
@@ -497,6 +740,8 @@ export interface StartProcessInput {
   name: string;
   command: string;
   cwd?: string;
+  onOutput?: (chunk: TerminalOutputChunk) => void;
+  liveStreamOptions?: LiveStreamLimiterOptions;
 }
 
 export interface StartProcessResult {
@@ -505,6 +750,8 @@ export interface StartProcessResult {
   port: number;
   pid: number;
   startedAt: number;
+  activeProcessCount: number;
+  maxProcessesPerProject: number;
 }
 
 export async function startProcessWithPort(
@@ -513,7 +760,9 @@ export async function startProcessWithPort(
   if (!isShellTerminalMode()) {
     throw new Error("Terminal shell mode is not enabled.");
   }
-  const { userId, projectId, name, command, cwd } = input;
+  const { userId, projectId, name, command, cwd, onOutput, liveStreamOptions } = input;
+  const trimmedName = (name || "").trim();
+  if (!trimmedName) throw new Error("name is required.");
   const trimmed = (command || "").trim();
   if (!trimmed) throw new Error("command is required.");
   if (commandMatchesDenyList(trimmed)) {
@@ -523,13 +772,21 @@ export async function startProcessWithPort(
   if (!workspace || !canWriteWorkspace(workspace.role)) {
     throw new Error("Workspace access denied for this project.");
   }
-  const key = processKey(workspace.ownerId, workspace.projectId);
-  if (runningProcesses.has(key)) {
+
+  const existingEntries = listProjectProcessEntries(workspace.projectId, workspace.ownerId);
+  const sameName = existingEntries.find((entry) => entry.name === trimmedName);
+  if (sameName) {
     throw new Error(
-      `A process is already running for project '${projectId}'. Stop it first (max 1 running process per project).`,
+      `Process '${trimmedName}' is already running for project '${projectId}'. Stop it first or choose a different name.`,
+    );
+  }
+  if (existingEntries.length >= MAX_PROCESSES_PER_PROJECT) {
+    throw new Error(
+      `Maximum concurrent processes reached for project '${projectId}' (max ${MAX_PROCESSES_PER_PROJECT} running processes per project). Stop an existing process first.`,
     );
   }
 
+  const key = processSlotKey(workspace.ownerId, workspace.projectId, trimmedName);
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
   const absoluteCwd = await resolveWorkspaceCwd(root, cwd);
 
@@ -547,8 +804,9 @@ export async function startProcessWithPort(
     windowsHide: true,
   });
 
+  const now = Date.now();
   const processEntry: TerminalProcess = {
-    name,
+    name: trimmedName,
     projectId: workspace.projectId,
     ownerId: workspace.ownerId,
     key,
@@ -556,28 +814,60 @@ export async function startProcessWithPort(
     port,
     cwd: absoluteCwd,
     logs: [],
-    startedAt: Date.now(),
-    lastActivityAt: Date.now(),
+    startedAt: now,
+    lastActivityAt: now,
     stopRequested: false,
   };
-  logProcess(processEntry, `started '${name}' on port ${port} (pid ${child.pid})`);
+  logProcess(processEntry, `started '${trimmedName}' on port ${port} (pid ${child.pid})`);
   runningProcesses.set(key, processEntry);
-  emitProcessUpdate({ type: "started", ownerId: workspace.ownerId, projectId: workspace.projectId, name, port });
+  emitProcessUpdate({
+    type: "started",
+    ownerId: workspace.ownerId,
+    projectId: workspace.projectId,
+    name: trimmedName,
+    port,
+  });
   void auditTerminal(userId, workspace.projectId, "start_process", "allowed", {
-    name,
+    name: trimmedName,
     command: trimmed,
     cwd: absoluteCwd,
     port,
     pid: child.pid ?? -1,
+    activeProcessCount: existingEntries.length + 1,
   });
+
+  const liveLimiter = onOutput
+    ? createLiveStreamLimiter(onOutput, {
+        ...liveStreamOptions,
+        processName: trimmedName,
+      })
+    : undefined;
+
+  let logWindowStart = Date.now();
+  let logLinesInWindow = 0;
+  let logThrottleNoticeSent = false;
 
   const appendOutputChunk = (streamLabel: "stdout" | "stderr", chunk: Buffer) => {
     const text = redactIndependentAgentText(chunk.toString("utf8"));
+    liveLimiter?.push(streamLabel, text);
+    const ts = Date.now();
+    if (ts - logWindowStart >= LIVE_STREAM_RATE_WINDOW_MS) {
+      logWindowStart = ts;
+      logLinesInWindow = 0;
+      logThrottleNoticeSent = false;
+    }
     for (const rawLine of text.split(/\r?\n/)) {
       const trimmedLine = rawLine.trimEnd();
-      if (trimmedLine) {
-        logProcess(processEntry, `[${streamLabel}] ${trimmedLine}`);
+      if (!trimmedLine) continue;
+      if (logLinesInWindow >= MAX_LIVE_CHUNKS_PER_WINDOW * 2) {
+        if (!logThrottleNoticeSent) {
+          logThrottleNoticeSent = true;
+          logProcess(processEntry, `[${streamLabel}] [... rapid process log output throttled ...]`);
+        }
+        break;
       }
+      logLinesInWindow += 1;
+      logProcess(processEntry, `[${streamLabel}] ${trimmedLine}`);
     }
   };
   child.stdout?.on("data", (chunk: Buffer) => appendOutputChunk("stdout", chunk));
@@ -588,7 +878,13 @@ export async function startProcessWithPort(
     if (runningProcesses.get(key) === processEntry) {
       runningProcesses.delete(key);
     }
-    emitProcessUpdate({ type: "stopped", ownerId: workspace.ownerId, projectId: workspace.projectId, name, code });
+    emitProcessUpdate({
+      type: "stopped",
+      ownerId: workspace.ownerId,
+      projectId: workspace.projectId,
+      name: trimmedName,
+      code,
+    });
   };
   child.once("close", onExit);
   child.once("error", (err: Error) => {
@@ -596,15 +892,23 @@ export async function startProcessWithPort(
     if (runningProcesses.get(key) === processEntry) {
       runningProcesses.delete(key);
     }
-    emitProcessUpdate({ type: "stopped", ownerId: workspace.ownerId, projectId: workspace.projectId, name, code: 1 });
+    emitProcessUpdate({
+      type: "stopped",
+      ownerId: workspace.ownerId,
+      projectId: workspace.projectId,
+      name: trimmedName,
+      code: 1,
+    });
   });
 
   return {
-    name,
+    name: trimmedName,
     projectId: workspace.projectId,
     port,
     pid: child.pid ?? -1,
     startedAt: processEntry.startedAt,
+    activeProcessCount: existingEntries.length + 1,
+    maxProcessesPerProject: MAX_PROCESSES_PER_PROJECT,
   };
 }
 
@@ -624,15 +928,18 @@ export function readProcessLogs(input: ReadProcessLogsInput): {
   logs: string[];
 } | undefined {
   const effectiveOwnerId = input.ownerId ?? input.userId;
-  const entry = runningProcesses.get(processKey(effectiveOwnerId, input.projectId));
+  const entry =
+    runningProcesses.get(processSlotKey(effectiveOwnerId, input.projectId, input.name)) ??
+    findProcessEntry(input.projectId, effectiveOwnerId, input.name);
   if (!entry) return undefined;
+  entry.lastActivityAt = Date.now();
   const tail = input.tail && Number.isFinite(input.tail) && input.tail > 0 ? input.tail : 50;
   const logs = entry.logs.slice(-tail);
   return {
     name: entry.name,
     projectId: entry.projectId,
     port: entry.port,
-    running: !entry.child.killed && !entry.stopRequested,
+    running: isEntryAlive(entry),
     logs,
   };
 }
@@ -646,16 +953,23 @@ export interface StopProcessInput {
 
 export function stopProcess(input: StopProcessInput): { stopped: boolean; name: string } {
   const effectiveOwnerId = input.ownerId ?? input.userId;
-  const key = processKey(effectiveOwnerId, input.projectId);
-  const entry = runningProcesses.get(key);
+  const exactKey = processSlotKey(effectiveOwnerId, input.projectId, input.name);
+  const entry =
+    runningProcesses.get(exactKey) ??
+    findProcessEntry(input.projectId, effectiveOwnerId, input.name);
   if (!entry) {
     return { stopped: false, name: input.name };
   }
   entry.stopRequested = true;
   killProcessTree(entry.child);
-  runningProcesses.delete(key);
+  runningProcesses.delete(entry.key);
   logProcess(entry, `stopped by user '${input.userId}'`);
-  emitProcessUpdate({ type: "stopped", ownerId: entry.ownerId, projectId: entry.projectId, name: entry.name });
+  emitProcessUpdate({
+    type: "stopped",
+    ownerId: entry.ownerId,
+    projectId: entry.projectId,
+    name: entry.name,
+  });
   void auditTerminal(input.userId, entry.projectId, "stop_process", "completed", {
     name: entry.name,
     port: entry.port,
@@ -664,56 +978,136 @@ export function stopProcess(input: StopProcessInput): { stopped: boolean; name: 
 }
 
 export function stopProcessesForProject(projectId: string, ownerId?: string): void {
-  const entries = ownerId
-    ? (() => {
-        const single = runningProcesses.get(processKey(ownerId, projectId));
-        return single ? [single] : [];
-      })()
-    : Array.from(runningProcesses.values()).filter((e) => e.projectId === projectId);
+  const entries = Array.from(runningProcesses.values()).filter(
+    (e) => e.projectId === projectId && (!ownerId || e.ownerId === ownerId),
+  );
 
   for (const entry of entries) {
     entry.stopRequested = true;
     killProcessTree(entry.child);
     runningProcesses.delete(entry.key);
-    logProcess(entry, "stopped (session end)");
-    emitProcessUpdate({ type: "stopped", ownerId: entry.ownerId, projectId: entry.projectId, name: entry.name });
+    logProcess(entry, "stopped (project cleanup)");
+    emitProcessUpdate({
+      type: "stopped",
+      ownerId: entry.ownerId,
+      projectId: entry.projectId,
+      name: entry.name,
+    });
     void auditTerminal(entry.ownerId, entry.projectId, "stop_process", "completed", {
       name: entry.name,
-      reason: "session_end",
+      reason: "project_cleanup",
     });
   }
 }
 
-const idleReaperInterval = setInterval(() => {
-  const now = Date.now();
-  for (const [key, entry] of runningProcesses.entries()) {
-    if (now - entry.lastActivityAt > PROCESS_IDLE_MS && !entry.stopRequested) {
+export function stopAllRunningProcesses(): void {
+  for (const [key, entry] of Array.from(runningProcesses.entries())) {
+    entry.stopRequested = true;
+    killProcessTree(entry.child);
+    runningProcesses.delete(key);
+    logProcess(entry, "stopped (server shutdown)");
+    emitProcessUpdate({
+      type: "stopped",
+      ownerId: entry.ownerId,
+      projectId: entry.projectId,
+      name: entry.name,
+    });
+  }
+}
+
+export interface ReapedProcessInfo {
+  ownerId: string;
+  projectId: string;
+  name: string;
+  port: number;
+  idleMs: number;
+}
+
+export function reapIdleProcesses(options?: {
+  nowMs?: number;
+  ttlMs?: number;
+}): ReapedProcessInfo[] {
+  const now = options?.nowMs ?? Date.now();
+  const ttlMs =
+    typeof options?.ttlMs === "number" && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+      ? options.ttlMs
+      : getProcessIdleTtlMs();
+  const reaped: ReapedProcessInfo[] = [];
+
+  for (const [key, entry] of Array.from(runningProcesses.entries())) {
+    const idleMs = now - entry.lastActivityAt;
+    if (idleMs >= ttlMs && !entry.stopRequested) {
       entry.stopRequested = true;
       killProcessTree(entry.child);
       runningProcesses.delete(key);
-      logProcess(entry, "stopped (idle timeout 15 min)");
+      const mins = Math.max(1, Math.round(ttlMs / 60_000));
+      logProcess(entry, `stopped (idle timeout ${mins} min)`);
+      emitProcessUpdate({
+        type: "stopped",
+        ownerId: entry.ownerId,
+        projectId: entry.projectId,
+        name: entry.name,
+        code: null,
+      });
+      void auditTerminal(entry.ownerId, entry.projectId, "stop_process", "completed", {
+        name: entry.name,
+        port: entry.port,
+        reason: "idle_timeout",
+        idleMs,
+      });
+      reaped.push({
+        ownerId: entry.ownerId,
+        projectId: entry.projectId,
+        name: entry.name,
+        port: entry.port,
+        idleMs,
+      });
     }
   }
-}, 60_000);
+
+  return reaped;
+}
+
+const idleReaperInterval = setInterval(() => {
+  reapIdleProcesses();
+}, 30_000);
 idleReaperInterval.unref();
 
 export function listRunningProcesses(): Array<{
   name: string;
   projectId: string;
+  ownerId: string;
   port: number;
   pid: number;
   startedAt: number;
   idleMs: number;
 }> {
   const now = Date.now();
-  return Array.from(runningProcesses.values()).map((entry) => ({
-    name: entry.name,
-    projectId: entry.projectId,
-    port: entry.port,
-    pid: entry.child.pid ?? -1,
-    startedAt: entry.startedAt,
-    idleMs: now - entry.lastActivityAt,
-  }));
+  const out: Array<{
+    name: string;
+    projectId: string;
+    ownerId: string;
+    port: number;
+    pid: number;
+    startedAt: number;
+    idleMs: number;
+  }> = [];
+  for (const [key, entry] of runningProcesses.entries()) {
+    if (!isEntryAlive(entry)) {
+      runningProcesses.delete(key);
+      continue;
+    }
+    out.push({
+      name: entry.name,
+      projectId: entry.projectId,
+      ownerId: entry.ownerId,
+      port: entry.port,
+      pid: entry.child.pid ?? -1,
+      startedAt: entry.startedAt,
+      idleMs: now - entry.lastActivityAt,
+    });
+  }
+  return out;
 }
 
 export const EREN_TERMINAL_ENABLED = isShellTerminalMode();

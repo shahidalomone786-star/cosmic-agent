@@ -41,8 +41,10 @@ export type AiStructuredOutput = {
 
 export interface AiModel {
   id: string;
+  apiModelId?: string;
   displayName: string;
   provider: "groq" | "gemini" | "antigravity" | "freellmapi" | "omniroute";
+  family?: string;
   releaseStage: "stable" | "preview";
   capabilities: string[];
   contextWindow: number | null;
@@ -56,6 +58,16 @@ export interface AiModel {
   costTier?: "low" | "medium" | "high";
   enabled: boolean;
   recommended: boolean;
+  tier?: 1 | 2 | 3;
+  tierLabel?: string;
+  quotaHint?: string;
+  rpm?: number;
+  tpm?: number;
+  rpd?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+  supportsThinking?: boolean;
+  recommendedFor?: string;
 }
 
 export interface AiChatRequest {
@@ -66,6 +78,8 @@ export interface AiChatRequest {
   toolChoice?: AiToolChoice;
   role?: AiRequestRole;
   maxOutputTokens?: number | null;
+  thinkingLevel?: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
+  thinkingBudget?: number;
   structuredOutput?: AiStructuredOutput;
   /**
    * Runtime-owned provider failover bound. Ruflo sets this when the gateway
@@ -93,9 +107,19 @@ export type AiTermination = {
   blockReason?: string;
 };
 
+export interface AiModelNotice {
+  fromModel: string;
+  toModel: string;
+  reason: string;
+}
+
 export interface AiChatResponse {
   id: string;
   model: string;
+  requestedModel?: string;
+  effectiveModel?: string;
+  modelFallback?: AiModelNotice;
+  modelEscalated?: AiModelNotice;
   content: string;
   provider: "groq" | "gemini" | "antigravity" | "freellmapi" | "omniroute";
   toolCalls?: AiToolCall[];

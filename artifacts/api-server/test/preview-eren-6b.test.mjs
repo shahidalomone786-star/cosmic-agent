@@ -251,7 +251,7 @@ test("preview file tree excludes blocked secrets/symlinks and live reload deboun
   }
 });
 
-test("shell dev-server proxy forwards HTML with sandbox headers and injected console bridge, strips Set-Cookie, and cleans up", async () => {
+test("shell dev-server proxy forwards HTML with sandbox headers and injected console bridge, scopes Set-Cookie safely, and cleans up", async () => {
   const devProject = "proj-dev-proxy-6b";
   const devDir = workspacePath(ownerId, devProject);
   await fs.mkdir(devDir, { recursive: true });
@@ -271,7 +271,7 @@ test("shell dev-server proxy forwards HTML with sandbox headers and injected con
     assert.equal(info.terminalMode, "shell");
 
     const script =
-      "const http=require('http');const s=http.createServer((req,res)=>{res.setHeader('Set-Cookie','upstream=leak');res.setHeader('Content-Type','text/html');res.end('<html><body><div>PROXY_OK</div></body></html>');});s.listen(Number(process.env.PORT),'127.0.0.1',()=>console.log('DEV_READY_'+process.env.PORT));";
+      "const http=require('http');const s=http.createServer((req,res)=>{res.setHeader('Set-Cookie',['upstream=scoped; Domain=evil.test; Path=/','cosmic_session=blocked; Path=/']);res.setHeader('Content-Type','text/html');res.end('<html><body><div>PROXY_OK</div></body></html>');});s.listen(Number(process.env.PORT),'127.0.0.1',()=>console.log('DEV_READY_'+process.env.PORT));";
     const started = await startProcessWithPort({
       userId: ownerId,
       projectId: devProject,
@@ -289,7 +289,11 @@ test("shell dev-server proxy forwards HTML with sandbox headers and injected con
         assert.equal(res.headers.get("content-security-policy"), EREN_PREVIEW_CSP);
         assert.equal(res.headers.get("x-content-type-options"), "nosniff");
         assert.equal(res.headers.get("cache-control"), "no-store");
-        assert.equal(res.headers.get("set-cookie"), null);
+        const setCookie = res.headers.get("set-cookie") ?? "";
+        assert.match(setCookie, /upstream=scoped/);
+        assert.match(setCookie, new RegExp(`Path=/api/eren/preview/${encodeURIComponent(token).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+        assert.doesNotMatch(setCookie, /Domain=/i);
+        assert.doesNotMatch(setCookie, /cosmic_session=/i);
         const body = await res.text();
         assert.match(body, /PROXY_OK/);
         assert.match(body, /data-eren-preview-bridge="1"/);

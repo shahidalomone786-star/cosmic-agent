@@ -9,12 +9,25 @@ import type { AiModelReleaseStage } from './aiModelReleaseStage';
 
 export interface AiModel {
   id: string;
+  apiModelId?: string;
   displayName: string;
   provider: string;
+  family?: string;
   releaseStage: AiModelReleaseStage;
   capabilities: string[];
   /** @nullable */
   contextWindow: number | null;
   enabled: boolean;
   recommended: boolean;
+  tier?: 1 | 2 | 3;
+  tierLabel?: string;
+  quotaHint?: string;
+  rpm?: number;
+  tpm?: number;
+  rpd?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+  supportsThinking?: boolean;
+  recommendedFor?: string;
 }
+

@@ -1,4 +1,7 @@
 import { recoverInterruptedErenSessionsOnStartup } from "./eren/eren-service";
+import { handleErenPreviewWebSocketUpgrade } from "./eren/eren-preview";
+import { stopAllRunningProcesses } from "./eren/eren-terminal";
+import { disposeAllLanguageServices } from "./eren/eren-code-intel";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type net from "node:net";
@@ -75,6 +78,9 @@ const server = app.listen(port, "0.0.0.0", (err) => {
 });
 
 server.on("upgrade", (req, socket, head) => {
+  if (handleErenPreviewWebSocketUpgrade(req, socket as net.Socket, head)) {
+    return;
+  }
   const url = req.url ?? "";
   const match = /^\/api\/pix-studio\/([^/]+)\/workbench(\/.*|\?.*|$)/.exec(url);
   if (!match) {
@@ -183,6 +189,8 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 const shutdown = async () => {
+  stopAllRunningProcesses();
+  disposeAllLanguageServices();
   await stopAllCodeServerInstances().catch(() => undefined);
   server.close(() => {
     process.exit(0);

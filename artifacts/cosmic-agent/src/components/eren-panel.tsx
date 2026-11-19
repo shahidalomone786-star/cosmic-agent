@@ -62,7 +62,8 @@ export interface ErenEvent {
     | 'session_paused'
     | 'session_resumed'
     | 'undo_completed'
-    | 'process_output';
+    | 'process_output'
+    | 'terminal_output';
   turn?: number;
   text?: string;
   message?: string;
@@ -554,9 +555,46 @@ export function buildErenNarrativeRun(
     }
   };
 
+  let streamingNarrationBuffer = '';
+  let streamingNarrationFirstId: string | number | null = null;
+  const liveTerminalBuffers = new Map<string, string>();
+
+  const flushStreamingNarration = () => {
+    const trimmed = streamingNarrationBuffer.trim();
+    if (!trimmed) {
+      streamingNarrationBuffer = '';
+      streamingNarrationFirstId = null;
+      return;
+    }
+    items.push({
+      kind: 'beat',
+      id: `eren-stream-${streamingNarrationFirstId ?? items.length}`,
+      text: trimmed,
+    });
+    streamingNarrationBuffer = '';
+    streamingNarrationFirstId = null;
+  };
+
   for (const rawEvent of trace.events) {
     const event = normalizeErenEvent(rawEvent as unknown as Record<string, unknown>, trace.sessionId);
+
+    if (event.type === 'narration_chunk') {
+      const chunkText = event.text ?? event.message ?? '';
+      if (chunkText) {
+        if (streamingNarrationFirstId === null) {
+          streamingNarrationFirstId = event.id;
+        }
+        streamingNarrationBuffer += chunkText;
+      }
+      continue;
+    }
+
     if (event.type === 'narration' || event.type === 'thinking') {
+      // Final turn narration supersedes the in-flight streaming chunk buffer for that turn
+      if (event.status !== 'thinking' && event.type !== 'thinking') {
+        streamingNarrationBuffer = '';
+        streamingNarrationFirstId = null;
+      }
       flushBatch();
       const text = (event.text ?? event.message ?? event.summary ?? '').trim();
       if (!text) continue;
@@ -579,7 +617,40 @@ export function buildErenNarrativeRun(
       continue;
     }
 
+    if (event.type === 'terminal_output') {
+      const chunkText = event.text ?? event.message ?? '';
+      if (chunkText) {
+        const targetCall =
+          (event.toolCallId ? pendingCalls.find((call) => call.id === event.toolCallId) : undefined) ??
+          [...pendingCalls]
+            .reverse()
+            .find((call) => call.tool === 'run_command' || call.tool === 'start_process');
+        if (targetCall) {
+          const prev = liveTerminalBuffers.get(targetCall.id) ?? '';
+          const combined = (prev + chunkText).slice(-8_000);
+          liveTerminalBuffers.set(targetCall.id, combined);
+          targetCall.result = {
+            ...(targetCall.result && typeof targetCall.result === 'object' && !Array.isArray(targetCall.result)
+              ? (targetCall.result as Record<string, unknown>)
+              : {}),
+            output: combined,
+            streaming: true,
+          };
+          const lastNonEmptyLine = combined
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .pop();
+          if (lastNonEmptyLine) {
+            targetCall.summary = lastNonEmptyLine.slice(0, 140);
+          }
+        }
+      }
+      continue;
+    }
+
     if (event.type === 'tool_started') {
+      flushStreamingNarration();
       const toolName = event.toolName ?? event.tool ?? 'tool';
       const args = event.toolArgs ?? event.input;
       const callId = event.toolCallId ?? `call-${event.id}`;
@@ -771,12 +842,17 @@ export function buildErenNarrativeRun(
 
   flushBatch();
 
+  const finalSummary = (trace.summary ?? '').trim();
+  // Only render in-flight streaming narration when finalSummary has not yet superseded it
+  if (streamingNarrationBuffer.trim() && !finalSummary) {
+    flushStreamingNarration();
+  }
+
   if (!checkpointInserted && (trace.changedFiles.length > 0 || effectiveRevertedCount !== null)) {
     checkpointInserted = true;
     items.push(renderCheckpointItem());
   }
 
-  const finalSummary = (trace.summary ?? '').trim();
   if (finalSummary && !narrationTextsRendered.has(finalSummary)) {
     items.push({
       kind: 'custom',
