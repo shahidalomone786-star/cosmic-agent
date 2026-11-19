@@ -315,7 +315,7 @@ test('FIXTURE provider + REAL shell execution: timeout kills whole process tree 
   }
 });
 
-test('REAL shell process lifecycle: start_process picks free PORT, read_process_logs captures output, max 1 per project, stop_process stops it', async () => {
+test('REAL shell process lifecycle: start_process picks free PORT, read_process_logs captures output, max 3 per project, stop_process stops it', async () => {
   const ownerId = `term-proc-${randomUUID().slice(0, 8)}`;
   const projectId = `term-proc-proj-${randomUUID().slice(0, 6)}`;
   const rootDir = await ensureWorkspace(ownerId, projectId);
@@ -331,10 +331,22 @@ test('REAL shell process lifecycle: start_process picks free PORT, read_process_
       assert.ok(started.port > 0);
       assert.ok(started.pid > 0);
 
-      // Enforces max 1 process per project
+      // Duplicate name rejected
       await assert.rejects(
-        () => startProcessWithPort({ userId: ownerId, projectId, name: 'second', command: 'sleep 5' }),
-        /max 1 running process per project/i,
+        () => startProcessWithPort({ userId: ownerId, projectId, name: 'dev', command: 'sleep 5' }),
+        /already running/i,
+      );
+
+      // Allows up to 3 concurrent processes per project
+      const second = await startProcessWithPort({ userId: ownerId, projectId, name: 'api', command: 'sleep 5' });
+      const third = await startProcessWithPort({ userId: ownerId, projectId, name: 'worker', command: 'sleep 5' });
+      assert.notEqual(second.port, started.port);
+      assert.notEqual(third.port, second.port);
+
+      // Enforces max 3 processes per project
+      await assert.rejects(
+        () => startProcessWithPort({ userId: ownerId, projectId, name: 'fourth', command: 'sleep 5' }),
+        /max 3 running processes per project/i,
       );
 
       // Wait briefly for server stdout to flush into logs
@@ -345,6 +357,8 @@ test('REAL shell process lifecycle: start_process picks free PORT, read_process_
 
       const stopped = stopProcess({ userId: ownerId, projectId, name: 'dev' });
       assert.equal(stopped.stopped, true);
+      assert.equal(stopProcess({ userId: ownerId, projectId, name: 'api' }).stopped, true);
+      assert.equal(stopProcess({ userId: ownerId, projectId, name: 'worker' }).stopped, true);
     });
   } finally {
     stopProcessesForProject(projectId);

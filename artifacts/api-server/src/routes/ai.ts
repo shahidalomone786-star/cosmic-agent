@@ -3,6 +3,10 @@ import { AgentToolError, beginProposalValidation, ensureAgentSessionsReady, getA
 import { isInformationalRequest } from "../ai/coding-intent";
 import type { AiChatMessage, AiToolChoice, AiToolDefinition } from "../ai/ai-provider";
 import {
+  DEFAULT_FLAGSHIP_MODEL_ID,
+  DEFAULT_WORKHORSE_MODEL_ID,
+  FREE_CODING_MODEL_REGISTRY,
+  getFreeCodingModel,
   SendAiMessageBody,
   SendAiMessageResponse,
   ListAiModelsResponse,
@@ -246,6 +250,21 @@ router.get("/ai/agent/sessions/:sessionId", (req, res) => {
   res.json(session);
 });
 
+router.get("/models", async (_req, res): Promise<void> => {
+  res.json({
+    models: FREE_CODING_MODEL_REGISTRY,
+    defaults: {
+      flagship: DEFAULT_FLAGSHIP_MODEL_ID,
+      workhorse: DEFAULT_WORKHORSE_MODEL_ID,
+      chat: DEFAULT_WORKHORSE_MODEL_ID,
+      agent: DEFAULT_WORKHORSE_MODEL_ID,
+      ruflo: DEFAULT_FLAGSHIP_MODEL_ID,
+      antigravity: DEFAULT_FLAGSHIP_MODEL_ID,
+      eren: DEFAULT_WORKHORSE_MODEL_ID,
+    },
+  });
+});
+
 router.get("/ai/models", async (_req, res): Promise<void> => {
   await providerManager.refreshGatewayModels();
   res.json(ListAiModelsResponse.parse(providerManager.getModels()));
@@ -280,8 +299,18 @@ router.post("/ai/antigravity/interactions", async (req, res) => {
     res.status(404).json({ error: "Workspace project not found or not shared with this account.", code: "workspace_not_found" });
     return;
   }
+  const requestedModelRaw = typeof req.body?.model === "string" ? req.body.model.trim() : "";
+  const resolvedAntigravityModel = requestedModelRaw
+    ? getFreeCodingModel(requestedModelRaw)?.id ?? requestedModelRaw
+    : "antigravity-preview-09-2026";
   const session = await rufloSessionStore.createSession(user.id, { goal: task });
   await rufloSessionStore.updateSessionStatus(user.id, session.id, "active");
+  await rufloSessionStore.createActivity(user.id, {
+    sessionId: session.id,
+    kind: "antigravity_model",
+    message: `Antigravity session configured with ${resolvedAntigravityModel}.`,
+    metadata: { requestedModel: resolvedAntigravityModel, executionAgent: "antigravity-preview-09-2026" },
+  });
   const provider = providerManager.getProvider("antigravity");
   if (!(provider instanceof AntigravityProvider)) {
     res.status(503).json({ error: "Antigravity is unavailable.", code: "provider_unavailable" });
@@ -424,33 +453,37 @@ router.get("/ai/antigravity/interactions/:sessionId/trace", async (req, res) => 
     const proposalMetadata = proposalActivity?.metadata ?? {};
     const resultMetadata = resultActivity?.metadata ?? {};
     const errorMetadata = errorActivity?.metadata ?? {};
-    res.json({
-      session,
-      statusTransitions: activities
-        .filter((activity) => activity.kind === "antigravity_status")
-        .map((activity) => activity.metadata.transition)
-        .filter(Boolean),
-      steps: activities
-        .filter((activity) => activity.kind === "antigravity_trace")
-        .map((activity) => activity.metadata.trace)
-        .filter(Boolean),
-      bridgeCalls: activities
-        .filter((activity) => activity.kind === "antigravity_tool_call")
-        .map((activity) => activity.metadata)
-        .filter(Boolean),
-      proposal: proposalMetadata.proposal,
-      proposalStatus: typeof proposalMetadata.status === "string"
-        ? proposalMetadata.status
-        : draftHistory.length
-          ? session.status === "active" ? "drafting" : "not_finalized"
-          : undefined,
-      proposalHistory: Array.isArray(proposalMetadata.history) ? proposalMetadata.history : draftHistory,
-      projectId: activities
-        .map((activity) => activity.metadata.projectId)
-        .find((value): value is string => typeof value === "string"),
-      interactionId: typeof resultMetadata.interactionId === "string" ? resultMetadata.interactionId : undefined,
-      output: typeof resultMetadata.output === "string" ? resultMetadata.output : "",
-      usage: resultMetadata.usage ?? undefined,
+      const modelActivity = [...activities].reverse().find((activity) => activity.kind === "antigravity_model");
+      const modelMetadata = modelActivity?.metadata ?? {};
+      res.json({
+        session,
+        model: typeof modelMetadata.requestedModel === "string" ? modelMetadata.requestedModel : "antigravity-preview-09-2026",
+        executionAgent: typeof modelMetadata.executionAgent === "string" ? modelMetadata.executionAgent : "antigravity-preview-09-2026",
+        statusTransitions: activities
+          .filter((activity) => activity.kind === "antigravity_status")
+          .map((activity) => activity.metadata.transition)
+          .filter(Boolean),
+        steps: activities
+          .filter((activity) => activity.kind === "antigravity_trace")
+          .map((activity) => activity.metadata.trace)
+          .filter(Boolean),
+        bridgeCalls: activities
+          .filter((activity) => activity.kind === "antigravity_tool_call")
+          .map((activity) => activity.metadata)
+          .filter(Boolean),
+        proposal: proposalMetadata.proposal,
+        proposalStatus: typeof proposalMetadata.status === "string"
+          ? proposalMetadata.status
+          : draftHistory.length
+            ? session.status === "active" ? "drafting" : "not_finalized"
+            : undefined,
+        proposalHistory: Array.isArray(proposalMetadata.history) ? proposalMetadata.history : draftHistory,
+        projectId: activities
+          .map((activity) => activity.metadata.projectId)
+          .find((value): value is string => typeof value === "string"),
+        interactionId: typeof resultMetadata.interactionId === "string" ? resultMetadata.interactionId : undefined,
+        output: typeof resultMetadata.output === "string" ? resultMetadata.output : "",
+        usage: resultMetadata.usage ?? undefined,
       error: typeof errorMetadata.error === "string" ? {
         code: typeof errorMetadata.code === "string" ? errorMetadata.code : "temporary_failure",
         message: errorMetadata.error,
@@ -828,6 +861,12 @@ router.post("/ai/chat/stream", async (req, res) => {
       if (!(error instanceof GroqProviderError) || error.code !== "context_limit" || !parsed.data.repositoryContext) throw error;
        prepared = await withRepositoryContext(parsed.data, RETRY_CONTEXT_CHARS, localWorkspace);
        result = await provider.stream({ ...prepared, role: "manager" }, emitToken);
+    }
+    if (result.modelEscalated) {
+      res.write(`data: ${JSON.stringify({ modelNotice: { type: "model_escalated", ...result.modelEscalated } })}\n\n`);
+    }
+    if (result.modelFallback) {
+      res.write(`data: ${JSON.stringify({ modelNotice: { type: "model_fallback", ...result.modelFallback } })}\n\n`);
     }
     res.write(`data: ${JSON.stringify({ done: true, response: { ...result, repositoryContext: prepared.repositoryContextUsed } })}\n\n`);
     res.write("data: [DONE]\n\n");

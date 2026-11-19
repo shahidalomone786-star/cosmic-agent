@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { logger } from "../lib/logger";
+import {
+  deleteDurableUndoManifest,
+  loadDurableUndoManifest,
+  persistDurableUndoManifest,
+} from "../workspace/durable-workspace-store";
 import {
   assertWorkspacePath,
   ensureWorkspace,
@@ -9,9 +15,10 @@ import {
   safeWorkspaceRelative,
   writeWorkspaceFile,
 } from "../workspace/local-workspace";
+import { invalidateWorkspaceLanguageServiceFile } from "./eren-code-intel";
 import {
-  EREN_MAX_UNDO_BYTES,
-  EREN_MAX_UNDO_FILES,
+  EREN_SOFT_UNDO_BYTES,
+  EREN_SOFT_UNDO_FILES,
   type ErenUndoFileEntry,
   type ErenUndoManifest,
   type ErenUndoResult,
@@ -23,26 +30,16 @@ export function sha256Text(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-function cleanSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80) || "default";
-}
-
-export function erenUndoRoot(): string {
-  if (process.env.COSMIC_EREN_UNDO_DIR?.trim()) {
-    return path.resolve(process.env.COSMIC_EREN_UNDO_DIR.trim());
+/**
+ * Clears the in-memory undo cache to simulate a cloud container restart in tests.
+ * Manifests must reload cleanly from `durable-workspace-store.ts`.
+ */
+export function clearUndoMemoryCacheForTest(sessionId?: string): void {
+  if (sessionId) {
+    memoryUndoStore.delete(sessionId);
+  } else {
+    memoryUndoStore.clear();
   }
-  const dataDir = process.env.COSMIC_DATA_DIR?.trim()
-    ? path.resolve(process.env.COSMIC_DATA_DIR.trim())
-    : path.resolve(process.cwd(), ".cosmic-data");
-  return path.join(dataDir, "eren-undo");
-}
-
-export function erenUndoFilePath(ownerId: string, sessionId: string): string {
-  return path.join(
-    erenUndoRoot(),
-    cleanSegment(ownerId),
-    `${cleanSegment(sessionId)}.json`,
-  );
 }
 
 async function loadOrInitManifest(input: {
@@ -55,13 +52,14 @@ async function loadOrInitManifest(input: {
   if (existingMem && existingMem.ownerId === input.ownerId) {
     return existingMem;
   }
-  const file = erenUndoFilePath(input.ownerId, input.sessionId);
   try {
-    const raw = await fs.readFile(file, "utf8");
-    const parsed = JSON.parse(raw) as ErenUndoManifest;
-    if (parsed && parsed.sessionId === input.sessionId && parsed.ownerId === input.ownerId) {
-      memoryUndoStore.set(input.sessionId, parsed);
-      return parsed;
+    const raw = await loadDurableUndoManifest(input.ownerId, input.sessionId);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ErenUndoManifest;
+      if (parsed && parsed.sessionId === input.sessionId && parsed.ownerId === input.ownerId) {
+        memoryUndoStore.set(input.sessionId, parsed);
+        return parsed;
+      }
     }
   } catch {
     // Initialize fresh manifest
@@ -74,6 +72,10 @@ async function loadOrInitManifest(input: {
     createdAt: new Date().toISOString(),
     totalBytes: 0,
     entries: {},
+    prunedCount: 0,
+    prunedPaths: [],
+    oversizedSkippedPaths: [],
+    nextSeq: 1,
   };
   memoryUndoStore.set(input.sessionId, fresh);
   return fresh;
@@ -81,11 +83,11 @@ async function loadOrInitManifest(input: {
 
 async function persistManifest(manifest: ErenUndoManifest): Promise<void> {
   memoryUndoStore.set(manifest.sessionId, manifest);
-  const target = erenUndoFilePath(manifest.ownerId, manifest.sessionId);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(manifest, null, 2), "utf8");
-  await fs.rename(temp, target);
+  await persistDurableUndoManifest(
+    manifest.ownerId,
+    manifest.sessionId,
+    JSON.stringify(manifest),
+  );
 }
 
 async function fileExistsInWorkspace(
@@ -106,6 +108,31 @@ async function fileExistsInWorkspace(
   }
 }
 
+function evictOldestUndoEntry(manifest: ErenUndoManifest): ErenUndoFileEntry | null {
+  const entries = Object.values(manifest.entries);
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => {
+    const seqA = a.seq ?? Number.MAX_SAFE_INTEGER;
+    const seqB = b.seq ?? Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
+    return a.recordedAt.localeCompare(b.recordedAt);
+  });
+  const oldest = entries[0]!;
+  delete manifest.entries[oldest.path];
+  manifest.totalBytes = Math.max(0, manifest.totalBytes - (oldest.byteLength ?? 0));
+  manifest.prunedCount = (manifest.prunedCount ?? 0) + 1;
+  if (!Array.isArray(manifest.prunedPaths)) {
+    manifest.prunedPaths = [];
+  }
+  manifest.prunedPaths.push(oldest.path);
+  return oldest;
+}
+
+/**
+ * Records a pre-run baseline snapshot in the cloud-durable undo store.
+ * Enforces rolling soft limits (`maxUndoFiles` / `maxUndoBytes`) by gracefully
+ * pruning the oldest snapshot entries instead of hard-crashing the run.
+ */
 export async function recordUndoBaselineBeforeChange(input: {
   sessionId: string;
   ownerId: string;
@@ -121,12 +148,18 @@ export async function recordUndoBaselineBeforeChange(input: {
     return manifest.entries[safePath]!;
   }
 
-  const maxFiles = input.maxUndoFiles ?? EREN_MAX_UNDO_FILES;
-  const maxBytes = input.maxUndoBytes ?? EREN_MAX_UNDO_BYTES;
+  const maxFiles = Math.max(1, input.maxUndoFiles ?? EREN_SOFT_UNDO_FILES);
+  const maxBytes = Math.max(1, input.maxUndoBytes ?? EREN_SOFT_UNDO_BYTES);
+  const seq = manifest.nextSeq ?? Object.keys(manifest.entries).length + 1;
+  manifest.nextSeq = seq + 1;
 
-  if (Object.keys(manifest.entries).length >= maxFiles) {
-    throw new Error(
-      `Undo snapshot limit reached (max ${maxFiles} files per run). Finish or undo the current run before changing more files.`,
+  // Rolling soft cap on file count: prune oldest snapshots to make room
+  while (Object.keys(manifest.entries).length >= maxFiles) {
+    const evicted = evictOldestUndoEntry(manifest);
+    if (!evicted) break;
+    logger.info(
+      { sessionId: manifest.sessionId, evictedPath: evicted.path, reason: "soft_file_limit" },
+      "Pruned oldest undo snapshot entry under rolling soft file limit",
     );
   }
 
@@ -143,20 +176,61 @@ export async function recordUndoBaselineBeforeChange(input: {
       safePath,
     );
     const byteLength = Buffer.byteLength(current.content, "utf8");
-    if (manifest.totalBytes + byteLength > maxBytes) {
-      throw new Error(
-        `Undo snapshot byte budget exceeded (${manifest.totalBytes + byteLength} > ${maxBytes} bytes).`,
+    const contentHash = sha256Text(current.content);
+
+    if (byteLength > maxBytes) {
+      // Single file exceeds entire soft byte budget: never hard-crash the run.
+      // Record metadata with oversizedSkipped=true so newer edits continue cleanly.
+      if (!Array.isArray(manifest.oversizedSkippedPaths)) {
+        manifest.oversizedSkippedPaths = [];
+      }
+      if (!manifest.oversizedSkippedPaths.includes(safePath)) {
+        manifest.oversizedSkippedPaths.push(safePath);
+      }
+      entry = {
+        path: safePath,
+        existed: true,
+        content: null,
+        sha256: contentHash,
+        byteLength: 0,
+        recordedAt: new Date().toISOString(),
+        seq,
+        oversizedSkipped: true,
+      };
+      logger.warn(
+        { sessionId: manifest.sessionId, path: safePath, byteLength, maxBytes },
+        "Single file exceeds soft undo byte budget; skipped storing baseline body without crashing run",
       );
+    } else {
+      // Rolling soft cap on byte budget: prune oldest entries until new snapshot fits
+      while (
+        manifest.totalBytes + byteLength > maxBytes &&
+        Object.keys(manifest.entries).length > 0
+      ) {
+        const evicted = evictOldestUndoEntry(manifest);
+        if (!evicted) break;
+        logger.info(
+          {
+            sessionId: manifest.sessionId,
+            evictedPath: evicted.path,
+            freedBytes: evicted.byteLength,
+            reason: "soft_byte_limit",
+          },
+          "Pruned oldest undo snapshot entry under rolling soft byte budget",
+        );
+      }
+
+      entry = {
+        path: safePath,
+        existed: true,
+        content: current.content,
+        sha256: contentHash,
+        byteLength,
+        recordedAt: new Date().toISOString(),
+        seq,
+      };
+      manifest.totalBytes += byteLength;
     }
-    entry = {
-      path: safePath,
-      existed: true,
-      content: current.content,
-      sha256: sha256Text(current.content),
-      byteLength,
-      recordedAt: new Date().toISOString(),
-    };
-    manifest.totalBytes += byteLength;
   } else {
     entry = {
       path: safePath,
@@ -165,6 +239,7 @@ export async function recordUndoBaselineBeforeChange(input: {
       sha256: null,
       byteLength: 0,
       recordedAt: new Date().toISOString(),
+      seq,
     };
   }
 
@@ -179,18 +254,27 @@ export async function getUndoManifest(
 ): Promise<ErenUndoManifest | undefined> {
   const mem = memoryUndoStore.get(sessionId);
   if (mem && mem.ownerId === ownerId) return mem;
-  const file = erenUndoFilePath(ownerId, sessionId);
   try {
-    const raw = await fs.readFile(file, "utf8");
-    const parsed = JSON.parse(raw) as ErenUndoManifest;
-    if (parsed && parsed.sessionId === sessionId && parsed.ownerId === ownerId) {
-      memoryUndoStore.set(sessionId, parsed);
-      return parsed;
+    const raw = await loadDurableUndoManifest(ownerId, sessionId);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ErenUndoManifest;
+      if (parsed && parsed.sessionId === sessionId && parsed.ownerId === ownerId) {
+        memoryUndoStore.set(sessionId, parsed);
+        return parsed;
+      }
     }
   } catch {
     return undefined;
   }
   return undefined;
+}
+
+export async function deleteUndoManifest(
+  ownerId: string,
+  sessionId: string,
+): Promise<void> {
+  memoryUndoStore.delete(sessionId);
+  await deleteDurableUndoManifest(ownerId, sessionId);
 }
 
 export async function undoRun(
@@ -225,6 +309,11 @@ export async function undoRun(
         manifest.projectId,
         safePath,
       );
+      invalidateWorkspaceLanguageServiceFile(
+        manifest.workspaceOwnerId,
+        manifest.projectId,
+        safePath,
+      );
     }
     const stillExists = await fileExistsInWorkspace(
       manifest.workspaceOwnerId,
@@ -238,7 +327,7 @@ export async function undoRun(
   }
 
   // Next restore all files that existed before the run and verify exact SHA-256 hash match
-  for (const entry of entries.filter((item) => item.existed)) {
+  for (const entry of entries.filter((item) => item.existed && !item.oversizedSkipped)) {
     const safePath = safeWorkspaceRelative(entry.path);
     const expectedContent = entry.content ?? "";
     const expectedHash = entry.sha256 ?? sha256Text(expectedContent);
@@ -247,6 +336,11 @@ export async function undoRun(
       manifest.projectId,
       safePath,
       expectedContent,
+    );
+    invalidateWorkspaceLanguageServiceFile(
+      manifest.workspaceOwnerId,
+      manifest.projectId,
+      safePath,
     );
     const restored = await readWorkspaceFile(
       manifest.workspaceOwnerId,

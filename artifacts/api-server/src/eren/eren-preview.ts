@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fsSync, { promises as fs } from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import net from "node:net";
 import path from "node:path";
 import type { Request, Response } from "express";
 import {
@@ -11,9 +12,11 @@ import {
 } from "../workspace/local-workspace";
 import { canReadWorkspace, resolveWorkspaceAccess } from "../ruflo/phase13-governance";
 import {
+  getRunningProcessesForProject,
   getRunningProcessForProject,
   isShellTerminalMode,
   subscribeProcessUpdates,
+  touchProcessActivity,
 } from "./eren-terminal";
 
 export const EREN_PREVIEW_CSP =
@@ -21,6 +24,106 @@ export const EREN_PREVIEW_CSP =
 export const EREN_PREVIEW_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 export const EREN_PREVIEW_WATCH_DEBOUNCE_MS = 300;
 export const EREN_PREVIEW_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const ALLOWED_DEV_PROXY_METHODS = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+]);
+
+const RESERVED_PREVIEW_PATH_SEGMENTS = new Set([
+  "token",
+  "info",
+  "files",
+  "file",
+  "events",
+  "dev-server",
+]);
+
+const BLOCKED_HOST_COOKIE_NAMES = new Set([
+  "cosmic_session",
+  "pix_studio_handoff",
+]);
+
+function isBlockedHostCookieName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  if (BLOCKED_HOST_COOKIE_NAMES.has(lower)) return true;
+  if (lower.startsWith("__host-") || lower.startsWith("__secure-cosmic")) return true;
+  return false;
+}
+
+/**
+ * Strip host platform session cookies so proxied preview apps cannot read
+ * Cosmic Agent / Pix Studio credentials, while allowing the preview app's own cookies.
+ */
+export function filterForwardCookies(cookieHeader: string | undefined): string | undefined {
+  if (!cookieHeader || typeof cookieHeader !== "string") return undefined;
+  const kept: string[] = [];
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = trimmed.slice(0, eqIdx).trim();
+    if (isBlockedHostCookieName(name)) continue;
+    kept.push(trimmed);
+  }
+  return kept.length > 0 ? kept.join("; ") : undefined;
+}
+
+/**
+ * Scope upstream dev-server Set-Cookie headers strictly to the token prefix path,
+ * strip Domain attributes, block attempts to overwrite host cookies, and enforce SameSite.
+ */
+export function sanitizePreviewSetCookie(
+  rawSetCookie: string | string[] | undefined,
+  baseTokenPrefix: string,
+): string[] {
+  if (!rawSetCookie) return [];
+  const list = Array.isArray(rawSetCookie) ? rawSetCookie : [rawSetCookie];
+  const normalizedPrefix = baseTokenPrefix.startsWith("/")
+    ? baseTokenPrefix.replace(/\/+$/, "") || "/"
+    : `/${baseTokenPrefix.replace(/\/+$/, "")}`;
+  const out: string[] = [];
+
+  for (const entry of list) {
+    if (typeof entry !== "string" || !entry.trim()) continue;
+    const segments = entry.split(";").map((s) => s.trim()).filter(Boolean);
+    if (segments.length === 0) continue;
+    const [pair, ...attrs] = segments;
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = pair.slice(0, eqIdx).trim();
+    if (isBlockedHostCookieName(name)) continue;
+
+    const keptAttrs: string[] = [];
+    let sameSiteValue: string | undefined;
+    for (const attr of attrs) {
+      const attrEq = attr.indexOf("=");
+      const attrName = (attrEq >= 0 ? attr.slice(0, attrEq) : attr).trim().toLowerCase();
+      const attrVal = attrEq >= 0 ? attr.slice(attrEq + 1).trim() : "";
+      if (attrName === "domain" || attrName === "path") {
+        continue;
+      }
+      if (attrName === "samesite") {
+        const lowerVal = attrVal.toLowerCase();
+        sameSiteValue = lowerVal === "strict" ? "Strict" : "Lax";
+        continue;
+      }
+      keptAttrs.push(attr);
+    }
+
+    keptAttrs.push(`Path=${normalizedPrefix}`);
+    keptAttrs.push(`SameSite=${sameSiteValue ?? "Lax"}`);
+    out.push(`${pair}; ${keptAttrs.join("; ")}`);
+  }
+
+  return out;
+}
 
 const BLOCKED_PREVIEW_SEGMENTS =
   /(^|\/)(\.git|node_modules|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
@@ -175,9 +278,12 @@ export function verifyErenPreviewToken(
 
 export function applyPreviewSecurityHeaders(
   target: Pick<ServerResponse, "setHeader" | "removeHeader">,
+  options?: { preserveScopedSetCookie?: boolean },
 ): void {
-  target.removeHeader("set-cookie");
-  target.removeHeader("Set-Cookie");
+  if (!options?.preserveScopedSetCookie) {
+    target.removeHeader("set-cookie");
+    target.removeHeader("Set-Cookie");
+  }
   target.removeHeader("x-frame-options");
   target.removeHeader("X-Frame-Options");
   target.setHeader("Content-Security-Policy", EREN_PREVIEW_CSP);
@@ -520,50 +626,141 @@ async function resolveSafeFileOrDir(
   return { status: "not_found" };
 }
 
+function extractRequestedProcessName(
+  req: IncomingMessage | Request,
+  rawQuery: string,
+): { processName?: string; cleanedQuery: string } {
+  const headerVal = req.headers["x-eren-process"];
+  const headerName =
+    typeof headerVal === "string" && headerVal.trim() ? headerVal.trim() : undefined;
+
+  if (!rawQuery || !rawQuery.includes("__eren_proc=")) {
+    return { processName: headerName, cleanedQuery: rawQuery };
+  }
+
+  try {
+    const params = new URLSearchParams(rawQuery.startsWith("?") ? rawQuery.slice(1) : rawQuery);
+    const queryName = params.get("__eren_proc")?.trim() || undefined;
+    params.delete("__eren_proc");
+    const serialized = params.toString();
+    return {
+      processName: queryName ?? headerName,
+      cleanedQuery: serialized ? `?${serialized}` : "",
+    };
+  } catch {
+    return { processName: headerName, cleanedQuery: rawQuery };
+  }
+}
+
+function serializeParsedBodyFallback(req: IncomingMessage | Request): Buffer | null {
+  const expressReq = req as Request;
+  if (expressReq.body === undefined || expressReq.body === null) return null;
+  if (Buffer.isBuffer(expressReq.body)) return expressReq.body;
+  if (typeof expressReq.body === "string") return Buffer.from(expressReq.body, "utf8");
+  const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+  if (contentType.includes("application/x-www-form-urlencoded") && typeof expressReq.body === "object") {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(expressReq.body as Record<string, unknown>)) {
+      if (v === undefined || v === null) continue;
+      params.append(k, String(v));
+    }
+    return Buffer.from(params.toString(), "utf8");
+  }
+  return Buffer.from(JSON.stringify(expressReq.body), "utf8");
+}
+
 async function proxyToLocalDevServer(input: {
   req: IncomingMessage | Request;
   res: ServerResponse | Response;
   port: number;
   subpathWithQuery: string;
+  baseTokenPrefix: string;
 }): Promise<void> {
-  const { req, res, port, subpathWithQuery } = input;
+  const { req, res, port, subpathWithQuery, baseTokenPrefix } = input;
+  const method = (req.method || "GET").toUpperCase();
   const targetUrl = new URL(
     subpathWithQuery.startsWith("/") ? subpathWithQuery : `/${subpathWithQuery}`,
     `http://127.0.0.1:${port}`,
   );
 
+  const hostAuthSessionId = (req as Request & { authSessionId?: string }).authSessionId;
   const forwardHeaders: Record<string, string | string[]> = {};
   for (const [k, v] of Object.entries(req.headers)) {
     const lower = k.toLowerCase();
     if (
       v === undefined ||
-      lower === "cookie" ||
-      lower === "authorization" ||
       lower === "host" ||
       lower === "connection" ||
-      lower === "accept-encoding"
+      lower === "keep-alive" ||
+      lower === "proxy-authenticate" ||
+      lower === "proxy-authorization" ||
+      lower === "te" ||
+      lower === "trailer" ||
+      lower === "upgrade" ||
+      lower === "accept-encoding" ||
+      lower === "x-cosmic-session" ||
+      lower === "x-forwarded-user" ||
+      lower === "x-forwarded-email" ||
+      lower === "x-eren-process"
     ) {
+      continue;
+    }
+    if (lower === "cookie") {
+      const safeCookies = filterForwardCookies(Array.isArray(v) ? v.join("; ") : v);
+      if (safeCookies) {
+        forwardHeaders.cookie = safeCookies;
+      }
+      continue;
+    }
+    if (lower === "authorization") {
+      const rawAuth = Array.isArray(v) ? v[0] ?? "" : v;
+      if (hostAuthSessionId && rawAuth.includes(hostAuthSessionId)) {
+        continue;
+      }
+      forwardHeaders[k] = v;
+      continue;
+    }
+    if (lower === "origin") {
+      forwardHeaders.origin = `http://127.0.0.1:${port}`;
+      continue;
+    }
+    if (lower === "referer") {
+      forwardHeaders.referer = `http://127.0.0.1:${port}${targetUrl.pathname}`;
       continue;
     }
     forwardHeaders[k] = v;
   }
   forwardHeaders.host = `127.0.0.1:${port}`;
   forwardHeaders["accept-encoding"] = "identity";
+  forwardHeaders["x-forwarded-prefix"] = baseTokenPrefix;
+
+  const hasBody = method !== "GET" && method !== "HEAD";
+  const parsedFallbackBody =
+    hasBody && req.readableEnded ? serializeParsedBodyFallback(req) : null;
+  if (parsedFallbackBody) {
+    delete forwardHeaders["transfer-encoding"];
+    delete forwardHeaders["Transfer-Encoding"];
+    forwardHeaders["content-length"] = String(parsedFallbackBody.byteLength);
+  }
 
   await new Promise<void>((resolve) => {
     const upstreamReq = http.request(
       {
         hostname: "127.0.0.1",
         port,
-        method: req.method === "HEAD" ? "HEAD" : "GET",
+        method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
         headers: forwardHeaders,
-        timeout: 10_000,
+        timeout: 30_000,
       },
       (upstreamRes) => {
         const statusCode = upstreamRes.statusCode ?? 200;
         const contentType = String(upstreamRes.headers["content-type"] ?? "");
         const isHtml = contentType.toLowerCase().includes("text/html");
+        const sanitizedSetCookies = sanitizePreviewSetCookie(
+          upstreamRes.headers["set-cookie"],
+          baseTokenPrefix,
+        );
 
         for (const [k, v] of Object.entries(upstreamRes.headers)) {
           const lower = k.toLowerCase();
@@ -581,11 +778,24 @@ async function proxyToLocalDevServer(input: {
           ) {
             continue;
           }
+          if (lower === "location" && typeof v === "string") {
+            const normalizedPrefix = baseTokenPrefix.replace(/\/+$/, "");
+            if (v.startsWith("/") && !v.startsWith("//") && !v.startsWith(`${normalizedPrefix}/`) && v !== normalizedPrefix) {
+              res.setHeader("Location", `${normalizedPrefix}${v}`);
+              continue;
+            }
+          }
           res.setHeader(k, v);
         }
-        applyPreviewSecurityHeaders(res);
 
-        if (isHtml && req.method !== "HEAD") {
+        if (sanitizedSetCookies.length > 0) {
+          res.setHeader("Set-Cookie", sanitizedSetCookies);
+        }
+        applyPreviewSecurityHeaders(res, {
+          preserveScopedSetCookie: sanitizedSetCookies.length > 0,
+        });
+
+        if (isHtml && method !== "HEAD") {
           const chunks: Buffer[] = [];
           let total = 0;
           upstreamRes.on("data", (chunk: Buffer) => {
@@ -619,7 +829,7 @@ async function proxyToLocalDevServer(input: {
         const rawLen = upstreamRes.headers["content-length"];
         if (rawLen) res.setHeader("Content-Length", rawLen);
         res.statusCode = statusCode;
-        if (req.method === "HEAD") {
+        if (method === "HEAD") {
           upstreamRes.resume();
           res.end();
           resolve();
@@ -649,7 +859,178 @@ async function proxyToLocalDevServer(input: {
       resolve();
     });
 
-    upstreamReq.end();
+    if (hasBody) {
+      if (parsedFallbackBody) {
+        upstreamReq.end(parsedFallbackBody);
+      } else if (!req.readableEnded) {
+        const onAborted = () => upstreamReq.destroy();
+        req.once("aborted", onAborted);
+        upstreamReq.once("close", () => req.removeListener("aborted", onAborted));
+        req.pipe(upstreamReq);
+      } else {
+        upstreamReq.end();
+      }
+    } else {
+      upstreamReq.end();
+    }
+  });
+}
+
+/**
+ * Transparent WebSocket (HMR & full-stack WS) upgrade proxy for `/api/eren/preview/<token>/*`.
+ * Returns true if the URL matched the preview token route and was handled (upgraded or rejected).
+ */
+export function handleErenPreviewWebSocketUpgrade(
+  req: IncomingMessage,
+  socket: net.Socket,
+  head: Buffer,
+): boolean {
+  const url = req.url ?? "";
+  const match = /^\/api\/eren\/preview\/([^/]+)(\/.*|\?.*|$)/.exec(url);
+  if (!match) return false;
+
+  const rawParam = match[1] ?? "";
+  if (RESERVED_PREVIEW_PATH_SEGMENTS.has(rawParam)) {
+    return false;
+  }
+
+  let token: string;
+  try {
+    token = decodeURIComponent(rawParam);
+  } catch {
+    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
+
+  const verified = verifyErenPreviewToken(token);
+  if (!verified.valid) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
+
+  const rawRest = match[2] || "/";
+  const normalizedRest = rawRest.startsWith("?") ? `/${rawRest}` : rawRest || "/";
+  const qIdx = normalizedRest.indexOf("?");
+  const pathnamePart = qIdx >= 0 ? normalizedRest.slice(0, qIdx) : normalizedRest;
+  const queryPart = qIdx >= 0 ? normalizedRest.slice(qIdx) : "";
+
+  try {
+    safePreviewRelativePath(pathnamePart || "/");
+  } catch {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
+
+  const { processName, cleanedQuery } = extractRequestedProcessName(req, queryPart);
+  const runningProc = getRunningProcessForProject(
+    verified.projectId,
+    verified.ownerId,
+    processName,
+  );
+  if (
+    !runningProc ||
+    !runningProc.running ||
+    runningProc.port <= 0 ||
+    runningProc.ownerId !== verified.ownerId
+  ) {
+    socket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
+
+  touchProcessActivity(verified.projectId, verified.ownerId, runningProc.name);
+  const upstreamPath = `${pathnamePart.startsWith("/") ? pathnamePart : `/${pathnamePart}`}${cleanedQuery}`;
+  const headerLines: string[] = [
+    `GET ${upstreamPath} HTTP/1.1`,
+    `Host: 127.0.0.1:${runningProc.port}`,
+    `Origin: http://127.0.0.1:${runningProc.port}`,
+  ];
+
+  for (const [k, v] of Object.entries(req.headers)) {
+    const lower = k.toLowerCase();
+    if (
+      v === undefined ||
+      lower === "host" ||
+      lower === "origin" ||
+      lower === "x-cosmic-session" ||
+      lower === "x-forwarded-user" ||
+      lower === "x-forwarded-email" ||
+      lower === "x-eren-process"
+    ) {
+      continue;
+    }
+    if (lower === "cookie") {
+      const safeCookies = filterForwardCookies(Array.isArray(v) ? v.join("; ") : v);
+      if (safeCookies) {
+        headerLines.push(`Cookie: ${safeCookies}`);
+      }
+      continue;
+    }
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        headerLines.push(`${k}: ${item}`);
+      }
+    } else {
+      headerLines.push(`${k}: ${v}`);
+    }
+  }
+
+  const upstreamSocket = net.connect(runningProc.port, "127.0.0.1");
+  upstreamSocket.setNoDelay(true);
+  socket.setNoDelay(true);
+
+  let lastTouchAt = Date.now();
+  const maybeTouch = () => {
+    const now = Date.now();
+    if (now - lastTouchAt >= 10_000) {
+      lastTouchAt = now;
+      touchProcessActivity(verified.projectId, verified.ownerId, runningProc.name, now);
+    }
+  };
+
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    if (!socket.destroyed) socket.destroy();
+  };
+
+  upstreamSocket.once("connect", () => {
+    upstreamSocket.write(`${headerLines.join("\r\n")}\r\n\r\n`);
+    if (head && head.length > 0) {
+      upstreamSocket.write(head);
+    }
+    upstreamSocket.pipe(socket);
+    socket.pipe(upstreamSocket);
+  });
+
+  socket.on("data", maybeTouch);
+  upstreamSocket.on("data", maybeTouch);
+
+  upstreamSocket.on("error", () => {
+    if (!closed && !socket.destroyed && !socket.writableEnded) {
+      try {
+        socket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      } catch {
+        // ignore write after close
+      }
+    }
+    cleanup();
+  });
+  socket.on("error", cleanup);
+  upstreamSocket.on("close", cleanup);
+  socket.on("close", cleanup);
+
+  return true;
+}
+
+export function attachErenPreviewWebSocketHandler(server: http.Server): void {
+  server.on("upgrade", (req, socket, head) => {
+    handleErenPreviewWebSocketUpgrade(req, socket as net.Socket, head);
   });
 }
 
@@ -664,10 +1045,11 @@ export async function serveErenPreviewRequest(input: {
   const { token, rawSubpath, baseTokenPrefix, req, res, workspaceRootOverride } = input;
   applyPreviewSecurityHeaders(res);
 
-  if (req.method !== "GET" && req.method !== "HEAD") {
+  const method = (req.method || "GET").toUpperCase();
+  if (!ALLOWED_DEV_PROXY_METHODS.has(method)) {
     res.statusCode = 405;
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.end("Preview server is read-only (GET/HEAD only).");
+    res.end(`Method '${method}' is not allowed on the preview server.`);
     return;
   }
 
@@ -683,11 +1065,16 @@ export async function serveErenPreviewRequest(input: {
     return;
   }
 
-  // Check if an active dev-server process is running for this project (4. DEV-SERVER PROJECTS).
-  const runningProc = getRunningProcessForProject(verified.projectId, verified.ownerId);
+  // Check if an active dev-server process is running for this project (full-stack HTTP proxy).
   const queryIdx = rawSubpath.indexOf("?");
   const pathnamePart = queryIdx >= 0 ? rawSubpath.slice(0, queryIdx) : rawSubpath;
   const queryPart = queryIdx >= 0 ? rawSubpath.slice(queryIdx) : "";
+  const { processName, cleanedQuery } = extractRequestedProcessName(req, queryPart);
+  const runningProc = getRunningProcessForProject(
+    verified.projectId,
+    verified.ownerId,
+    processName,
+  );
 
   if (
     runningProc &&
@@ -704,12 +1091,22 @@ export async function serveErenPreviewRequest(input: {
       res.end("Unsafe path rejected.");
       return;
     }
+    touchProcessActivity(verified.projectId, verified.ownerId, runningProc.name);
     await proxyToLocalDevServer({
       req,
       res,
       port: runningProc.port,
-      subpathWithQuery: `${pathnamePart.startsWith("/") ? pathnamePart : `/${pathnamePart}`}${queryPart}`,
+      subpathWithQuery: `${pathnamePart.startsWith("/") ? pathnamePart : `/${pathnamePart}`}${cleanedQuery}`,
+      baseTokenPrefix,
     });
+    return;
+  }
+
+  // Static workspace fallback remains read-only (GET/HEAD only).
+  if (method !== "GET" && method !== "HEAD") {
+    res.statusCode = 405;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.end("Static preview server is read-only (GET/HEAD only). Start a dev server to proxy API mutations.");
     return;
   }
 
@@ -1155,6 +1552,13 @@ export interface ErenPreviewProjectInfo {
     port?: number;
     logs: string[];
   };
+  processes?: Array<{
+    name: string;
+    port: number;
+    running: boolean;
+    startedAt: number;
+    lastActivityAt: number;
+  }>;
 }
 
 export async function listPreviewWorkspaceTree(
@@ -1299,6 +1703,7 @@ export async function getErenPreviewProjectInfo(
   }
 
   const runningProc = getRunningProcessForProject(projectId, ownerId);
+  const runningProcs = getRunningProcessesForProject(projectId, ownerId);
   const devServer =
     runningProc && runningProc.running
       ? {
@@ -1321,6 +1726,13 @@ export async function getErenPreviewProjectInfo(
     devScriptCommand,
     terminalMode: isShellTerminalMode() ? "shell" : "checks",
     devServer,
+    processes: runningProcs.map((proc) => ({
+      name: proc.name,
+      port: proc.port,
+      running: proc.running,
+      startedAt: proc.startedAt,
+      lastActivityAt: proc.lastActivityAt,
+    })),
   };
 }
 

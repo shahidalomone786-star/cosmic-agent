@@ -14,6 +14,7 @@ export type GroqKeyStatus = {
 type ManagedKey = GroqKeyStatus & {
   secret: string;
   failures: number;
+  modelCooldowns: Map<string, number>;
 };
 
 export type KeySecretInput = string | { id: string; secret: string };
@@ -62,6 +63,7 @@ export class GroqKeyManager {
         status: "available",
         rateLimitCount: 0,
         failures: 0,
+        modelCooldowns: new Map<string, number>(),
       }));
   }
 
@@ -74,13 +76,18 @@ export class GroqKeyManager {
     return [...numbered, ...grouped].filter(Boolean);
   }
 
-  acquire(): GroqKeyLease | undefined {
+  acquire(modelId?: string): GroqKeyLease | undefined {
     const now = Date.now();
     for (let offset = 0; offset < this.keys.length; offset += 1) {
       const index = (this.nextIndex + offset) % this.keys.length;
       const key = this.keys[index];
       if (key.status === "unavailable") continue;
       if (key.cooldownUntil && key.cooldownUntil > now) continue;
+      if (modelId) {
+        const modelUntil = key.modelCooldowns.get(modelId);
+        if (modelUntil && modelUntil > now) continue;
+        if (modelUntil && modelUntil <= now) key.modelCooldowns.delete(modelId);
+      }
       key.cooldownUntil = undefined;
       key.status = "available";
       key.lastUsedAt = now;
@@ -90,26 +97,33 @@ export class GroqKeyManager {
     return undefined;
   }
 
-  markSuccess(id: string, metadata?: KeyAttemptMetadata): void {
+  markSuccess(id: string, metadata?: KeyAttemptMetadata, modelId?: string): void {
     const key = this.find(id);
     if (!key) return;
     key.failures = 0;
     key.cooldownUntil = undefined;
+    if (modelId) key.modelCooldowns.delete(modelId);
     key.status = "available";
     key.lastFailureCategory = undefined;
     key.lastHttpStatus = metadata?.httpStatus;
     key.lastDurationMs = metadata?.durationMs;
   }
 
-  markRateLimited(id: string, metadata?: KeyAttemptMetadata): void {
+  markRateLimited(id: string, metadata?: KeyAttemptMetadata, modelId?: string): void {
     const key = this.find(id);
     if (!key) return;
     key.rateLimitCount += 1;
-    key.cooldownUntil = Date.now() + this.cooldownMs;
-    key.status = "rate_limited";
     key.lastFailureCategory = metadata?.category ?? "RATE_LIMITED_429";
     key.lastHttpStatus = metadata?.httpStatus;
     key.lastDurationMs = metadata?.durationMs;
+    if (modelId) {
+      // Scope 429 quota cooldown to this specific model so same-tier fallback models
+      // can still attempt healthy keys immediately.
+      key.modelCooldowns.set(modelId, Date.now() + this.cooldownMs);
+      return;
+    }
+    key.cooldownUntil = Date.now() + this.cooldownMs;
+    key.status = "rate_limited";
   }
 
   markFailure(id: string, permanent = false, metadata?: KeyAttemptMetadata): void {

@@ -1,3 +1,12 @@
+import {
+  DEFAULT_WORKHORSE_MODEL_ID,
+  GEMMA_4_TPM_SAFE_THRESHOLD,
+  estimateGeminiPayloadTokens,
+  getFreeCodingModel,
+  getSameTierFallbackModels,
+  sanitizeGenerationConfigForModel,
+  type GeminiThinkingOptions,
+} from "@workspace/api-zod";
 import { geminiKeyManager, GeminiKeyManager } from "../ai/gemini-key-manager";
 import { GroqProviderError } from "../ai/groq-provider";
 import type { KeyAttemptMetadata } from "../ai/groq-key-manager";
@@ -5,6 +14,7 @@ import { recordProviderMetric } from "../ai/provider-metrics";
 import { logger } from "../lib/logger";
 import type {
   ErenModelClient,
+  ErenModelTransition,
   ErenModelTurnResponse,
   ErenWebSearchResult,
   GeminiContent,
@@ -47,6 +57,147 @@ interface RawGeminiGenerateContentResponse {
   };
 }
 
+export interface PreparedErenModelRequest {
+  requestedModel: string;
+  effectiveModel: string;
+  apiModelId: string;
+  contents: GeminiContent[];
+  generationConfig?: Record<string, unknown>;
+  compacted: boolean;
+  escalation?: ErenModelTransition;
+}
+
+export function compactContentsForTpmLimit(contents: GeminiContent[]): GeminiContent[] {
+  const cloned = structuredClone(contents);
+  const preserveFromIdx = Math.max(0, cloned.length - 1);
+
+  for (let i = 0; i < preserveFromIdx; i += 1) {
+    const turn = cloned[i]!;
+    turn.parts = turn.parts.map((part) => {
+      if (part.inlineData) {
+        return { text: "[omitted earlier image attachment for 16K TPM guard]" };
+      }
+      if (part.functionResponse) {
+        return {
+          functionResponse: {
+            ...(part.functionResponse.id ? { id: part.functionResponse.id } : {}),
+            name: part.functionResponse.name,
+            response: {
+              stub: true,
+              summary: `[compacted ${part.functionResponse.name} output for 16K TPM guard]`,
+            },
+          },
+        };
+      }
+      if (typeof part.text === "string" && part.text.length > 500) {
+        return {
+          ...part,
+          text: `${part.text.slice(0, 500)}... [compacted for 16K TPM guard]`,
+        };
+      }
+      return part;
+    });
+  }
+
+  // If still multiple turns, drop oldest turns beyond latest 2 user/model exchanges
+  if (cloned.length > 3) {
+    return [
+      {
+        role: "user",
+        parts: [{ text: "[Earlier conversation turns compacted to fit 16K TPM budget]" }],
+      },
+      ...cloned.slice(-2),
+    ];
+  }
+
+  return cloned;
+}
+
+export function prepareErenModelRequest(input: {
+  model: string;
+  systemInstruction: string;
+  tools: Array<{ functionDeclarations: unknown[] }>;
+  contents: GeminiContent[];
+  thinkingOptions?: GeminiThinkingOptions;
+}): PreparedErenModelRequest {
+  const spec = getFreeCodingModel(input.model);
+  const requestedModel = spec?.id ?? input.model;
+  let effectiveModel = requestedModel;
+  let contentsToSend = structuredClone(input.contents);
+  let compacted = false;
+  let escalation: ErenModelTransition | undefined;
+
+  const isGemmaTpmLimited =
+    (spec !== undefined && spec.tpm <= 16_000) ||
+    requestedModel.toLowerCase().includes("gemma");
+
+  if (isGemmaTpmLimited) {
+    const initialEstimate = estimateGeminiPayloadTokens({
+      systemInstruction: input.systemInstruction,
+      tools: input.tools,
+      contents: contentsToSend,
+    });
+
+    if (initialEstimate > GEMMA_4_TPM_SAFE_THRESHOLD) {
+      const compactedContents = compactContentsForTpmLimit(contentsToSend);
+      const compactedEstimate = estimateGeminiPayloadTokens({
+        systemInstruction: input.systemInstruction,
+        tools: input.tools,
+        contents: compactedContents,
+      });
+
+      if (compactedEstimate <= GEMMA_4_TPM_SAFE_THRESHOLD) {
+        contentsToSend = compactedContents;
+        compacted = true;
+      } else {
+        effectiveModel = DEFAULT_WORKHORSE_MODEL_ID;
+        contentsToSend = structuredClone(input.contents);
+        escalation = {
+          fromModel: requestedModel,
+          toModel: DEFAULT_WORKHORSE_MODEL_ID,
+          reason: `Payload (~${compactedEstimate} tokens after compaction) exceeds ${spec?.displayName ?? requestedModel} 16K TPM safe threshold (${GEMMA_4_TPM_SAFE_THRESHOLD} tokens); escalated to ${DEFAULT_WORKHORSE_MODEL_ID}.`,
+        };
+      }
+    }
+  }
+
+  const effectiveSpec = getFreeCodingModel(effectiveModel);
+  const apiModelId = effectiveSpec?.apiModelId ?? effectiveModel;
+  const generationConfig = sanitizeGenerationConfigForModel(
+    effectiveModel,
+    undefined,
+    input.thinkingOptions,
+  );
+
+  return {
+    requestedModel,
+    effectiveModel,
+    apiModelId,
+    contents: contentsToSend,
+    ...(generationConfig ? { generationConfig } : {}),
+    compacted,
+    ...(escalation ? { escalation } : {}),
+  };
+}
+
+export function buildErenGeminiRequestBody(input: {
+  systemInstruction: string;
+  tools: Array<{ functionDeclarations: unknown[] }>;
+  contents: GeminiContent[];
+  generationConfig?: Record<string, unknown>;
+}) {
+  return {
+    systemInstruction: {
+      parts: [{ text: input.systemInstruction }],
+    },
+    tools: input.tools,
+    contents: input.contents,
+    ...(input.generationConfig && Object.keys(input.generationConfig).length > 0
+      ? { generationConfig: input.generationConfig }
+      : {}),
+  };
+}
+
 function resolveActiveKeyManager(customManager?: GeminiKeyManager): GeminiKeyManager {
   if (customManager) return customManager;
   if (geminiKeyManager.getStatus().configured > 0) return geminiKeyManager;
@@ -71,6 +222,8 @@ export class ErenGeminiClient implements ErenModelClient {
     contents: GeminiContent[];
     deadlineAt: number;
     signal?: AbortSignal;
+    thinkingOptions?: GeminiThinkingOptions;
+    onNarrationChunk?: (chunk: string) => void;
   }): Promise<ErenModelTurnResponse> {
     const keyManager = resolveActiveKeyManager(this.customKeyManager);
     const configured = keyManager.getStatus().configured;
@@ -81,154 +234,229 @@ export class ErenGeminiClient implements ErenModelClient {
       );
     }
 
+    const prepared = prepareErenModelRequest({
+      model: input.model,
+      systemInstruction: input.systemInstruction,
+      tools: input.tools,
+      contents: input.contents,
+      thinkingOptions: input.thinkingOptions,
+    });
+
+    const candidateModels = [
+      prepared.effectiveModel,
+      ...getSameTierFallbackModels(prepared.effectiveModel).map((m) => m.id),
+    ];
+
     const attemptLimit = Math.min(configured, MAX_ATTEMPTS);
     let lastError: GroqProviderError | undefined;
-    let attemptsMade = 0;
+    let totalAttemptsMade = 0;
 
-    for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
-      if (input.signal?.aborted) {
-        throw new DOMException("Eren session was cancelled.", "AbortError");
-      }
-      const remainingBeforeAttempt = input.deadlineAt - Date.now();
-      if (remainingBeforeAttempt <= 0) {
-        throw new GroqProviderError(
-          "timeout",
-          "Eren run exceeded its wall-clock deadline before calling the model.",
-          false,
-        );
-      }
+    for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
+      const candidateModelId = candidateModels[modelIdx]!;
+      const candidateSpec = getFreeCodingModel(candidateModelId);
+      const apiModelId = candidateSpec?.apiModelId ?? candidateModelId;
+      const generationConfig = sanitizeGenerationConfigForModel(
+        candidateModelId,
+        undefined,
+        input.thinkingOptions,
+      );
 
-      const lease = keyManager.acquire();
-      if (!lease) break;
-      attemptsMade += 1;
-      const attemptStartedAt = Date.now();
+      let modelAttempted = false;
+      let moveToNextModel = false;
 
-      try {
-        const raw = await this.callGenerateContent(lease.secret, input);
-        const candidate = raw.candidates?.[0];
-        const rawParts = candidate?.content?.parts;
-        if (!Array.isArray(rawParts) || rawParts.length === 0) {
+      for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
+        if (input.signal?.aborted) {
+          throw new DOMException("Eren session was cancelled.", "AbortError");
+        }
+        const remainingBeforeAttempt = input.deadlineAt - Date.now();
+        if (remainingBeforeAttempt <= 0) {
           throw new GroqProviderError(
-            "incomplete_response",
-            "Gemini returned an empty candidate parts array.",
-            true,
+            "timeout",
+            "Eren run exceeded its wall-clock deadline before calling the model.",
+            false,
           );
         }
 
-        const durationMs = Date.now() - attemptStartedAt;
-        keyManager.markSuccess(lease.id, { category: "AVAILABLE", durationMs });
-        recordProviderMetric({
-          provider: "gemini",
-          role: "manager",
-          keySlot: lease.id,
-          success: true,
-          retryCount: attempt,
-          rateLimited: false,
-          approximateInputChars: JSON.stringify(input.contents).length,
-          approximateOutputChars: JSON.stringify(rawParts).length,
-          durationMs,
-        });
-
-        const promptTokens = Math.max(
-          0,
-          Math.floor(raw.usageMetadata?.promptTokenCount ?? 0),
-        );
-        const cachedTokens = Math.max(
-          0,
-          Math.floor(raw.usageMetadata?.cachedContentTokenCount ?? 0),
-        );
-        const outputTokens = Math.max(
-          0,
-          Math.floor(raw.usageMetadata?.candidatesTokenCount ?? 0),
-        );
-        const totalTokens = Math.max(
-          0,
-          Math.floor(
-            raw.usageMetadata?.totalTokenCount ?? promptTokens + outputTokens,
-          ),
-        );
-
-        // Preserve the model's content parts unchanged (including thoughtSignature & thought)
-        const preservedParts: GeminiPart[] = structuredClone(rawParts);
-
-        return {
-          content: {
-            role: "model",
-            parts: preservedParts,
-          },
-          usage: {
-            inputTokens: promptTokens,
-            cachedTokens,
-            outputTokens,
-            totalTokens,
-          },
-          finishReason: candidate?.finishReason,
-          modelVersion: raw.modelVersion ?? input.model,
-        };
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
-          throw error;
+        const lease = keyManager.acquire(candidateModelId);
+        if (!lease) {
+          moveToNextModel = true;
+          break;
         }
-        lastError =
-          error instanceof GroqProviderError
-            ? error
-            : new GroqProviderError(
-                "temporary_failure",
-                error instanceof Error ? error.message : "Gemini request failed.",
-                true,
-              );
-        const durationMs = Date.now() - attemptStartedAt;
-        const metadata: KeyAttemptMetadata = {
-          category: classifyFailure(lastError),
-          httpStatus: lastError.httpStatus,
-          durationMs,
-        };
-        logger.warn(
-          {
-            provider: "gemini",
-            engine: "eren",
-            keySlot: lease.id,
-            model: input.model,
-            status: lastError.httpStatus,
-            category: metadata.category,
-            durationMs,
-          },
-          "Eren Gemini key attempt failed",
-        );
+        modelAttempted = true;
+        totalAttemptsMade += 1;
+        const attemptStartedAt = Date.now();
 
-        if (lastError.code === "rate_limited") {
-          keyManager.markRateLimited(lease.id, metadata);
-        } else if (lastError.code === "invalid_configuration") {
-          keyManager.markFailure(lease.id, true, metadata);
-        } else if (lastError.retryable) {
-          keyManager.markFailure(lease.id, false, metadata);
-        } else {
-          keyManager.recordAttempt?.(lease.id, metadata);
-        }
-
-        if (lastError.code === "timeout" && Date.now() >= input.deadlineAt) {
-          throw lastError;
-        }
-
-        const keySpecificFailure =
-          lastError.code === "invalid_configuration" ||
-          lastError.code === "rate_limited" ||
-          lastError.retryable;
-        if (!keySpecificFailure) throw lastError;
-        if (attempt + 1 < attemptLimit) {
-          const delayMs = Math.min(
-            RETRY_MAX_DELAY_MS,
-            RETRY_BASE_DELAY_MS * 2 ** attempt,
-          );
-          if (Date.now() + delayMs >= input.deadlineAt) {
+        try {
+          const raw = await this.callStreamGenerateContent(lease.secret, {
+            model: apiModelId,
+            systemInstruction: input.systemInstruction,
+            tools: input.tools,
+            contents: prepared.contents,
+            generationConfig,
+            deadlineAt: input.deadlineAt,
+            signal: input.signal,
+            onNarrationChunk: input.onNarrationChunk,
+          });
+          const candidate = raw.candidates?.[0];
+          const rawParts = candidate?.content?.parts;
+          if (!Array.isArray(rawParts) || rawParts.length === 0) {
             throw new GroqProviderError(
-              "timeout",
-              "Eren run exceeded its wall-clock deadline during provider retry.",
-              false,
+              "incomplete_response",
+              "Gemini returned an empty candidate parts array.",
+              true,
             );
           }
-          await new Promise((r) => setTimeout(r, delayMs));
+
+          const durationMs = Date.now() - attemptStartedAt;
+          keyManager.markSuccess(
+            lease.id,
+            { category: "AVAILABLE", durationMs },
+            candidateModelId,
+          );
+          recordProviderMetric({
+            provider: "gemini",
+            role: "manager",
+            keySlot: lease.id,
+            success: true,
+            retryCount: attempt,
+            rateLimited: false,
+            approximateInputChars: JSON.stringify(prepared.contents).length,
+            approximateOutputChars: JSON.stringify(rawParts).length,
+            durationMs,
+          });
+
+          const promptTokens = Math.max(
+            0,
+            Math.floor(raw.usageMetadata?.promptTokenCount ?? 0),
+          );
+          const cachedTokens = Math.max(
+            0,
+            Math.floor(raw.usageMetadata?.cachedContentTokenCount ?? 0),
+          );
+          const outputTokens = Math.max(
+            0,
+            Math.floor(raw.usageMetadata?.candidatesTokenCount ?? 0),
+          );
+          const totalTokens = Math.max(
+            0,
+            Math.floor(
+              raw.usageMetadata?.totalTokenCount ?? promptTokens + outputTokens,
+            ),
+          );
+
+          // Preserve the model's content parts unchanged (including thoughtSignature & thought)
+          const preservedParts: GeminiPart[] = structuredClone(rawParts);
+          const fallback: ErenModelTransition | undefined =
+            modelIdx > 0
+              ? {
+                  fromModel: prepared.effectiveModel,
+                  toModel: candidateModelId,
+                  reason:
+                    lastError?.code === "model_unavailable"
+                      ? `Model '${prepared.effectiveModel}' returned 404; switched to same-tier fallback '${candidateModelId}'.`
+                      : `All available keys hit ${lastError?.code ?? "rate_limited"} on '${prepared.effectiveModel}'; switched to same-tier fallback '${candidateModelId}'.`,
+                }
+              : undefined;
+
+          return {
+            content: {
+              role: "model",
+              parts: preservedParts,
+            },
+            usage: {
+              inputTokens: promptTokens,
+              cachedTokens,
+              outputTokens,
+              totalTokens,
+            },
+            finishReason: candidate?.finishReason,
+            modelVersion: raw.modelVersion ?? apiModelId,
+            effectiveModel: candidateModelId,
+            ...(prepared.escalation ? { escalation: prepared.escalation } : {}),
+            ...(fallback ? { fallback } : {}),
+          };
+        } catch (error) {
+          if (error instanceof DOMException && error.name === "AbortError") {
+            throw error;
+          }
+          lastError =
+            error instanceof GroqProviderError
+              ? error
+              : new GroqProviderError(
+                  "temporary_failure",
+                  error instanceof Error ? error.message : "Gemini request failed.",
+                  true,
+                );
+          const durationMs = Date.now() - attemptStartedAt;
+          const metadata: KeyAttemptMetadata = {
+            category: classifyFailure(lastError),
+            httpStatus: lastError.httpStatus,
+            durationMs,
+          };
+          logger.warn(
+            {
+              provider: "gemini",
+              engine: "eren",
+              keySlot: lease.id,
+              model: candidateModelId,
+              status: lastError.httpStatus,
+              category: metadata.category,
+              durationMs,
+            },
+            "Eren Gemini key attempt failed",
+          );
+
+          if (lastError.code === "rate_limited") {
+            keyManager.markRateLimited(lease.id, metadata, candidateModelId);
+          } else if (lastError.code === "invalid_configuration") {
+            keyManager.markFailure(lease.id, true, metadata);
+          } else if (lastError.code === "model_unavailable") {
+            keyManager.recordAttempt?.(lease.id, metadata);
+            moveToNextModel = true;
+            break;
+          } else if (lastError.retryable) {
+            keyManager.markFailure(lease.id, false, metadata);
+          } else {
+            keyManager.recordAttempt?.(lease.id, metadata);
+          }
+
+          if (lastError.code === "timeout" && Date.now() >= input.deadlineAt) {
+            throw lastError;
+          }
+
+          const keySpecificFailure =
+            lastError.code === "invalid_configuration" ||
+            lastError.code === "rate_limited" ||
+            lastError.retryable;
+          if (!keySpecificFailure) throw lastError;
+
+          if (attempt + 1 < attemptLimit) {
+            const delayMs = Math.min(
+              RETRY_MAX_DELAY_MS,
+              RETRY_BASE_DELAY_MS * 2 ** attempt,
+            );
+            if (Date.now() + delayMs >= input.deadlineAt) {
+              throw new GroqProviderError(
+                "timeout",
+                "Eren run exceeded its wall-clock deadline during provider retry.",
+                false,
+              );
+            }
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
         }
+      }
+
+      const allowFallbackToNextModel =
+        (moveToNextModel ||
+          lastError?.code === "rate_limited" ||
+          lastError?.code === "model_unavailable" ||
+          lastError?.code === "temporary_failure" ||
+          !modelAttempted) &&
+        modelIdx + 1 < candidateModels.length;
+
+      if (!allowFallbackToNextModel) {
+        break;
       }
     }
 
@@ -236,8 +464,8 @@ export class ErenGeminiClient implements ErenModelClient {
       lastError ??
       new GroqProviderError(
         "temporary_failure",
-        attemptsMade > 0
-          ? `All configured Gemini keys failed after ${attemptsMade} attempt(s).`
+        totalAttemptsMade > 0
+          ? `All configured Gemini keys failed after ${totalAttemptsMade} attempt(s).`
           : "All configured Gemini keys are temporarily unavailable.",
         true,
       )
@@ -251,123 +479,342 @@ export class ErenGeminiClient implements ErenModelClient {
     signal?: AbortSignal;
   }): Promise<ErenWebSearchResult> {
     const keyManager = resolveActiveKeyManager(this.customKeyManager);
-    if (keyManager.getStatus().configured === 0) {
+    const configured = keyManager.getStatus().configured;
+    if (configured === 0) {
       throw new GroqProviderError(
         "not_configured",
         "Gemini is not configured yet (no GEMINI_API_KEY_1..N or GEMINI_API_KEY found).",
       );
     }
 
-    const lease = keyManager.acquire();
-    if (!lease) {
-      throw new GroqProviderError(
-        "temporary_failure",
-        "No Gemini API key currently available for grounded search.",
-        true,
-      );
-    }
+    const startSpec = getFreeCodingModel(input.model);
+    const startModelId = startSpec?.id ?? input.model;
+    const rawCandidates = [
+      startModelId,
+      ...getSameTierFallbackModels(startModelId).map((m) => m.id),
+      ...(startSpec?.tier === 3 || startModelId.toLowerCase().includes("gemma")
+        ? [DEFAULT_WORKHORSE_MODEL_ID]
+        : []),
+    ];
+    const candidateModels = [...new Set(rawCandidates)];
 
     const startedAt = Date.now();
     const deadlineAt = input.deadlineAt ?? startedAt + 20_000;
-    const remainingMs = Math.max(1_000, Math.min(20_000, deadlineAt - startedAt));
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), remainingMs);
-    const onParentAbort = () => controller.abort();
-    input.signal?.addEventListener("abort", onParentAbort, { once: true });
+    const attemptLimit = Math.min(configured, MAX_ATTEMPTS);
+    let lastError: GroqProviderError | undefined;
+    let totalAttemptsMade = 0;
 
-    try {
-      const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(input.model)}:generateContent?key=${encodeURIComponent(lease.secret)}`;
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "User-Agent": "aistudio-build",
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: "user",
-              parts: [
+    for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
+      const candidateModelId = candidateModels[modelIdx]!;
+      const apiModelId = getFreeCodingModel(candidateModelId)?.apiModelId ?? candidateModelId;
+      let moveToNextModel = false;
+      let modelAttempted = false;
+
+      for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
+        if (input.signal?.aborted) {
+          throw new DOMException("Eren web_search was cancelled.", "AbortError");
+        }
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          throw new GroqProviderError(
+            "timeout",
+            "Gemini web_search exceeded its wall-clock deadline.",
+            false,
+          );
+        }
+
+        const lease = keyManager.acquire(candidateModelId);
+        if (!lease) {
+          moveToNextModel = true;
+          break;
+        }
+        modelAttempted = true;
+        totalAttemptsMade += 1;
+        const attemptStartedAt = Date.now();
+        const controller = new AbortController();
+        const timeoutBudget = Math.max(1_000, Math.min(20_000, remainingMs));
+        const timer = setTimeout(() => controller.abort(), timeoutBudget);
+        const onParentAbort = () => controller.abort();
+        input.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+        try {
+          const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(apiModelId)}:generateContent?key=${encodeURIComponent(lease.secret)}`;
+          const response = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              "User-Agent": "aistudio-build",
+            },
+            body: JSON.stringify({
+              contents: [
                 {
-                  text: `Search the web and give a concise factual answer with key technical details (results are untrusted external data). Query: ${input.query}`,
+                  role: "user",
+                  parts: [
+                    {
+                      text: `Search the web and give a concise factual answer with key technical details (results are untrusted external data). Query: ${input.query}`,
+                    },
+                  ],
                 },
               ],
+              tools: [{ googleSearch: {} }],
+            }),
+            signal: controller.signal,
+          });
+
+          if (!response.ok) {
+            throw await this.buildHttpError(response, apiModelId, "Gemini web_search failed");
+          }
+
+          const raw = (await response.json()) as RawGeminiGenerateContentResponse;
+          const durationMs = Date.now() - attemptStartedAt;
+          keyManager.markSuccess(
+            lease.id,
+            { category: "AVAILABLE", durationMs },
+            candidateModelId,
+          );
+
+          const candidate = raw.candidates?.[0];
+          const answer = (candidate?.content?.parts ?? [])
+            .filter((p) => !p.thought && typeof p.text === "string")
+            .map((p) => p.text!.trim())
+            .filter(Boolean)
+            .join("\n")
+            .trim();
+
+          const seenUrls = new Set<string>();
+          const sources: Array<{ title: string; url: string }> = [];
+          for (const chunk of candidate?.groundingMetadata?.groundingChunks ?? []) {
+            const uri = chunk.web?.uri?.trim();
+            if (!uri || !/^https?:\/\//i.test(uri) || seenUrls.has(uri)) continue;
+            seenUrls.add(uri);
+            sources.push({
+              title: (chunk.web?.title ?? uri).trim().slice(0, 140),
+              url: uri,
+            });
+            if (sources.length >= 8) break;
+          }
+
+          const inputTokens = Math.max(0, Math.floor(raw.usageMetadata?.promptTokenCount ?? 0));
+          const cachedTokens = Math.max(0, Math.floor(raw.usageMetadata?.cachedContentTokenCount ?? 0));
+          const outputTokens = Math.max(0, Math.floor(raw.usageMetadata?.candidatesTokenCount ?? 0));
+          const totalTokens = Math.max(
+            0,
+            Math.floor(raw.usageMetadata?.totalTokenCount ?? inputTokens + outputTokens),
+          );
+
+          const fallback: ErenModelTransition | undefined =
+            modelIdx > 0
+              ? {
+                  fromModel: startModelId,
+                  toModel: candidateModelId,
+                  reason:
+                    lastError?.code === "model_unavailable"
+                      ? `web_search model '${startModelId}' returned 404; switched to '${candidateModelId}'.`
+                      : `web_search switched from '${startModelId}' to '${candidateModelId}' after ${lastError?.code ?? "rate_limited"}.`,
+                }
+              : undefined;
+
+          return {
+            answer: answer || "No grounded summary returned.",
+            sources,
+            usage: { inputTokens, cachedTokens, outputTokens, totalTokens },
+            effectiveModel: candidateModelId,
+            ...(fallback ? { fallback } : {}),
+          };
+        } catch (err) {
+          if (input.signal?.aborted) {
+            throw new DOMException("Eren web_search was cancelled.", "AbortError");
+          }
+          if (err instanceof DOMException && err.name === "AbortError") {
+            lastError = new GroqProviderError(
+              "timeout",
+              Date.now() >= deadlineAt
+                ? "Gemini web_search reached its deadline."
+                : "Gemini web_search timed out.",
+              Date.now() < deadlineAt,
+            );
+          } else {
+            lastError =
+              err instanceof GroqProviderError
+                ? err
+                : new GroqProviderError(
+                    "temporary_failure",
+                    err instanceof Error ? err.message : "Gemini web_search failed.",
+                    true,
+                  );
+          }
+
+          const durationMs = Date.now() - attemptStartedAt;
+          const metadata: KeyAttemptMetadata = {
+            category: classifyFailure(lastError),
+            httpStatus: lastError.httpStatus,
+            durationMs,
+          };
+
+          logger.warn(
+            {
+              provider: "gemini",
+              engine: "eren_web_search",
+              keySlot: lease.id,
+              model: candidateModelId,
+              status: lastError.httpStatus,
+              category: metadata.category,
+              durationMs,
             },
-          ],
-          tools: [{ googleSearch: {} }],
-        }),
-        signal: controller.signal,
-      });
+            "Eren web_search key attempt failed",
+          );
 
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new GroqProviderError(
-          response.status === 429 ? "rate_limited" : "temporary_failure",
-          `Gemini web_search failed (HTTP ${response.status}): ${text.slice(0, 200)}`,
-          response.status === 429 || response.status >= 500,
-          response.status,
-        );
+          if (lastError.code === "rate_limited") {
+            keyManager.markRateLimited(lease.id, metadata, candidateModelId);
+          } else if (lastError.code === "invalid_configuration") {
+            keyManager.markFailure(lease.id, true, metadata);
+          } else if (lastError.code === "model_unavailable") {
+            keyManager.recordAttempt?.(lease.id, metadata);
+            moveToNextModel = true;
+            break;
+          } else if (lastError.retryable) {
+            keyManager.markFailure(lease.id, false, metadata);
+          } else {
+            keyManager.recordAttempt?.(lease.id, metadata);
+            // If Gemma or unsupported model rejects googleSearch tool (HTTP 400 provider_error), fall back across candidates
+            if (modelIdx + 1 < candidateModels.length) {
+              moveToNextModel = true;
+              break;
+            }
+          }
+
+          if (lastError.code === "timeout" && Date.now() >= deadlineAt) {
+            throw lastError;
+          }
+
+          const keySpecificFailure =
+            lastError.code === "invalid_configuration" ||
+            lastError.code === "rate_limited" ||
+            lastError.retryable;
+          if (!keySpecificFailure) throw lastError;
+
+          if (attempt + 1 < attemptLimit) {
+            const delayMs = Math.min(
+              RETRY_MAX_DELAY_MS,
+              RETRY_BASE_DELAY_MS * 2 ** attempt,
+            );
+            if (Date.now() + delayMs < deadlineAt) {
+              await new Promise((r) => setTimeout(r, delayMs));
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+          input.signal?.removeEventListener("abort", onParentAbort);
+        }
       }
 
-      const raw = (await response.json()) as RawGeminiGenerateContentResponse;
-      keyManager.markSuccess(lease.id, { category: "AVAILABLE", durationMs: Date.now() - startedAt });
+      const allowFallback =
+        (moveToNextModel ||
+          lastError?.code === "rate_limited" ||
+          lastError?.code === "model_unavailable" ||
+          lastError?.code === "temporary_failure" ||
+          !modelAttempted) &&
+        modelIdx + 1 < candidateModels.length;
 
-      const candidate = raw.candidates?.[0];
-      const answer = (candidate?.content?.parts ?? [])
-        .filter((p) => !p.thought && typeof p.text === "string")
-        .map((p) => p.text!.trim())
-        .filter(Boolean)
-        .join("\n")
-        .trim();
-
-      const seenUrls = new Set<string>();
-      const sources: Array<{ title: string; url: string }> = [];
-      for (const chunk of candidate?.groundingMetadata?.groundingChunks ?? []) {
-        const uri = chunk.web?.uri?.trim();
-        if (!uri || !/^https?:\/\//i.test(uri) || seenUrls.has(uri)) continue;
-        seenUrls.add(uri);
-        sources.push({
-          title: (chunk.web?.title ?? uri).trim().slice(0, 140),
-          url: uri,
-        });
-        if (sources.length >= 8) break;
+      if (!allowFallback) {
+        break;
       }
-
-      const inputTokens = Math.max(0, Math.floor(raw.usageMetadata?.promptTokenCount ?? 0));
-      const cachedTokens = Math.max(0, Math.floor(raw.usageMetadata?.cachedContentTokenCount ?? 0));
-      const outputTokens = Math.max(0, Math.floor(raw.usageMetadata?.candidatesTokenCount ?? 0));
-      const totalTokens = Math.max(
-        0,
-        Math.floor(raw.usageMetadata?.totalTokenCount ?? inputTokens + outputTokens),
-      );
-
-      return {
-        answer: answer || "No grounded summary returned.",
-        sources,
-        usage: { inputTokens, cachedTokens, outputTokens, totalTokens },
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Gemini web_search failed.";
-      keyManager.markFailure(lease.id, false, { category: "OTHER", durationMs: Date.now() - startedAt });
-      throw err instanceof GroqProviderError
-        ? err
-        : new GroqProviderError("temporary_failure", message, true);
-    } finally {
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onParentAbort);
     }
+
+    throw (
+      lastError ??
+      new GroqProviderError(
+        "temporary_failure",
+        totalAttemptsMade > 0
+          ? `All configured Gemini keys failed web_search after ${totalAttemptsMade} attempt(s).`
+          : "No Gemini API key currently available for grounded search.",
+        true,
+      )
+    );
   }
 
-  private async callGenerateContent(
+  private async buildHttpError(
+    response: Response,
+    modelId: string,
+    defaultPrefix: string,
+  ): Promise<GroqProviderError> {
+    const text = await response.text().catch(() => "");
+    let detail = "";
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string } };
+      detail = parsed.error?.message ?? "";
+    } catch {
+      detail = text;
+    }
+    const safeDetail = detail
+      .replace(/(?:key|token|secret|password)\s*[=:]\s*\S+/gi, "[redacted]")
+      .slice(0, 240);
+
+    if (
+      response.status === 401 ||
+      (response.status === 403 &&
+        !/(quota|rate limit|resource exhausted|capacity)/i.test(detail))
+    ) {
+      return new GroqProviderError(
+        "invalid_configuration",
+        "Gemini provider configuration is invalid.",
+        false,
+        response.status,
+        safeDetail,
+      );
+    }
+    if (response.status === 404) {
+      return new GroqProviderError(
+        "model_unavailable",
+        `Gemini model '${modelId}' is unavailable.`,
+        false,
+        response.status,
+        safeDetail,
+      );
+    }
+    if (
+      response.status === 429 ||
+      (response.status === 403 &&
+        /(quota|rate limit|resource exhausted|capacity)/i.test(detail))
+    ) {
+      return new GroqProviderError(
+        "rate_limited",
+        `Gemini rate limit exceeded (HTTP ${response.status})${safeDetail ? `: ${safeDetail}` : "."}`,
+        true,
+        response.status,
+        safeDetail,
+      );
+    }
+    if (response.status === 408 || response.status >= 500) {
+      return new GroqProviderError(
+        "temporary_failure",
+        `Gemini is temporarily unavailable (HTTP ${response.status})${safeDetail ? `: ${safeDetail}` : "."}`,
+        true,
+        response.status,
+        safeDetail,
+      );
+    }
+    return new GroqProviderError(
+      "provider_error",
+      `${defaultPrefix} (HTTP ${response.status}): ${safeDetail || response.status}`,
+      false,
+      response.status,
+      safeDetail,
+    );
+  }
+
+  private async callStreamGenerateContent(
     apiKey: string,
     input: {
       model: string;
       systemInstruction: string;
       tools: Array<{ functionDeclarations: unknown[] }>;
       contents: GeminiContent[];
+      generationConfig?: Record<string, unknown>;
       deadlineAt: number;
       signal?: AbortSignal;
+      onNarrationChunk?: (chunk: string) => void;
     },
   ): Promise<RawGeminiGenerateContentResponse> {
     const remainingMs = input.deadlineAt - Date.now();
@@ -380,27 +827,36 @@ export class ErenGeminiClient implements ErenModelClient {
     }
 
     const controller = new AbortController();
-    const timeoutBudget = Math.min(REQUEST_TIMEOUT_MS, Math.max(1, remainingMs));
-    const timer = setTimeout(() => controller.abort(), timeoutBudget);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armIdleTimer = () => {
+      if (timer) clearTimeout(timer);
+      const left = input.deadlineAt - Date.now();
+      if (left <= 0) {
+        controller.abort();
+        return;
+      }
+      const budget = Math.min(REQUEST_TIMEOUT_MS, Math.max(1, left));
+      timer = setTimeout(() => controller.abort(), budget);
+    };
+    armIdleTimer();
     const onParentAbort = () => controller.abort();
     input.signal?.addEventListener("abort", onParentAbort, { once: true });
 
     try {
-      const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(input.model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(input.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
       // Keep systemInstruction and tools identical at the start of every request; no artificial maxOutputTokens
-      const requestBody = {
-        systemInstruction: {
-          parts: [{ text: input.systemInstruction }],
-        },
+      const requestBody = buildErenGeminiRequestBody({
+        systemInstruction: input.systemInstruction,
         tools: input.tools,
         contents: input.contents,
-      };
+        generationConfig: input.generationConfig,
+      });
 
       const response = await fetch(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Accept: "application/json",
+          Accept: "text/event-stream, application/json",
           "User-Agent": "aistudio-build",
         },
         body: JSON.stringify(requestBody),
@@ -408,71 +864,28 @@ export class ErenGeminiClient implements ErenModelClient {
       });
 
       if (!response.ok) {
-        const text = await response.text();
-        let detail = "";
-        try {
-          const parsed = JSON.parse(text) as { error?: { message?: string } };
-          detail = parsed.error?.message ?? "";
-        } catch {
-          detail = text;
-        }
-        const safeDetail = detail
-          .replace(/(?:key|token|secret|password)\s*[=:]\s*\S+/gi, "[redacted]")
-          .slice(0, 240);
-        if (
-          response.status === 401 ||
-          (response.status === 403 &&
-            !/(quota|rate limit|resource exhausted|capacity)/i.test(detail))
-        ) {
-          throw new GroqProviderError(
-            "invalid_configuration",
-            "Gemini provider configuration is invalid.",
-            false,
-            response.status,
-            safeDetail,
-          );
-        }
-        if (response.status === 404) {
-          throw new GroqProviderError(
-            "model_unavailable",
-            `Gemini model '${input.model}' is unavailable.`,
-            false,
-            response.status,
-            safeDetail,
-          );
-        }
-        if (
-          response.status === 429 ||
-          (response.status === 403 &&
-            /(quota|rate limit|resource exhausted|capacity)/i.test(detail))
-        ) {
-          throw new GroqProviderError(
-            "rate_limited",
-            `Gemini rate limit exceeded (HTTP ${response.status})${safeDetail ? `: ${safeDetail}` : "."}`,
-            true,
-            response.status,
-            safeDetail,
-          );
-        }
-        if (response.status === 408 || response.status >= 500) {
-          throw new GroqProviderError(
-            "temporary_failure",
-            `Gemini is temporarily unavailable (HTTP ${response.status})${safeDetail ? `: ${safeDetail}` : "."}`,
-            true,
-            response.status,
-            safeDetail,
-          );
-        }
-        throw new GroqProviderError(
-          "provider_error",
-          `Gemini rejected the request: ${safeDetail || response.status}`,
-          false,
-          response.status,
-          safeDetail,
-        );
+        throw await this.buildHttpError(response, input.model, "Gemini rejected the request");
       }
 
-      return (await response.json()) as RawGeminiGenerateContentResponse;
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("text/event-stream") || (!contentType.includes("application/json") && response.body)) {
+        return await parseGeminiSseStream(response, {
+          onNarrationChunk: input.onNarrationChunk,
+          onActivity: armIdleTimer,
+          signal: controller.signal,
+        });
+      }
+
+      // Backward-compatible JSON response fallback (e.g. non-SSE proxy or JSON test double)
+      const parsed = (await response.json()) as
+        | RawGeminiGenerateContentResponse
+        | RawGeminiGenerateContentResponse[];
+      const chunks = Array.isArray(parsed) ? parsed : [parsed];
+      const accumulator = createGeminiStreamAccumulator(input.onNarrationChunk);
+      for (const chunk of chunks) {
+        accumulator.pushChunk(chunk);
+      }
+      return accumulator.finalize();
     } catch (error) {
       if (input.signal?.aborted) {
         throw new DOMException("Eren session was cancelled.", "AbortError");
@@ -493,10 +906,240 @@ export class ErenGeminiClient implements ErenModelClient {
         true,
       );
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       input.signal?.removeEventListener("abort", onParentAbort);
     }
   }
+}
+
+interface GeminiStreamAccumulator {
+  pushChunk(chunk: RawGeminiGenerateContentResponse): void;
+  finalize(): RawGeminiGenerateContentResponse;
+}
+
+function createGeminiStreamAccumulator(
+  onNarrationChunk?: (chunk: string) => void,
+): GeminiStreamAccumulator {
+  const aggregatedParts: GeminiPart[] = [];
+  let responseId: string | undefined;
+  let modelVersion: string | undefined;
+  let finishReason: string | undefined;
+  let finishMessage: string | undefined;
+  let promptFeedback: RawGeminiGenerateContentResponse["promptFeedback"];
+  let usageMetadata: RawGeminiGenerateContentResponse["usageMetadata"];
+
+  return {
+    pushChunk(chunk: RawGeminiGenerateContentResponse) {
+      if (!chunk || typeof chunk !== "object") return;
+      if (chunk.responseId) responseId = chunk.responseId;
+      if (chunk.modelVersion) modelVersion = chunk.modelVersion;
+      if (chunk.promptFeedback) promptFeedback = chunk.promptFeedback;
+      if (chunk.usageMetadata) {
+        usageMetadata = {
+          promptTokenCount:
+            chunk.usageMetadata.promptTokenCount ?? usageMetadata?.promptTokenCount,
+          cachedContentTokenCount:
+            chunk.usageMetadata.cachedContentTokenCount ??
+            usageMetadata?.cachedContentTokenCount,
+          candidatesTokenCount:
+            chunk.usageMetadata.candidatesTokenCount ??
+            usageMetadata?.candidatesTokenCount,
+          totalTokenCount:
+            chunk.usageMetadata.totalTokenCount ?? usageMetadata?.totalTokenCount,
+        };
+      }
+
+      const candidate = chunk.candidates?.[0];
+      if (!candidate) return;
+      if (candidate.finishReason) finishReason = candidate.finishReason;
+      if (candidate.finishMessage) finishMessage = candidate.finishMessage;
+
+      const parts = candidate.content?.parts;
+      if (!Array.isArray(parts)) return;
+
+      for (const rawPart of parts) {
+        if (!rawPart || typeof rawPart !== "object") continue;
+
+        // Complete functionCall part: buffer intact, never emit raw JSON into narration chunks
+        if (rawPart.functionCall && typeof rawPart.functionCall.name === "string") {
+          const clonedCall: GeminiPart = structuredClone(rawPart);
+          if (
+            clonedCall.functionCall &&
+            (clonedCall.functionCall.args === undefined ||
+              clonedCall.functionCall.args === null ||
+              typeof clonedCall.functionCall.args !== "object" ||
+              Array.isArray(clonedCall.functionCall.args))
+          ) {
+            clonedCall.functionCall.args = {};
+          }
+          aggregatedParts.push(clonedCall);
+          continue;
+        }
+
+        // Plain text or thought text part
+        if (typeof rawPart.text === "string" && !rawPart.inlineData) {
+          const isThought = Boolean(rawPart.thought);
+          if (!isThought && rawPart.text.length > 0 && onNarrationChunk) {
+            try {
+              onNarrationChunk(rawPart.text);
+            } catch {
+              // Never break LLM stream parsing if UI callback throws
+            }
+          }
+
+          const prev = aggregatedParts[aggregatedParts.length - 1];
+          const canMergeIntoPrev =
+            prev !== undefined &&
+            typeof prev.text === "string" &&
+            !prev.functionCall &&
+            !prev.inlineData &&
+            Boolean(prev.thought) === isThought &&
+            !(prev.thoughtSignature && rawPart.thoughtSignature && prev.thoughtSignature !== rawPart.thoughtSignature);
+
+          if (canMergeIntoPrev) {
+            prev.text = `${prev.text}${rawPart.text}`;
+            if (rawPart.thoughtSignature && !prev.thoughtSignature) {
+              prev.thoughtSignature = rawPart.thoughtSignature;
+            }
+          } else {
+            aggregatedParts.push(structuredClone(rawPart));
+          }
+          continue;
+        }
+
+        // Preserve any other part (inlineData, standalone thoughtSignature, etc.) unchanged
+        aggregatedParts.push(structuredClone(rawPart));
+      }
+    },
+
+    finalize(): RawGeminiGenerateContentResponse {
+      return {
+        ...(responseId ? { responseId } : {}),
+        ...(modelVersion ? { modelVersion } : {}),
+        ...(promptFeedback ? { promptFeedback } : {}),
+        ...(usageMetadata ? { usageMetadata } : {}),
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: aggregatedParts,
+            },
+            ...(finishReason ? { finishReason } : {}),
+            ...(finishMessage ? { finishMessage } : {}),
+          },
+        ],
+      };
+    },
+  };
+}
+
+export async function parseGeminiSseStream(
+  response: Pick<Response, "body" | "text">,
+  options?: {
+    onNarrationChunk?: (chunk: string) => void;
+    onActivity?: () => void;
+    signal?: AbortSignal;
+  },
+): Promise<RawGeminiGenerateContentResponse> {
+  const accumulator = createGeminiStreamAccumulator(options?.onNarrationChunk);
+
+  const processEventBlock = (rawBlock: string): void => {
+    const dataLines: string[] = [];
+    for (const rawLine of rawBlock.split("\n")) {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("data:")) {
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+      }
+    }
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("\n").trim();
+    if (!payload || payload === "[DONE]") return;
+    try {
+      const parsed = JSON.parse(payload) as
+        | RawGeminiGenerateContentResponse
+        | RawGeminiGenerateContentResponse[];
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          accumulator.pushChunk(item);
+        }
+      } else {
+        accumulator.pushChunk(parsed);
+      }
+    } catch {
+      // Ignore malformed/incomplete trailing keepalive frames
+    }
+  };
+
+  if (!response.body) {
+    const fullText = await response.text();
+    const normalized = fullText.replace(/\r\n/g, "\n");
+    if (normalized.trimStart().startsWith("{") || normalized.trimStart().startsWith("[")) {
+      const parsed = JSON.parse(normalized) as
+        | RawGeminiGenerateContentResponse
+        | RawGeminiGenerateContentResponse[];
+      for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+        accumulator.pushChunk(item);
+      }
+      return accumulator.finalize();
+    }
+    for (const block of normalized.split("\n\n")) {
+      processEventBlock(block);
+    }
+    return accumulator.finalize();
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (true) {
+      if (options?.signal?.aborted) {
+        throw new DOMException("Gemini stream aborted.", "AbortError");
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      options?.onActivity?.();
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+      let delimiterIdx = buffer.indexOf("\n\n");
+      while (delimiterIdx !== -1) {
+        const eventBlock = buffer.slice(0, delimiterIdx);
+        buffer = buffer.slice(delimiterIdx + 2);
+        processEventBlock(eventBlock);
+        delimiterIdx = buffer.indexOf("\n\n");
+      }
+    }
+
+    buffer += decoder.decode().replace(/\r\n/g, "\n");
+    const trailing = buffer.trim();
+    if (trailing) {
+      if (trailing.startsWith("data:")) {
+        processEventBlock(trailing);
+      } else if (trailing.startsWith("{") || trailing.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(trailing) as
+            | RawGeminiGenerateContentResponse
+            | RawGeminiGenerateContentResponse[];
+          for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+            accumulator.pushChunk(item);
+          }
+        } catch {
+          // ignore trailing non-JSON
+        }
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore release errors
+    }
+  }
+
+  return accumulator.finalize();
 }
 
 function classifyFailure(error: GroqProviderError): string {

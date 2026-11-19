@@ -178,7 +178,7 @@ export class RufloModelRouter {
         .filter((model) => model.enabled && (
           requestedGatewayId
             ? model.id === input.requestedModel
-            : supportsCapability(model, capability)
+            : (model.id === input.requestedModel || supportsCapability(model, capability))
         ))
         .filter((model) => model.contextWindow == null || contextTokens + outputTokens <= model.contextWindow)
         .filter((model) => input.remainingTokens == null || model.contextWindow == null || contextTokens + outputTokens <= input.remainingTokens)

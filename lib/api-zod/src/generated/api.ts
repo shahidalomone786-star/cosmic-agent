@@ -419,13 +419,25 @@ export const ContinueIndependentAgentSessionResponse = zod.object({
  */
 export const ListAiModelsResponseItem = zod.object({
   "id": zod.string(),
+  "apiModelId": zod.string().optional(),
   "displayName": zod.string(),
   "provider": zod.string(),
+  "family": zod.string().optional(),
   "releaseStage": zod.enum(['stable', 'preview']),
   "capabilities": zod.array(zod.string()),
   "contextWindow": zod.number().nullable(),
   "enabled": zod.boolean(),
-  "recommended": zod.boolean()
+  "recommended": zod.boolean(),
+  "tier": zod.union([zod.literal(1), zod.literal(2), zod.literal(3)]).optional(),
+  "tierLabel": zod.string().optional(),
+  "quotaHint": zod.string().optional(),
+  "rpm": zod.number().optional(),
+  "tpm": zod.number().optional(),
+  "rpd": zod.number().optional(),
+  "supportsTools": zod.boolean().optional(),
+  "supportsVision": zod.boolean().optional(),
+  "supportsThinking": zod.boolean().optional(),
+  "recommendedFor": zod.string().optional()
 })
 export const ListAiModelsResponse = zod.array(ListAiModelsResponseItem)
 
@@ -436,13 +448,25 @@ export const ListAiModelsResponse = zod.array(ListAiModelsResponseItem)
  */
 export const RefreshAiModelsResponseItem = zod.object({
   "id": zod.string(),
+  "apiModelId": zod.string().optional(),
   "displayName": zod.string(),
   "provider": zod.string(),
+  "family": zod.string().optional(),
   "releaseStage": zod.enum(['stable', 'preview']),
   "capabilities": zod.array(zod.string()),
   "contextWindow": zod.number().nullable(),
   "enabled": zod.boolean(),
-  "recommended": zod.boolean()
+  "recommended": zod.boolean(),
+  "tier": zod.union([zod.literal(1), zod.literal(2), zod.literal(3)]).optional(),
+  "tierLabel": zod.string().optional(),
+  "quotaHint": zod.string().optional(),
+  "rpm": zod.number().optional(),
+  "tpm": zod.number().optional(),
+  "rpd": zod.number().optional(),
+  "supportsTools": zod.boolean().optional(),
+  "supportsVision": zod.boolean().optional(),
+  "supportsThinking": zod.boolean().optional(),
+  "recommendedFor": zod.string().optional()
 })
 export const RefreshAiModelsResponse = zod.array(RefreshAiModelsResponseItem)
 
@@ -571,6 +595,18 @@ export const SendAiMessageBody = zod.object({
 export const SendAiMessageResponse = zod.object({
   "id": zod.string(),
   "model": zod.string(),
+  "requestedModel": zod.string().optional(),
+  "effectiveModel": zod.string().optional(),
+  "modelFallback": zod.object({
+    "fromModel": zod.string(),
+    "toModel": zod.string(),
+    "reason": zod.string(),
+  }).optional(),
+  "modelEscalated": zod.object({
+    "fromModel": zod.string(),
+    "toModel": zod.string(),
+    "reason": zod.string(),
+  }).optional(),
   "content": zod.string(),
   "provider": zod.string(),
   "toolCalls": zod.array(zod.object({

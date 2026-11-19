@@ -24,6 +24,8 @@ import {
   isMutatingTool,
 } from "./eren-tools";
 import {
+  EREN_COMPACTION_MODEL,
+  EREN_COMPACTION_TOKEN_THRESHOLD,
   EREN_DEFAULT_MODEL,
   EREN_FULL_TOOL_RESULTS_WINDOW,
   EREN_MAX_EVENTS,
@@ -44,7 +46,11 @@ import {
   type GeminiPart,
 } from "./eren-types";
 import { undoRun } from "./eren-undo";
-import { isShellTerminalMode, stopProcessesForProject } from "./eren-terminal";
+import {
+  isShellTerminalMode,
+  stopProcessesForProject,
+  touchProcessActivity,
+} from "./eren-terminal";
 import { notifyErenPreviewFileChanged } from "./eren-preview";
 
 export const EREN_FOLLOW_UP_CONTEXT_CAP_CHARS = 8000;
@@ -240,6 +246,10 @@ function mapEventToRufloType(type: ErenEventType) {
       return { type: "tool_failed" as const, status: "failed" as const };
     case "plan_updated":
     case "narration_chunk":
+    case "terminal_output":
+    case "model_fallback":
+    case "model_escalated":
+    case "context_compacted":
       return { type: "session_state" as const, status: "running" as const };
     case "question_asked":
       return { type: "session_state" as const, status: "waiting" as const };
@@ -290,10 +300,23 @@ function appendErenEvent(
     ...(typeof extra.addedLines === "number" ? { addedLines: extra.addedLines } : {}),
     ...(typeof extra.removedLines === "number" ? { removedLines: extra.removedLines } : {}),
     ...(extra.status ? { status: extra.status } : {}),
+    ...(extra.fromModel ? { fromModel: extra.fromModel } : {}),
+    ...(extra.toModel ? { toModel: extra.toModel } : {}),
+    ...(extra.reason ? { reason: extra.reason } : {}),
   };
   session.events.push(event);
   if (session.events.length > EREN_MAX_EVENTS) {
-    session.events.splice(0, session.events.length - EREN_MAX_EVENTS);
+    // Evict oldest high-frequency streaming chunks first so structural tool/file/narration events survive.
+    while (session.events.length > EREN_MAX_EVENTS) {
+      const streamIdx = session.events.findIndex(
+        (ev) => ev.type === "narration_chunk" || ev.type === "terminal_output",
+      );
+      if (streamIdx >= 0 && streamIdx < session.events.length - 1) {
+        session.events.splice(streamIdx, 1);
+      } else {
+        session.events.shift();
+      }
+    }
   }
   session.updatedAt = event.timestamp;
   memorySessions.set(session.id, session);
@@ -396,6 +419,524 @@ export function pruneContentsToolResults(
   }
 
   return cloned;
+}
+
+const WORKING_MEMORY_MARKER = "[EREN WORKING MEMORY — PINNED CONTEXT & KNOWLEDGE SUMMARY]";
+
+const COMPACT_CONTEXT_SYSTEM_PROMPT = [
+  "You are a technical context compactor for Eren, a coding agent.",
+  "Compress the older unpinned tool results below into a crisp, high-signal structured Knowledge Summary.",
+  "Keep exact file paths, exported symbol names, function signatures, architectural relationships, key search findings, and unresolved issues.",
+  "Drop raw file bodies, repetitive boilerplate, and verbose directory listings.",
+  "Format strictly with short bullet points under: Files & Symbols, Key Findings, Open Items. Maximum 350 words.",
+].join("\n");
+
+export function estimatePartTokens(part: GeminiPart): number {
+  if (part.inlineData) {
+    return 258; // Standard multimodal image tile budget
+  }
+  if (typeof part.text === "string") {
+    return Math.ceil(part.text.length / 4);
+  }
+  if (part.functionCall) {
+    return Math.ceil(JSON.stringify(part.functionCall).length / 4);
+  }
+  if (part.functionResponse) {
+    return Math.ceil(JSON.stringify(part.functionResponse).length / 4);
+  }
+  return Math.ceil(JSON.stringify(part).length / 4);
+}
+
+export function estimateContentsTokens(contents: GeminiContent[]): number {
+  let total = 0;
+  for (const turn of contents) {
+    total += 4; // per-turn framing overhead
+    for (const part of turn.parts) {
+      total += estimatePartTokens(part);
+    }
+  }
+  return total;
+}
+
+interface ToolResponseLocator {
+  turnIndex: number;
+  partIndex: number;
+  name: string;
+  response: Record<string, unknown>;
+  path?: string;
+  alreadyCompacted: boolean;
+}
+
+export interface DynamicPinnedWorkingSet {
+  pinnedFiles: string[];
+  pinnedResponseKeys: Set<string>;
+  latestDiagnosticsSummary?: string;
+  readCounts: Record<string, number>;
+}
+
+function locatorKey(turnIndex: number, partIndex: number): string {
+  return `${turnIndex}:${partIndex}`;
+}
+
+export function computeDynamicPinnedWorkingSet(
+  session: ErenSessionState,
+  contents: GeminiContent[],
+): DynamicPinnedWorkingSet {
+  const locators: ToolResponseLocator[] = [];
+  const readCounts = new Map<string, number>();
+  const latestReadOrder: string[] = [];
+
+  for (let ti = 0; ti < contents.length; ti += 1) {
+    const turn = contents[ti]!;
+    if (turn.role !== "user") continue;
+    for (let pi = 0; pi < turn.parts.length; pi += 1) {
+      const fr = turn.parts[pi]?.functionResponse;
+      if (!fr) continue;
+      const resp = (fr.response ?? {}) as Record<string, unknown>;
+      const relPath =
+        typeof resp.path === "string"
+          ? resp.path
+          : typeof resp.to_path === "string"
+            ? resp.to_path
+            : undefined;
+      const alreadyCompacted = Boolean(resp.compacted || resp.stub);
+      locators.push({
+        turnIndex: ti,
+        partIndex: pi,
+        name: fr.name,
+        response: resp,
+        path: relPath,
+        alreadyCompacted,
+      });
+
+      if (fr.name === "read_file" && relPath) {
+        readCounts.set(relPath, (readCounts.get(relPath) ?? 0) + 1);
+        const existingIdx = latestReadOrder.indexOf(relPath);
+        if (existingIdx >= 0) latestReadOrder.splice(existingIdx, 1);
+        latestReadOrder.push(relPath);
+      }
+    }
+  }
+
+  // Dynamic Pinned Files:
+  // 1. All currently edited/created files in session.changedFiles
+  // 2. Heavily read files (read >= 2 times)
+  // 3. Up to 4 most recently read active files
+  const pinnedFileSet = new Set<string>();
+  for (const cf of session.changedFiles) {
+    if (cf.path && cf.operation !== "delete") {
+      pinnedFileSet.add(cf.path);
+    }
+  }
+  for (const [filePath, count] of readCounts.entries()) {
+    if (count >= 2 && pinnedFileSet.size < 10) {
+      pinnedFileSet.add(filePath);
+    }
+  }
+  for (let i = latestReadOrder.length - 1; i >= 0 && pinnedFileSet.size < 10; i -= 1) {
+    if (latestReadOrder.length - i <= 4) {
+      pinnedFileSet.add(latestReadOrder[i]!);
+    }
+  }
+
+  const pinnedResponseKeys = new Set<string>();
+
+  // Pin the latest full response for every pinned file (regardless of turn age)
+  const latestByPinnedFile = new Map<string, ToolResponseLocator>();
+  let latestDiagnosticsLoc: ToolResponseLocator | null = null;
+  let latestPlanLoc: ToolResponseLocator | null = null;
+
+  for (const loc of locators) {
+    if (
+      loc.path &&
+      pinnedFileSet.has(loc.path) &&
+      (loc.name === "read_file" ||
+        loc.name === "edit_file" ||
+        loc.name === "write_file" ||
+        loc.name === "multi_edit") &&
+      !loc.alreadyCompacted
+    ) {
+      latestByPinnedFile.set(loc.path, loc);
+    }
+    if (
+      (loc.name === "get_diagnostics" || loc.name === "run_check") &&
+      !loc.alreadyCompacted
+    ) {
+      latestDiagnosticsLoc = loc;
+    }
+    if (loc.name === "update_plan" && !loc.alreadyCompacted) {
+      latestPlanLoc = loc;
+    }
+  }
+
+  for (const loc of latestByPinnedFile.values()) {
+    pinnedResponseKeys.add(locatorKey(loc.turnIndex, loc.partIndex));
+  }
+  if (latestDiagnosticsLoc) {
+    pinnedResponseKeys.add(locatorKey(latestDiagnosticsLoc.turnIndex, latestDiagnosticsLoc.partIndex));
+  }
+  if (latestPlanLoc) {
+    pinnedResponseKeys.add(locatorKey(latestPlanLoc.turnIndex, latestPlanLoc.partIndex));
+  }
+
+  // Always keep the most recent user turn's tool responses uncompacted so the model sees its immediate last action
+  const lastToolTurnIdx = locators.length > 0 ? locators[locators.length - 1]!.turnIndex : -1;
+  for (const loc of locators) {
+    if (loc.turnIndex === lastToolTurnIdx) {
+      pinnedResponseKeys.add(locatorKey(loc.turnIndex, loc.partIndex));
+    }
+  }
+
+  let latestDiagnosticsSummary: string | undefined;
+  if (latestDiagnosticsLoc) {
+    const r = latestDiagnosticsLoc.response;
+    const ok = r.ok !== false;
+    const errCount = typeof r.errorCount === "number" ? r.errorCount : ok ? 0 : 1;
+    const formatted = Array.isArray(r.formatted)
+      ? (r.formatted as string[]).slice(0, 5).join(" | ")
+      : "";
+    latestDiagnosticsSummary = `${latestDiagnosticsLoc.name}: ${ok ? "passed" : `${errCount} error(s)`}${formatted ? ` (${formatted.slice(0, 220)})` : ""}`;
+  }
+
+  return {
+    pinnedFiles: Array.from(pinnedFileSet),
+    pinnedResponseKeys,
+    latestDiagnosticsSummary,
+    readCounts: Object.fromEntries(readCounts.entries()),
+  };
+}
+
+function buildWorkingMemoryText(input: {
+  pinnedFiles: string[];
+  plan?: ErenSessionState["plan"];
+  latestDiagnosticsSummary?: string;
+  knowledgeSummary?: string;
+}): string {
+  const lines: string[] = [WORKING_MEMORY_MARKER];
+  if (input.pinnedFiles.length > 0) {
+    lines.push(`Pinned Active Files: ${input.pinnedFiles.join(", ")}`);
+  }
+  if (input.plan && input.plan.steps.length > 0) {
+    lines.push("Active Plan Checklist:");
+    for (const step of input.plan.steps) {
+      const box =
+        step.status === "completed" ? "[x]" : step.status === "in_progress" ? "[~]" : "[ ]";
+      lines.push(`- ${box} ${step.description}`);
+    }
+  }
+  if (input.latestDiagnosticsSummary) {
+    lines.push(`Latest Diagnostics: ${input.latestDiagnosticsSummary}`);
+  }
+  if (input.knowledgeSummary?.trim()) {
+    lines.push("Compacted Knowledge Summary:");
+    lines.push(input.knowledgeSummary.trim());
+  }
+  return lines.join("\n");
+}
+
+function buildFallbackKnowledgeSummary(
+  priorSummary: string | undefined,
+  summarizedItems: Array<{ name: string; path?: string; response: Record<string, unknown> }>,
+): string {
+  const bullets: string[] = [];
+  if (priorSummary?.trim()) {
+    bullets.push(priorSummary.trim().slice(0, 1_400));
+  }
+  const seen = new Set<string>();
+  for (const item of summarizedItems) {
+    const target =
+      item.path ||
+      (typeof item.response.query === "string"
+        ? `query="${item.response.query}"`
+        : typeof item.response.symbol === "string"
+          ? `symbol=${item.response.symbol}`
+          : typeof item.response.command === "string"
+            ? `cmd="${String(item.response.command).slice(0, 60)}"`
+            : "");
+    let detail = item.response.ok === false
+      ? `error: ${String(item.response.error ?? "failed").slice(0, 100)}`
+      : "ok";
+    if (typeof item.response.total_matches === "number") {
+      detail = `${item.response.total_matches} match(es)`;
+    } else if (Array.isArray(item.response.files)) {
+      detail = `${item.response.files.length} entries`;
+    } else if (typeof item.response.total_lines === "number") {
+      detail = `${item.response.total_lines} lines`;
+    } else if (typeof item.response.symbolCount === "number") {
+      detail = `${item.response.symbolCount} symbols`;
+    }
+    const line = `- ${item.name}${target ? `(${target})` : ""}: ${detail}`;
+    if (!seen.has(line)) {
+      seen.add(line);
+      bullets.push(line);
+    }
+  }
+  return bullets.join("\n").slice(0, 3_000);
+}
+
+function upsertWorkingMemoryOnFirstUserTurn(
+  contents: GeminiContent[],
+  workingMemoryText: string,
+): void {
+  const firstUser = contents.find((c) => c.role === "user");
+  if (!firstUser) return;
+  const existingIdx = firstUser.parts.findIndex(
+    (p) => typeof p.text === "string" && p.text.startsWith(WORKING_MEMORY_MARKER),
+  );
+  if (existingIdx >= 0) {
+    firstUser.parts[existingIdx] = { text: workingMemoryText };
+  } else {
+    firstUser.parts.push({ text: workingMemoryText });
+  }
+}
+
+export interface CompactErenContextResult {
+  contents: GeminiContent[];
+  compacted: boolean;
+  usedLlmSummary: boolean;
+  compactionModel?: string;
+  estimatedTokensBefore: number;
+  estimatedTokensAfter: number;
+  pinnedFiles: string[];
+  summarizedToolCount: number;
+  knowledgeSummary?: string;
+}
+
+/**
+ * Smart Context Compaction & Dynamic Pinned Working Set.
+ * Eliminates the rigid 6-tool truncation window:
+ * - Keeps ALL tool results intact while estimated tokens stay under threshold.
+ * - Dynamically pins active files (edited or heavily read), latest diagnostics, and active plan.
+ * - When context exceeds `compactionTokenThreshold`, runs an explicit `compact_context`
+ *   summarization pass on a fast model (e.g. Gemini Flash Lite) to compress older unpinned
+ *   tool results into a structured Knowledge Summary retained in Working Memory.
+ */
+export async function compactErenContext(input: {
+  session: ErenSessionState;
+  contents: GeminiContent[];
+  modelClient: ErenModelClient;
+  deadlineAt: number;
+  signal?: AbortSignal;
+  config?: ErenLoopConfig;
+}): Promise<CompactErenContextResult> {
+  const { session, modelClient, deadlineAt, signal, config } = input;
+  const maxInlineImages =
+    config?.maxInlineImagesInContext ?? EREN_MAX_INLINE_IMAGES_IN_CONTEXT;
+  const tokenThreshold = Math.max(
+    500,
+    config?.compactionTokenThreshold ?? EREN_COMPACTION_TOKEN_THRESHOLD,
+  );
+  const compactionModel = config?.compactionModel?.trim() || EREN_COMPACTION_MODEL;
+
+  const cloned = structuredClone(input.contents);
+
+  // 1. Always enforce multimodal image cap to keep base64 payloads bounded
+  const inlineImageRefs: Array<{ turn: GeminiContent; partIndex: number }> = [];
+  for (const turn of cloned) {
+    if (turn.role !== "user") continue;
+    for (let pi = 0; pi < turn.parts.length; pi += 1) {
+      if (turn.parts[pi]?.inlineData) {
+        inlineImageRefs.push({ turn, partIndex: pi });
+      }
+    }
+  }
+  const boundedMaxImages = Math.max(0, Math.floor(maxInlineImages));
+  const imageCutoff = Math.max(0, inlineImageRefs.length - boundedMaxImages);
+  for (let i = 0; i < imageCutoff; i += 1) {
+    const ref = inlineImageRefs[i]!;
+    const oldMime = ref.turn.parts[ref.partIndex]?.inlineData?.mimeType ?? "image";
+    ref.turn.parts[ref.partIndex] = {
+      text: `[earlier ${oldMime} screenshot inlineData omitted to keep context within multimodal budget]`,
+    };
+  }
+
+  // 2. Compute Dynamic Pinned Working Set (active edited/read files, latest diagnostics, active plan)
+  const workingSet = computeDynamicPinnedWorkingSet(session, cloned);
+  session.pinnedFiles = workingSet.pinnedFiles;
+
+  // Keep Working Memory updated if a prior compaction summary already exists
+  if (session.knowledgeSummary) {
+    upsertWorkingMemoryOnFirstUserTurn(
+      cloned,
+      buildWorkingMemoryText({
+        pinnedFiles: workingSet.pinnedFiles,
+        plan: session.plan,
+        latestDiagnosticsSummary: workingSet.latestDiagnosticsSummary,
+        knowledgeSummary: session.knowledgeSummary,
+      }),
+    );
+  }
+
+  const estimatedTokensBefore = estimateContentsTokens(cloned);
+  if (config?.enableSmartCompaction === false || estimatedTokensBefore <= tokenThreshold) {
+    return {
+      contents: cloned,
+      compacted: false,
+      usedLlmSummary: false,
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimatedTokensBefore,
+      pinnedFiles: workingSet.pinnedFiles,
+      summarizedToolCount: 0,
+      knowledgeSummary: session.knowledgeSummary,
+    };
+  }
+
+  // 3. Identify older unpinned tool responses eligible for summarization
+  const candidates: Array<{
+    turnIndex: number;
+    partIndex: number;
+    name: string;
+    path?: string;
+    response: Record<string, unknown>;
+  }> = [];
+
+  for (let ti = 0; ti < cloned.length; ti += 1) {
+    const turn = cloned[ti]!;
+    if (turn.role !== "user") continue;
+    for (let pi = 0; pi < turn.parts.length; pi += 1) {
+      const fr = turn.parts[pi]?.functionResponse;
+      if (!fr) continue;
+      if (workingSet.pinnedResponseKeys.has(locatorKey(ti, pi))) continue;
+      const resp = (fr.response ?? {}) as Record<string, unknown>;
+      if (resp.compacted || resp.stub) continue;
+      candidates.push({
+        turnIndex: ti,
+        partIndex: pi,
+        name: fr.name,
+        path:
+          typeof resp.path === "string"
+            ? resp.path
+            : typeof resp.to_path === "string"
+              ? resp.to_path
+              : undefined,
+        response: resp,
+      });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      contents: cloned,
+      compacted: false,
+      usedLlmSummary: false,
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimatedTokensBefore,
+      pinnedFiles: workingSet.pinnedFiles,
+      summarizedToolCount: 0,
+      knowledgeSummary: session.knowledgeSummary,
+    };
+  }
+
+  // 4. Build bounded digest and invoke explicit `compact_context` LLM summarization turn
+  const digestParts: string[] = [];
+  if (session.knowledgeSummary?.trim()) {
+    digestParts.push(`Prior Knowledge Summary:\n${session.knowledgeSummary.trim()}`);
+  }
+  digestParts.push(`Pinned Active Files (kept verbatim elsewhere): ${workingSet.pinnedFiles.join(", ") || "none"}`);
+  digestParts.push("Older unpinned tool results to compress:");
+  let digestChars = digestParts.join("\n").length;
+  const MAX_DIGEST_CHARS = 24_000;
+
+  for (const cand of candidates) {
+    const serialized = JSON.stringify(cand.response);
+    const snippet =
+      serialized.length > 2_000 ? `${serialized.slice(0, 2_000)}... [truncated]` : serialized;
+    const entryText = `- ${cand.name}${cand.path ? `(${cand.path})` : ""}: ${snippet}`;
+    if (digestChars + entryText.length > MAX_DIGEST_CHARS) break;
+    digestParts.push(entryText);
+    digestChars += entryText.length;
+  }
+
+  let nextKnowledgeSummary = "";
+  let usedLlmSummary = false;
+
+  if (!signal?.aborted && Date.now() < deadlineAt - 2_000) {
+    try {
+      const compactTurn = await modelClient.generateTurn({
+        model: compactionModel,
+        systemInstruction: COMPACT_CONTEXT_SYSTEM_PROMPT,
+        tools: [],
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: `compact_context request for task: ${session.task}\n\n${digestParts.join("\n")}`,
+              },
+            ],
+          },
+        ],
+        deadlineAt: Math.min(deadlineAt, Date.now() + 15_000),
+        signal,
+      });
+
+      if (compactTurn.usage) {
+        session.usage.inputTokens += compactTurn.usage.inputTokens;
+        session.usage.cachedTokens =
+          (session.usage.cachedTokens ?? 0) + (compactTurn.usage.cachedTokens ?? 0);
+        session.usage.outputTokens += compactTurn.usage.outputTokens;
+        session.usage.totalTokens += compactTurn.usage.totalTokens;
+      }
+
+      const extractedText = compactTurn.content.parts
+        .filter((p) => !p.thought && typeof p.text === "string")
+        .map((p) => p.text!.trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+
+      if (extractedText) {
+        nextKnowledgeSummary = extractedText.slice(0, 3_500);
+        usedLlmSummary = true;
+      }
+    } catch (err) {
+      logger.warn(
+        { err, sessionId: session.id, compactionModel },
+        "compact_context fast LLM call failed; falling back to deterministic structured summary",
+      );
+    }
+  }
+
+  if (!nextKnowledgeSummary) {
+    nextKnowledgeSummary = buildFallbackKnowledgeSummary(session.knowledgeSummary, candidates);
+  }
+
+  // 5. Replace only the summarized unpinned tool outputs with compact pointers
+  for (const cand of candidates) {
+    const targetPart = cloned[cand.turnIndex]?.parts[cand.partIndex];
+    if (!targetPart?.functionResponse) continue;
+    targetPart.functionResponse.response = {
+      compacted: true,
+      ...(cand.path ? { path: cand.path } : {}),
+      summary: `[compact_context: ${cand.name}${cand.path ? `(${cand.path})` : ""} folded into Working Memory Knowledge Summary]`,
+    };
+  }
+
+  session.knowledgeSummary = nextKnowledgeSummary;
+  session.compactionCount = (session.compactionCount ?? 0) + 1;
+
+  upsertWorkingMemoryOnFirstUserTurn(
+    cloned,
+    buildWorkingMemoryText({
+      pinnedFiles: workingSet.pinnedFiles,
+      plan: session.plan,
+      latestDiagnosticsSummary: workingSet.latestDiagnosticsSummary,
+      knowledgeSummary: nextKnowledgeSummary,
+    }),
+  );
+
+  const estimatedTokensAfter = estimateContentsTokens(cloned);
+  return {
+    contents: cloned,
+    compacted: true,
+    usedLlmSummary,
+    compactionModel,
+    estimatedTokensBefore,
+    estimatedTokensAfter,
+    pinnedFiles: workingSet.pinnedFiles,
+    summarizedToolCount: candidates.length,
+    knowledgeSummary: nextKnowledgeSummary,
+  };
 }
 
 export function buildToolResponseParts(
@@ -519,6 +1060,7 @@ async function executeToolBatchInParallel(input: {
           appendErenEvent(session, eventType, msg, {
             tool: call.name,
             toolCallId: resolvedCallId,
+            ...(eventType === "terminal_output" ? { status: "streaming" } : {}),
             ...(typeof extra?.filePath === "string" ? { filePath: extra.filePath } : {}),
             ...(typeof extra?.diff === "string" ? { diff: extra.diff } : {}),
             ...(typeof extra?.addedLines === "number" ? { addedLines: extra.addedLines } : {}),
@@ -580,10 +1122,6 @@ export async function runErenLoop(input: {
   const client = input.modelClient ?? defaultErenGeminiClient;
   const maxTurns = input.config?.maxTurns ?? EREN_MAX_TURNS;
   const maxRuntimeMs = input.config?.maxRuntimeMs ?? EREN_MAX_RUNTIME_MS;
-  const fullWindow =
-    input.config?.fullToolResultsWindow ?? EREN_FULL_TOOL_RESULTS_WINDOW;
-  const maxInlineImages =
-    input.config?.maxInlineImagesInContext ?? EREN_MAX_INLINE_IMAGES_IN_CONTEXT;
   const deadlineAt = Date.now() + maxRuntimeMs;
 
   if (input.signal?.aborted) {
@@ -690,7 +1228,35 @@ export async function runErenLoop(input: {
         status: "running",
       });
 
-      const prunedContents = pruneContentsToolResults(contents, fullWindow, maxInlineImages);
+      const compactedTurn = await compactErenContext({
+        session,
+        contents,
+        modelClient: client,
+        deadlineAt,
+        signal: input.signal,
+        config: input.config,
+      });
+      if (compactedTurn.compacted) {
+        contents.splice(0, contents.length, ...compactedTurn.contents);
+        appendErenEvent(
+          session,
+          "context_compacted",
+          `Compacted ${compactedTurn.summarizedToolCount} older tool result(s) (~${compactedTurn.estimatedTokensBefore} -> ~${compactedTurn.estimatedTokensAfter} tokens; ${compactedTurn.pinnedFiles.length} pinned file(s)).`,
+          {
+            status: "running",
+            output: {
+              usedLlmSummary: compactedTurn.usedLlmSummary,
+              compactionModel: compactedTurn.compactionModel,
+              estimatedTokensBefore: compactedTurn.estimatedTokensBefore,
+              estimatedTokensAfter: compactedTurn.estimatedTokensAfter,
+              pinnedFiles: compactedTurn.pinnedFiles,
+              summarizedToolCount: compactedTurn.summarizedToolCount,
+            },
+          },
+        );
+      }
+      const prunedContents = compactedTurn.contents;
+      let currentModel = session.effectiveModel || session.model;
       let turnResponse!: ErenModelTurnResponse;
       const onNarrationChunk = (chunk: string) => {
         appendErenEvent(session, "narration_chunk", chunk, {
@@ -699,8 +1265,8 @@ export async function runErenLoop(input: {
       };
       try {
         turnResponse = await client.generateTurn({
-          model: session.model,
-          systemInstruction: getErenSystemPrompt(session.model),
+          model: currentModel,
+          systemInstruction: getErenSystemPrompt(currentModel),
           tools: getErenToolsSpec(),
           contents: prunedContents,
           deadlineAt,
@@ -722,8 +1288,8 @@ export async function runErenLoop(input: {
             if (input.signal?.aborted) throw new DOMException("Eren session was cancelled.", "AbortError");
             try {
               turnResponse = await client.generateTurn({
-                model: session.model,
-                systemInstruction: getErenSystemPrompt(session.model),
+                model: currentModel,
+                systemInstruction: getErenSystemPrompt(currentModel),
                 tools: getErenToolsSpec(),
                 contents: prunedContents,
                 deadlineAt,
@@ -752,6 +1318,53 @@ export async function runErenLoop(input: {
         } else {
           throw genError;
         }
+      }
+
+      if (turnResponse.escalation) {
+        const noticeTimestamp = new Date().toISOString();
+        session.modelNotices = [
+          ...(session.modelNotices ?? []),
+          {
+            type: "model_escalated",
+            fromModel: turnResponse.escalation.fromModel,
+            toModel: turnResponse.escalation.toModel,
+            reason: turnResponse.escalation.reason,
+            timestamp: noticeTimestamp,
+          },
+        ];
+        session.effectiveModel = turnResponse.escalation.toModel;
+        currentModel = turnResponse.escalation.toModel;
+        appendErenEvent(session, "model_escalated", turnResponse.escalation.reason, {
+          fromModel: turnResponse.escalation.fromModel,
+          toModel: turnResponse.escalation.toModel,
+          reason: turnResponse.escalation.reason,
+          status: "warning",
+        });
+      }
+
+      if (turnResponse.fallback) {
+        const noticeTimestamp = new Date().toISOString();
+        session.modelNotices = [
+          ...(session.modelNotices ?? []),
+          {
+            type: "model_fallback",
+            fromModel: turnResponse.fallback.fromModel,
+            toModel: turnResponse.fallback.toModel,
+            reason: turnResponse.fallback.reason,
+            timestamp: noticeTimestamp,
+          },
+        ];
+        session.effectiveModel = turnResponse.fallback.toModel;
+        currentModel = turnResponse.fallback.toModel;
+        appendErenEvent(session, "model_fallback", turnResponse.fallback.reason, {
+          fromModel: turnResponse.fallback.fromModel,
+          toModel: turnResponse.fallback.toModel,
+          reason: turnResponse.fallback.reason,
+          status: "warning",
+        });
+      } else if (turnResponse.effectiveModel) {
+        session.effectiveModel = turnResponse.effectiveModel;
+        currentModel = turnResponse.effectiveModel;
       }
 
       if (turnResponse.usage) {
@@ -990,8 +1603,9 @@ export async function runErenLoop(input: {
       releaseProjectLock(session.projectId, session.conversationId);
       releaseProjectLock(`${session.projectId}:${session.conversationId}`, session.conversationId);
     }
-    // Stop any long-lived terminal process tied to this project when the run ends.
-    stopProcessesForProject(session.projectId, session.ownerId);
+    // Keep dev servers alive after the turn finishes so the user can interact with the live preview.
+    // Refresh their activity timestamp so the background idle reaper TTL counts from turn end.
+    touchProcessActivity(session.projectId, session.workspaceOwnerId);
   }
 }
 
@@ -1011,6 +1625,7 @@ export function createInitialErenSessionState(input: {
   priorTurnsSummary?: string;
 }): ErenSessionState {
   const now = new Date().toISOString();
+  const resolvedModel = input.model?.trim() || EREN_DEFAULT_MODEL;
   const session: ErenSessionState = {
     mode: "eren",
     id: input.id ?? randomUUID(),
@@ -1023,7 +1638,10 @@ export function createInitialErenSessionState(input: {
     workspaceId: input.workspaceId,
     projectId: input.projectId,
     task: redactIndependentAgentText(input.task.trim()),
-    model: input.model?.trim() || EREN_DEFAULT_MODEL,
+    model: resolvedModel,
+    requestedModel: resolvedModel,
+    effectiveModel: resolvedModel,
+    modelNotices: [],
     status: "queued",
     turn: 0,
     maxTurns: input.maxTurns ?? EREN_MAX_TURNS,

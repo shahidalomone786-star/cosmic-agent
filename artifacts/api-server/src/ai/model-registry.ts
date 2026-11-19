@@ -1,3 +1,10 @@
+import {
+  DEFAULT_FLAGSHIP_MODEL_ID,
+  DEFAULT_WORKHORSE_MODEL_ID,
+  FREE_CODING_MODEL_REGISTRY,
+  type FreeCodingModelSpec,
+  getFreeCodingModel,
+} from "@workspace/api-zod";
 import type { AiModel } from "./ai-provider";
 
 // Keep provider model IDs in one place so routing, discovery, and approvals share one catalog.
@@ -56,157 +63,70 @@ export const GROQ_MODELS: readonly AiModel[] = [
   },
 ];
 
-export const GEMINI_MODEL_ID = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
+export const GEMINI_MODEL_ID =
+  process.env.GEMINI_MODEL?.trim() || DEFAULT_WORKHORSE_MODEL_ID;
+
+export const GEMINI_FLAGSHIP_MODEL_ID = DEFAULT_FLAGSHIP_MODEL_ID;
 
 // Google documents this as the current dated Antigravity Interactions API agent.
 // Keep this separate from the standard generateContent model catalog.
 export const ANTIGRAVITY_AGENT_ID = "antigravity-preview-09-2026";
 
-export const GEMINI_MODELS: readonly AiModel[] = [
-  {
-    id: "gemini-3.8-flash",
-    displayName: "Gemini 3.8 Flash",
+function toGeminiAiModel(spec: FreeCodingModelSpec): AiModel {
+  const capabilities: string[] = [];
+  if (spec.tier === 1) {
+    capabilities.push("coding", "reasoning", "fast");
+  } else if (spec.tier === 2) {
+    capabilities.push("coding", "fast");
+  } else {
+    capabilities.push("fast", "chat");
+  }
+  if (spec.supportsVision) {
+    capabilities.push("vision");
+  }
+
+  return {
+    id: spec.id,
+    apiModelId: spec.apiModelId,
+    displayName: spec.displayName,
     provider: "gemini",
+    family: spec.family,
     releaseStage: "stable",
-    capabilities: ["coding", "reasoning", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium", "heavy"],
-    strength: 4,
-    costTier: "high",
+    capabilities,
+    contextWindow: spec.contextWindow,
+    capabilityClasses:
+      spec.tier === 3 ? ["light"] : ["light", "medium", "heavy"],
+    strength:
+      spec.id === DEFAULT_FLAGSHIP_MODEL_ID
+        ? 5
+        : spec.tier === 1
+          ? 4
+          : spec.tier === 2
+            ? 2
+            : 1,
+    costTier:
+      spec.tier === 1 && spec.id !== "gemini-2.5-flash"
+        ? "high"
+        : spec.id === "gemini-2.5-flash"
+          ? "medium"
+          : "low",
     enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-3.7-flash",
-    displayName: "Gemini 3.7 Flash",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "reasoning", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium", "heavy"],
-    strength: 3,
-    costTier: "high",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-3.6-flash",
-    displayName: "Gemini 3.6 Flash",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "reasoning", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium", "heavy"],
-    strength: 3,
-    costTier: "high",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-3.5-flash",
-    displayName: "Gemini 3.5 Flash",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "reasoning"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium", "heavy"],
-    strength: 3,
-    costTier: "high",
-    enabled: true,
-    recommended: true,
-  },
-  {
-    id: "gemini-3.5-flash-lite",
-    displayName: "Gemini 3.5 Flash Lite",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium"],
-    strength: 2,
-    costTier: "low",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-3.1-flash-lite",
-    displayName: "Gemini 3.1 Flash Lite",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium"],
-    strength: 2,
-    costTier: "low",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-3.1-pro-preview",
-    displayName: "Gemini 3.1 Pro Preview",
-    provider: "gemini",
-    releaseStage: "preview",
-    capabilities: ["coding", "reasoning"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["medium", "heavy"],
-    strength: 4,
-    costTier: "high",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-3-flash-preview",
-    displayName: "Gemini 3 Flash Preview",
-    provider: "gemini",
-    releaseStage: "preview",
-    capabilities: ["coding", "reasoning", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium", "heavy"],
-    strength: 3,
-    costTier: "high",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-2.5-pro",
-    displayName: "Gemini 2.5 Pro",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "reasoning"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["medium", "heavy"],
-    strength: 3,
-    costTier: "high",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-2.5-flash",
-    displayName: "Gemini 2.5 Flash",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "reasoning", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium", "heavy"],
-    strength: 3,
-    costTier: "medium",
-    enabled: true,
-    recommended: false,
-  },
-  {
-    id: "gemini-2.5-flash-lite",
-    displayName: "Gemini 2.5 Flash Lite",
-    provider: "gemini",
-    releaseStage: "stable",
-    capabilities: ["coding", "fast"],
-    contextWindow: 1_048_576,
-    capabilityClasses: ["light", "medium"],
-    strength: 2,
-    costTier: "low",
-    enabled: true,
-    recommended: false,
-  },
-];
+    recommended: spec.recommended,
+    tier: spec.tier,
+    tierLabel: spec.tierLabel,
+    quotaHint: spec.quotaHint,
+    rpm: spec.rpm,
+    tpm: spec.tpm,
+    rpd: spec.rpd,
+    supportsTools: spec.supportsTools,
+    supportsVision: spec.supportsVision,
+    supportsThinking: spec.supportsThinking,
+    recommendedFor: spec.recommendedFor,
+  };
+}
+
+export const GEMINI_MODELS: readonly AiModel[] =
+  FREE_CODING_MODEL_REGISTRY.map(toGeminiAiModel);
 
 export const ANTIGRAVITY_MODELS: readonly AiModel[] = [
   {
@@ -225,7 +145,11 @@ export const ANTIGRAVITY_MODELS: readonly AiModel[] = [
   },
 ];
 
-export const ALL_MODELS: readonly AiModel[] = [...GROQ_MODELS, ...GEMINI_MODELS, ...ANTIGRAVITY_MODELS];
+export const ALL_MODELS: readonly AiModel[] = [
+  ...GROQ_MODELS,
+  ...GEMINI_MODELS,
+  ...ANTIGRAVITY_MODELS,
+];
 const registry = new Map(ALL_MODELS.map((model) => [model.id, model]));
 
 export function listEnabledModels(): AiModel[] {
@@ -236,6 +160,12 @@ export function listEnabledModels(): AiModel[] {
 }
 
 export function getApprovedModel(modelId: string): AiModel | undefined {
-  const model = registry.get(modelId);
-  return model?.enabled ? model : undefined;
+  const direct = registry.get(modelId);
+  if (direct?.enabled) return direct;
+  const spec = getFreeCodingModel(modelId);
+  if (spec) {
+    const resolved = registry.get(spec.id);
+    if (resolved?.enabled) return resolved;
+  }
+  return undefined;
 }
