@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { ChangeProposal } from "../ai/change-proposal";
+import { resolvePnpmOrFallback } from "./runtime-bin";
 
 export type LocalValidation = {
   status: "pass" | "fail";
@@ -59,14 +60,16 @@ export async function validateLocalWorkspace(root: string, proposal: ChangePropo
   const hasVite = Boolean(manifest?.dependencies?.vite || manifest?.devDependencies?.vite || await exists(path.join(root, "vite.config.ts")) || await exists(path.join(root, "vite.config.js")));
   const checks: LocalValidation["checks"] = [];
   if (hasTypeScript) {
-    const typecheck = await run("pnpm", ["exec", "tsc", "--noEmit"], root, 20_000);
+    const typecheckCmd = resolvePnpmOrFallback("pnpm", ["exec", "tsc", "--noEmit"], root);
+    const typecheck = await run(typecheckCmd.command, typecheckCmd.args, root, 20_000);
     checks.push({ name: "typecheck", status: typecheck.ok ? "pass" : "fail", details: typecheck.ok ? "TypeScript completed successfully." : typecheck.output });
     if (!typecheck.ok) return { status: "fail", summary: "Local typecheck failed. A new fix proposal is required.", checks, files: proposal.affectedFiles };
   } else {
     checks.push({ name: "typecheck", status: "pass", details: "Text workspace checks completed; no TypeScript project was detected." });
   }
   if (hasVite) {
-    const build = await run("pnpm", ["exec", "vite", "build"], root, 30_000);
+    const buildCmd = resolvePnpmOrFallback("pnpm", ["exec", "vite", "build"], root);
+    const build = await run(buildCmd.command, buildCmd.args, root, 30_000);
     checks.push({ name: "build", status: build.ok ? "pass" : "fail", details: build.ok ? "Vite build completed successfully." : build.output });
     if (!build.ok) return { status: "fail", summary: "Local build failed. A new fix proposal is required.", checks, files: proposal.affectedFiles };
   } else {

@@ -991,7 +991,7 @@ export async function runErenLoop(input: {
       releaseProjectLock(`${session.projectId}:${session.conversationId}`, session.conversationId);
     }
     // Stop any long-lived terminal process tied to this project when the run ends.
-    stopProcessesForProject(session.projectId);
+    stopProcessesForProject(session.projectId, session.ownerId);
   }
 }
 
@@ -1914,7 +1914,7 @@ export async function cancelErenSession(
     active.cancelRequested = true;
     active.controller.abort();
   }
-  stopProcessesForProject(session.projectId);
+  stopProcessesForProject(session.projectId, session.ownerId);
 
   if (
     session.status === "running" ||

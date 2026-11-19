@@ -101,6 +101,7 @@ export interface TerminalProcess {
   name: string;
   projectId: string;
   ownerId: string;
+  key: string;
   child: ChildProcess;
   port: number;
   cwd: string;
@@ -112,21 +113,28 @@ export interface TerminalProcess {
 
 const runningProcesses = new Map<string, TerminalProcess>();
 
+function processKey(ownerId: string, projectId: string): string {
+  return `${ownerId}::${projectId}`;
+}
+
 export type ProcessUpdateEvent =
-  | { type: "started"; projectId: string; name: string; port: number }
-  | { type: "log"; projectId: string; name: string; line: string }
-  | { type: "stopped"; projectId: string; name: string; code?: number | null };
+  | { type: "started"; ownerId?: string; projectId: string; name: string; port: number }
+  | { type: "log"; ownerId?: string; projectId: string; name: string; line: string }
+  | { type: "stopped"; ownerId?: string; projectId: string; name: string; code?: number | null };
 
 const processListeners = new Map<string, Set<(ev: ProcessUpdateEvent) => void>>();
 
 function emitProcessUpdate(ev: ProcessUpdateEvent): void {
-  const listeners = processListeners.get(ev.projectId);
-  if (!listeners) return;
-  for (const listener of listeners) {
-    try {
-      listener(ev);
-    } catch {
-      // ignore subscriber failure
+  const keys = ev.ownerId ? [processKey(ev.ownerId, ev.projectId), ev.projectId] : [ev.projectId];
+  for (const key of keys) {
+    const listeners = processListeners.get(key);
+    if (!listeners) continue;
+    for (const listener of listeners) {
+      try {
+        listener(ev);
+      } catch {
+        // ignore subscriber failure
+      }
     }
   }
 }
@@ -134,24 +142,39 @@ function emitProcessUpdate(ev: ProcessUpdateEvent): void {
 export function subscribeProcessUpdates(
   projectId: string,
   listener: (ev: ProcessUpdateEvent) => void,
+  ownerId?: string,
 ): () => void {
-  let set = processListeners.get(projectId);
+  const key = ownerId ? processKey(ownerId, projectId) : projectId;
+  let set = processListeners.get(key);
   if (!set) {
     set = new Set();
-    processListeners.set(projectId, set);
+    processListeners.set(key, set);
   }
   set.add(listener);
   return () => {
-    const current = processListeners.get(projectId);
+    const current = processListeners.get(key);
     if (!current) return;
     current.delete(listener);
     if (current.size === 0) {
-      processListeners.delete(projectId);
+      processListeners.delete(key);
     }
   };
 }
 
-export function getRunningProcessForProject(projectId: string): {
+function findProcessEntry(projectId: string, ownerId?: string): TerminalProcess | undefined {
+  if (ownerId) {
+    return runningProcesses.get(processKey(ownerId, projectId));
+  }
+  for (const entry of runningProcesses.values()) {
+    if (entry.projectId === projectId) return entry;
+  }
+  return undefined;
+}
+
+export function getRunningProcessForProject(
+  projectId: string,
+  ownerId?: string,
+): {
   name: string;
   projectId: string;
   ownerId: string;
@@ -160,7 +183,7 @@ export function getRunningProcessForProject(projectId: string): {
   logs: string[];
   startedAt: number;
 } | undefined {
-  const entry = runningProcesses.get(projectId);
+  const entry = findProcessEntry(projectId, ownerId);
   if (!entry) return undefined;
   const running = entry.child.exitCode === null && entry.child.signalCode === null && !entry.stopRequested;
   return {
@@ -196,6 +219,7 @@ function logProcess(process: TerminalProcess, line: string): void {
   process.lastActivityAt = Date.now();
   emitProcessUpdate({
     type: "log",
+    ownerId: process.ownerId,
     projectId: process.projectId,
     name: process.name,
     line: entry,
@@ -340,6 +364,10 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
   let aborted = false;
   let stdout = "";
   let stderr = "";
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let streamTruncated = false;
+  const MAX_STREAM_CAPTURE_CHARS = MAX_COMMAND_OUTPUT_BYTES * 8;
   let exitCode = 1;
 
   const env = buildShellEnv();
@@ -381,11 +409,23 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       }
     }
 
+    const appendStream = (current: string, text: string): string => {
+      const next = current + text;
+      if (next.length <= MAX_STREAM_CAPTURE_CHARS) {
+        return next;
+      }
+      streamTruncated = true;
+      const half = Math.floor(MAX_STREAM_CAPTURE_CHARS / 2);
+      return `${next.slice(0, half)}\n[... stream output truncated ...]\n${next.slice(-half)}`;
+    };
+
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout += redactIndependentAgentText(chunk.toString("utf8"));
+      stdoutBytes += chunk.byteLength;
+      stdout = appendStream(stdout, redactIndependentAgentText(chunk.toString("utf8")));
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += redactIndependentAgentText(chunk.toString("utf8"));
+      stderrBytes += chunk.byteLength;
+      stderr = appendStream(stderr, redactIndependentAgentText(chunk.toString("utf8")));
     });
 
     child.once("error", (err: Error) => {
@@ -428,7 +468,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         exitCode,
         durationMs,
         timedOut,
-        truncated: capped.truncated || stdoutCapped.truncated || stderrCapped.truncated,
+        truncated: streamTruncated || capped.truncated || stdoutCapped.truncated || stderrCapped.truncated,
         stdout: stdoutCapped.output,
         stderr: stderrCapped.output,
         output: capped.output,
@@ -443,8 +483,8 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         timedOut,
         aborted,
         truncated: result.truncated,
-        stdoutBytes: Buffer.byteLength(stdout, "utf8"),
-        stderrBytes: Buffer.byteLength(stderr, "utf8"),
+        stdoutBytes,
+        stderrBytes,
       });
       resolve(result);
     });
@@ -483,7 +523,8 @@ export async function startProcessWithPort(
   if (!workspace || !canWriteWorkspace(workspace.role)) {
     throw new Error("Workspace access denied for this project.");
   }
-  if (runningProcesses.has(projectId)) {
+  const key = processKey(workspace.ownerId, workspace.projectId);
+  if (runningProcesses.has(key)) {
     throw new Error(
       `A process is already running for project '${projectId}'. Stop it first (max 1 running process per project).`,
     );
@@ -508,8 +549,9 @@ export async function startProcessWithPort(
 
   const processEntry: TerminalProcess = {
     name,
-    projectId,
-    ownerId: userId,
+    projectId: workspace.projectId,
+    ownerId: workspace.ownerId,
+    key,
     child,
     port,
     cwd: absoluteCwd,
@@ -519,9 +561,9 @@ export async function startProcessWithPort(
     stopRequested: false,
   };
   logProcess(processEntry, `started '${name}' on port ${port} (pid ${child.pid})`);
-  runningProcesses.set(projectId, processEntry);
-  emitProcessUpdate({ type: "started", projectId, name, port });
-  void auditTerminal(userId, projectId, "start_process", "allowed", {
+  runningProcesses.set(key, processEntry);
+  emitProcessUpdate({ type: "started", ownerId: workspace.ownerId, projectId: workspace.projectId, name, port });
+  void auditTerminal(userId, workspace.projectId, "start_process", "allowed", {
     name,
     command: trimmed,
     cwd: absoluteCwd,
@@ -543,23 +585,23 @@ export async function startProcessWithPort(
 
   const onExit = (code: number | null) => {
     logProcess(processEntry, `exited with code ${code ?? "unknown"}`);
-    if (runningProcesses.get(projectId) === processEntry) {
-      runningProcesses.delete(projectId);
+    if (runningProcesses.get(key) === processEntry) {
+      runningProcesses.delete(key);
     }
-    emitProcessUpdate({ type: "stopped", projectId, name, code });
+    emitProcessUpdate({ type: "stopped", ownerId: workspace.ownerId, projectId: workspace.projectId, name, code });
   };
   child.once("close", onExit);
   child.once("error", (err: Error) => {
     logProcess(processEntry, `spawn error: ${err.message}`);
-    if (runningProcesses.get(projectId) === processEntry) {
-      runningProcesses.delete(projectId);
+    if (runningProcesses.get(key) === processEntry) {
+      runningProcesses.delete(key);
     }
-    emitProcessUpdate({ type: "stopped", projectId, name, code: 1 });
+    emitProcessUpdate({ type: "stopped", ownerId: workspace.ownerId, projectId: workspace.projectId, name, code: 1 });
   });
 
   return {
     name,
-    projectId,
+    projectId: workspace.projectId,
     port,
     pid: child.pid ?? -1,
     startedAt: processEntry.startedAt,
@@ -568,6 +610,7 @@ export async function startProcessWithPort(
 
 export interface ReadProcessLogsInput {
   userId: string;
+  ownerId?: string;
   projectId: string;
   name: string;
   tail?: number;
@@ -580,7 +623,8 @@ export function readProcessLogs(input: ReadProcessLogsInput): {
   running: boolean;
   logs: string[];
 } | undefined {
-  const entry = runningProcesses.get(input.projectId);
+  const effectiveOwnerId = input.ownerId ?? input.userId;
+  const entry = runningProcesses.get(processKey(effectiveOwnerId, input.projectId));
   if (!entry) return undefined;
   const tail = input.tail && Number.isFinite(input.tail) && input.tail > 0 ? input.tail : 50;
   const logs = entry.logs.slice(-tail);
@@ -595,48 +639,58 @@ export function readProcessLogs(input: ReadProcessLogsInput): {
 
 export interface StopProcessInput {
   userId: string;
+  ownerId?: string;
   projectId: string;
   name: string;
 }
 
 export function stopProcess(input: StopProcessInput): { stopped: boolean; name: string } {
-  const entry = runningProcesses.get(input.projectId);
+  const effectiveOwnerId = input.ownerId ?? input.userId;
+  const key = processKey(effectiveOwnerId, input.projectId);
+  const entry = runningProcesses.get(key);
   if (!entry) {
     return { stopped: false, name: input.name };
   }
   entry.stopRequested = true;
   killProcessTree(entry.child);
-  runningProcesses.delete(input.projectId);
+  runningProcesses.delete(key);
   logProcess(entry, `stopped by user '${input.userId}'`);
-  emitProcessUpdate({ type: "stopped", projectId: input.projectId, name: entry.name });
-  void auditTerminal(input.userId, input.projectId, "stop_process", "completed", {
+  emitProcessUpdate({ type: "stopped", ownerId: entry.ownerId, projectId: entry.projectId, name: entry.name });
+  void auditTerminal(input.userId, entry.projectId, "stop_process", "completed", {
     name: entry.name,
     port: entry.port,
   });
   return { stopped: true, name: entry.name };
 }
 
-export function stopProcessesForProject(projectId: string): void {
-  const entry = runningProcesses.get(projectId);
-  if (!entry) return;
-  entry.stopRequested = true;
-  killProcessTree(entry.child);
-  runningProcesses.delete(projectId);
-  logProcess(entry, "stopped (session end)");
-  emitProcessUpdate({ type: "stopped", projectId, name: entry.name });
-  void auditTerminal(entry.ownerId, projectId, "stop_process", "completed", {
-    name: entry.name,
-    reason: "session_end",
-  });
+export function stopProcessesForProject(projectId: string, ownerId?: string): void {
+  const entries = ownerId
+    ? (() => {
+        const single = runningProcesses.get(processKey(ownerId, projectId));
+        return single ? [single] : [];
+      })()
+    : Array.from(runningProcesses.values()).filter((e) => e.projectId === projectId);
+
+  for (const entry of entries) {
+    entry.stopRequested = true;
+    killProcessTree(entry.child);
+    runningProcesses.delete(entry.key);
+    logProcess(entry, "stopped (session end)");
+    emitProcessUpdate({ type: "stopped", ownerId: entry.ownerId, projectId: entry.projectId, name: entry.name });
+    void auditTerminal(entry.ownerId, entry.projectId, "stop_process", "completed", {
+      name: entry.name,
+      reason: "session_end",
+    });
+  }
 }
 
 const idleReaperInterval = setInterval(() => {
   const now = Date.now();
-  for (const [projectId, entry] of runningProcesses.entries()) {
+  for (const [key, entry] of runningProcesses.entries()) {
     if (now - entry.lastActivityAt > PROCESS_IDLE_MS && !entry.stopRequested) {
       entry.stopRequested = true;
       killProcessTree(entry.child);
-      runningProcesses.delete(projectId);
+      runningProcesses.delete(key);
       logProcess(entry, "stopped (idle timeout 15 min)");
     }
   }

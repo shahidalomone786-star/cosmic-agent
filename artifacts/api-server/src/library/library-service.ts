@@ -53,7 +53,16 @@ export interface CatalogIndex {
   };
 }
 
-const CATALOG_ROOT = path.resolve(process.cwd(), "catalogue");
+const CATALOG_CANDIDATES = [
+  path.resolve(process.cwd(), "catalogue"),
+  path.resolve(process.cwd(), "../../catalogue"),
+  path.resolve(import.meta.dirname, "../../../catalogue"),
+  path.resolve(import.meta.dirname, "../../../../catalogue"),
+];
+const CATALOG_ROOT =
+  CATALOG_CANDIDATES.find((candidate) =>
+    fs.existsSync(path.join(candidate, "catalog-index.json")),
+  ) ?? CATALOG_CANDIDATES[0];
 const PROMPTS_FILE = path.join(CATALOG_ROOT, "prompts.json");
 const SKILLS_FILE = path.join(CATALOG_ROOT, "skills.json");
 const INDEX_FILE = path.join(CATALOG_ROOT, "catalog-index.json");
@@ -79,10 +88,12 @@ class LibraryStore {
       }
       if (fs.existsSync(SKILLS_FILE)) {
         this.skills = JSON.parse(fs.readFileSync(SKILLS_FILE, "utf8")) as SkillItem[];
-        for (const s of this.skills) {
-          this.skillsById.set(s.id, s);
-          this.skillsBySlug.set(s.slug, s);
-        }
+      } else if (fs.existsSync(SKILLS_DIR)) {
+        this.skills = loadSkillsFromDirectory(SKILLS_DIR);
+      }
+      for (const s of this.skills) {
+        this.skillsById.set(s.id, s);
+        this.skillsBySlug.set(s.slug, s);
       }
       if (fs.existsSync(INDEX_FILE)) {
         this.catalogIndex = JSON.parse(fs.readFileSync(INDEX_FILE, "utf8")) as CatalogIndex;
@@ -489,3 +500,85 @@ export async function recordRecentLibraryItem(
     });
   }
 }
+
+function loadSkillsFromDirectory(skillsDir: string): SkillItem[] {
+  const items: SkillItem[] = [];
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+  } catch {
+    return items;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^[a-zA-Z0-9_-]+$/.test(entry.name)) continue;
+    const skillMdPath = path.join(skillsDir, entry.name, "SKILL.md");
+    if (!fs.existsSync(skillMdPath)) continue;
+    let raw = "";
+    try {
+      raw = fs.readFileSync(skillMdPath, "utf8");
+    } catch {
+      continue;
+    }
+
+    const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    const fm = fmMatch ? fmMatch[1] : "";
+    const readField = (key: string): string => {
+      const m = fm.match(new RegExp(`^${key}:\\s*(.+)$`, "m"));
+      if (!m) return "";
+      return m[1].trim().replace(/^['"]|['"]$/g, "");
+    };
+
+    const slug = entry.name;
+    const name = readField("name") || slug;
+    const description = readField("description") || `Skill for ${name}`;
+    const license = readField("license") || "MIT";
+    const compatibilityRaw = readField("compatibility");
+    const tagsRaw = readField("tags");
+    const tags = tagsRaw
+      ? tagsRaw.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean)
+      : [slug];
+    const lower = `${slug} ${name} ${description}`.toLowerCase();
+
+    const category = /secur|auth|audit|privacy/.test(lower)
+      ? "Security"
+      : /test|qa|playwright|jest|vitest|eval/.test(lower)
+        ? "Testing & QA"
+        : /debug|diagnos|fix|error/.test(lower)
+          ? "Debugging"
+          : /react|frontend|ui|css|design|tailwind|component/.test(lower)
+            ? "Frontend & React"
+            : /devops|docker|kubernetes|ci|github-action|deploy|azure|aws/.test(lower)
+              ? "DevOps"
+              : /doc|readme|markdown|comment/.test(lower)
+                ? "Documentation"
+                : /review|refactor|clean/.test(lower)
+                  ? "Code Review"
+                  : /ai|agent|prompt|llm|mcp/.test(lower)
+                    ? "AI Engineering"
+                    : "Architecture";
+
+    const requiresDeps = Boolean(compatibilityRaw) || /\brequires?\b|\bplaywright\b|\bpython\b|\bdocker\b/.test(lower);
+
+    items.push({
+      id: `skill-${slug}`,
+      slug,
+      name,
+      description,
+      category,
+      triggers: [`use ${slug}`, slug],
+      tags,
+      compatibilityStatus: requiresDeps ? "requires-dependencies" : "compatible",
+      requiredTools: compatibilityRaw ? [compatibilityRaw] : [],
+      sourceRepo: "github/awesome-copilot",
+      originalFolder: `skills/${slug}`,
+      commitSha: "797337f33f73e35d08d82f840e21c4b8c4932d88",
+      license,
+      importVersion: "1.0.0",
+      featured: ["anti-ui-slop", "frontend-design", "security-review"].includes(slug),
+    });
+  }
+
+  return items.sort((a, b) => a.slug.localeCompare(b.slug));
+}
+

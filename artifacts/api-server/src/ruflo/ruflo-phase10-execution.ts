@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { promises as dns } from "node:dns";
 import { isIP } from "node:net";
 import { promisify } from "node:util";
+import { resolvePnpmOrFallback } from "../workspace/runtime-bin";
 
 const execFileAsync = promisify(execFile);
 const MAX_TERMINAL_OUTPUT = 24_000;
@@ -79,7 +80,8 @@ export async function runSandboxedTerminal(input: {
   let stderr = "";
   let exitCode = 0;
   try {
-    const result = await execFileAsync(command, args, {
+    const resolved = resolvePnpmOrFallback(command, args, input.cwd);
+    const result = await execFileAsync(resolved.command, resolved.args, {
       cwd: input.cwd,
       shell: false,
       timeout: Math.max(250, Math.min(30_000, input.timeoutMs ?? 15_000)),

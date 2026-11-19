@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { logger } from "../lib/logger";
 import { requireAuthenticatedUser } from "../middlewares/auth-middleware";
@@ -301,7 +302,10 @@ const rufloMcpManager = new RufloMcpManager({
     return Boolean(entry?.ownerId === userId && (!projectId || entry.projectId === projectId));
   },
 });
-const rufloSwarmService = new RufloSwarmService(rufloSwarmRepository, process.env.SESSION_SECRET ?? "");
+const rufloSwarmService = new RufloSwarmService(
+  rufloSwarmRepository,
+  process.env.SESSION_SECRET?.trim() || randomBytes(32).toString("hex"),
+);
 
 router.use((req, res, next) => requireAuthenticatedUser(req, res) ? next() : undefined);
 
@@ -602,13 +606,26 @@ router.post("/ruflo/mcp/servers/:serverName/enable", async (req, res) => {
   }
 });
 
+function decodeParamSafely(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 router.post("/ruflo/mcp/tools/:toolId/approve", (req, res) => {
+  const toolId = decodeParamSafely(req.params.toolId);
+  if (!toolId) {
+    res.status(400).json({ error: "Invalid tool identifier encoding.", code: "invalid_request" });
+    return;
+  }
   try {
     const approval = rufloMcpManager.approveTool({
       userId: req.authUser!.id,
       sessionId: stringBody(req.body?.sessionId),
       taskId: optionalString(req.body?.taskId),
-      toolId: decodeURIComponent(req.params.toolId),
+      toolId,
       input: req.body?.input,
     });
     res.status(201).json(approval);
@@ -618,15 +635,24 @@ router.post("/ruflo/mcp/tools/:toolId/approve", (req, res) => {
 });
 
 router.post("/ruflo/mcp/tools/:toolId/execute", async (req, res) => {
-  const result = await rufloMcpManager.executeTool({
-    userId: req.authUser!.id,
-    sessionId: stringBody(req.body?.sessionId),
-    taskId: optionalString(req.body?.taskId),
-    toolId: decodeURIComponent(req.params.toolId),
-    input: req.body?.input,
-    approvalId: optionalString(req.body?.approvalId),
-  });
-  res.status(result.ok ? 200 : result.error.category === "approval_required" ? 428 : result.error.category === "session_unauthorized" ? 403 : 422).json(result);
+  const toolId = decodeParamSafely(req.params.toolId);
+  if (!toolId) {
+    res.status(400).json({ error: "Invalid tool identifier encoding.", code: "invalid_request" });
+    return;
+  }
+  try {
+    const result = await rufloMcpManager.executeTool({
+      userId: req.authUser!.id,
+      sessionId: stringBody(req.body?.sessionId),
+      taskId: optionalString(req.body?.taskId),
+      toolId,
+      input: req.body?.input,
+      approvalId: optionalString(req.body?.approvalId),
+    });
+    res.status(result.ok ? 200 : result.error.category === "approval_required" ? 428 : result.error.category === "session_unauthorized" ? 403 : 422).json(result);
+  } catch (error) {
+    sendMcpError(res, error);
+  }
 });
 
 router.get("/ruflo/memory", async (req, res) => {

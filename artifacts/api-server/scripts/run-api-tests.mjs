@@ -54,6 +54,7 @@ const builds = [
   ["test/ruflo-swarm-entry.mjs", "ruflo-swarm.mjs", "esm"],
   ["test/ruflo-proposal-apply-entry.mjs", "ruflo-proposal-apply.cjs", "cjs"],
   ["test/ruflo-memory.test.mjs", "ruflo-memory.cjs", "cjs"],
+  ["src/library/library-service.ts", "library-service.mjs", "esm"],
   ["src/eren/index.ts", "eren.mjs", "esm"],
 ];
 
@@ -64,6 +65,8 @@ for (const [entry, output, format] of builds) {
     esbuildArgs.push("--external:pino", "--external:pino-pretty");
     if (entry.includes("local-proposal") || entry.includes("ruflo-proposal") || entry.includes("src/eren/")) esbuildArgs.push("--external:pg", "--external:express");
     if (entry.includes("src/eren/")) esbuildArgs.push("--external:playwright-core");
+  } else if (entry.includes("library-service")) {
+    esbuildArgs.push("--external:pg", "--external:pg-native");
   }
   if (localEsbuild) {
     execFileSync(localEsbuild, esbuildArgs, { stdio: "inherit" });

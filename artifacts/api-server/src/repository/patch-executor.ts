@@ -7,6 +7,7 @@ import { invalidateRepositoryContext, type RepositoryRef } from "./github-provid
 import { githubWriteProvider, type GitHubWriteProvider } from "./github-write-provider";
 import { assertApproval, type ProposalApproval } from "../ai/approval-gate";
 import { assertWorkspacePath } from "../workspace/local-workspace";
+import { resolvePnpmOrFallback } from "../workspace/runtime-bin";
 
 export type ExecutionStatus = "applied" | "validation_failed";
 export type ExecutionResult = {
@@ -525,7 +526,8 @@ async function runValidation(): Promise<{ ok: boolean; typecheck: string; build:
 
 function runFixedCommand(args: string[]): Promise<{ ok: boolean; output: string }> {
   return new Promise((resolve) => {
-    const child = spawn("pnpm", args, {
+    const cmd = resolvePnpmOrFallback("pnpm", args, executionRoot);
+    const child = spawn(cmd.command, cmd.args, {
       cwd: executionRoot,
       shell: false,
       env: {

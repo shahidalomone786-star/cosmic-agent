@@ -684,7 +684,7 @@ export async function serveErenPreviewRequest(input: {
   }
 
   // Check if an active dev-server process is running for this project (4. DEV-SERVER PROJECTS).
-  const runningProc = getRunningProcessForProject(verified.projectId);
+  const runningProc = getRunningProcessForProject(verified.projectId, verified.ownerId);
   const queryIdx = rawSubpath.indexOf("?");
   const pathnamePart = queryIdx >= 0 ? rawSubpath.slice(0, queryIdx) : rawSubpath;
   const queryPart = queryIdx >= 0 ? rawSubpath.slice(queryIdx) : "";
@@ -891,7 +891,16 @@ export function createErenPreviewHttpHandler(options?: {
       res.end("Not found");
       return;
     }
-    const token = decodeURIComponent(prefixMatch[1]!);
+    let token: string;
+    try {
+      token = decodeURIComponent(prefixMatch[1]!);
+    } catch {
+      applyPreviewSecurityHeaders(res);
+      res.statusCode = 400;
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.end("Invalid preview token encoding");
+      return;
+    }
     const rest = prefixMatch[2];
     if (rest === undefined) {
       applyPreviewSecurityHeaders(res);
@@ -1100,6 +1109,7 @@ export async function subscribeErenPreviewEvents(input: {
           }
         }
       },
+      ownerId,
     );
     previewChannels.set(key, capturedChannel);
   }
@@ -1288,7 +1298,7 @@ export async function getErenPreviewProjectInfo(
     }
   }
 
-  const runningProc = getRunningProcessForProject(projectId);
+  const runningProc = getRunningProcessForProject(projectId, ownerId);
   const devServer =
     runningProc && runningProc.running
       ? {

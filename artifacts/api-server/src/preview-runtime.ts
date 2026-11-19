@@ -7,6 +7,7 @@ import { recordLocalLifecycle } from "./workspace/local-session";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { resolvePnpmOrFallback } from "./workspace/runtime-bin";
 
 export type PreviewState = "starting" | "running" | "reloading" | "stopped" | "build_error" | "runtime_error";
 export type PreviewStatus = {
@@ -99,7 +100,8 @@ async function waitForPort(port: number, timeoutMs = 18_000): Promise<boolean> {
   return false;
 }
 async function installProjectDependencies(root: string): Promise<{ ok: boolean; output: string }> {
-  const child = spawn("pnpm", ["install", "--ignore-workspace", "--ignore-scripts", "--no-frozen-lockfile", "--prefer-offline"], {
+  const installCmd = resolvePnpmOrFallback("pnpm", ["install", "--ignore-workspace", "--ignore-scripts", "--no-frozen-lockfile", "--prefer-offline"], root);
+  const child = spawn(installCmd.command, installCmd.args, {
     cwd: root,
     shell: false,
     stdio: "pipe",
@@ -155,7 +157,8 @@ export async function startPreview(proposalId: string, ownerId?: string): Promis
   }
   // Deliberately construct this command from constants. No request input is
   // accepted as an executable, argument, cwd, or environment variable.
-  const child = spawn("pnpm", [...previewCommand, "--port", String(port)], {
+  const viteCmd = resolvePnpmOrFallback("pnpm", [...previewCommand, "--port", String(port)], target.root);
+  const child = spawn(viteCmd.command, viteCmd.args, {
     cwd: target.root,
     shell: false,
     stdio: "pipe",

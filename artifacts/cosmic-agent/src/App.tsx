@@ -500,6 +500,14 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [attachedPrompt, setAttachedPrompt] = useState<PromptItem | null>(null);
   const [selectedSkills, setSelectedSkills] = useState<SkillItem[]>([]);
   const [editingPrompt, setEditingPrompt] = useState<PromptItem | null>(null);
+  const [workspaceDialog, setWorkspaceDialog] = useState<
+    | null
+    | { kind: 'create-project' }
+    | { kind: 'rename-project'; projectId: string; currentName: string }
+    | { kind: 'clear-history' }
+  >(null);
+  const [workspaceDialogInput, setWorkspaceDialogInput] = useState('');
+  const [workspaceDialogBusy, setWorkspaceDialogBusy] = useState(false);
   const [previewProposalId, setPreviewProposalId] = useState(() => localStorage.getItem(previewProposalKey) ?? '');
 
   useEffect(() => {
@@ -645,25 +653,55 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       .catch((error) => notify(error instanceof Error ? error.message : 'Projects could not be loaded.'));
   }, [user.id]);
   useEffect(() => { localStorage.setItem(userStorageKey(user.id, 'project'), projectId); }, [projectId, user.id]);
-  const createProject = async () => {
-    const name = window.prompt('New project name');
-    if (!name?.trim()) return;
-    try {
-      const result = await apiJson<{ project: WorkspaceProject }>('/api/workspace-projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
-      clearTransientExecutionState();
-      setActiveId('');
-      setProjects((current) => [result.project, ...current]);
-      setProjectId(result.project.projectId);
-    } catch (error) { notify(error instanceof Error ? error.message : 'Project could not be created.'); }
+  const createProject = () => {
+    setWorkspaceDialogInput('');
+    setWorkspaceDialog({ kind: 'create-project' });
   };
-  const renameProject = async () => {
+  const renameProject = () => {
     if (!activeProject || activeProject.projectId === 'default' || activeProject.role !== 'owner') return;
-    const name = window.prompt('Rename project', activeProject.name);
-    if (!name?.trim()) return;
+    setWorkspaceDialogInput(activeProject.name);
+    setWorkspaceDialog({ kind: 'rename-project', projectId, currentName: activeProject.name });
+  };
+  const submitWorkspaceDialog = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!workspaceDialog || workspaceDialogBusy) return;
+    if (workspaceDialog.kind === 'clear-history') {
+      setConversations([]);
+      setActiveId('');
+      setWorkspaceDialog(null);
+      notify('Conversation history cleared');
+      return;
+    }
+    const name = workspaceDialogInput.trim();
+    if (!name) return;
+    setWorkspaceDialogBusy(true);
     try {
-      const result = await apiJson<{ project: WorkspaceProject }>(`/api/workspace-projects/${encodeURIComponent(projectId)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
-      if (result.project) setProjects((current) => current.map((item) => item.projectId === projectId ? result.project : item));
-    } catch (error) { notify(error instanceof Error ? error.message : 'Project could not be renamed.'); }
+      if (workspaceDialog.kind === 'create-project') {
+        const result = await apiJson<{ project: WorkspaceProject }>('/api/workspace-projects', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        clearTransientExecutionState();
+        setActiveId('');
+        setProjects((current) => [result.project, ...current]);
+        setProjectId(result.project.projectId);
+        setWorkspaceDialog(null);
+      } else {
+        const targetId = workspaceDialog.projectId;
+        const result = await apiJson<{ project: WorkspaceProject }>(`/api/workspace-projects/${encodeURIComponent(targetId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        if (result.project) setProjects((current) => current.map((item) => item.projectId === targetId ? result.project : item));
+        setWorkspaceDialog(null);
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : workspaceDialog.kind === 'create-project' ? 'Project could not be created.' : 'Project could not be renamed.');
+    } finally {
+      setWorkspaceDialogBusy(false);
+    }
   };
 
   const hasLocalWorkspaceContext = async (request: string): Promise<boolean> => {
@@ -985,10 +1023,6 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       setErenTask('');
       setErenOptimisticPrompt(null);
     }
-  };
-  const rename = (conversation: Conversation) => {
-    const next = window.prompt('Rename conversation', conversation.title);
-    if (next?.trim()) setConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, title: next.trim() } : item));
   };
    const deleteConversation = (id: string) => {
      setConversations((current) => { const next = current.filter((item) => item.id !== id); if (id === activeId) { setActiveId(next[0]?.id ?? ''); if (!next.length) setSelectedModelId(fallbackModels[0].id); } return next; });
@@ -1494,7 +1528,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           <button className="resource-toggle" onClick={() => setResourceOpen((open) => !open)} aria-label="Toggle resource status"><AppIcon name="chrome.activity" size={15} /> Resources</button>
           <button className="repo-toggle" onClick={() => setRepositoryOpen((open) => !open)} aria-label="Toggle repository explorer"><AppIcon name="chrome.branch" size={15} /> Repository</button>
         </div>
-        <button className="clear-history" onClick={() => { if (window.confirm('Clear all conversation history?')) { setConversations([]); setActiveId(''); notify('Conversation history cleared'); } }}><AppIcon name="chrome.trash" size={15} /> Clear history</button>
+        <button type="button" className="clear-history" onClick={() => setWorkspaceDialog({ kind: 'clear-history' })}><AppIcon name="chrome.trash" size={15} /> Clear history</button>
         <div className="sidebar-account"><div className="account-avatar">{user.email.slice(0, 2).toUpperCase()}</div><div><strong>{user.email}</strong><small>Private workspace</small></div><button className="account-menu-button" onClick={() => setSettingsOpen(true)} aria-label="Open settings"><AppIcon name="chrome.settings" size={15} /></button><button className="account-menu-button" onClick={() => void apiJson('/api/auth/logout', { method: 'POST' }).then(onLogout)} aria-label="Sign out"><AppIcon name="chrome.logout" size={15} /></button></div>
        </div>
     </aside>
@@ -1855,6 +1889,62 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
               }}>Save &amp; Attach</button>
             </div>
           </div>
+        </div>
+      )}
+      {workspaceDialog && (
+        <div
+          className="prompt-edit-modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => { if (e.currentTarget === e.target && !workspaceDialogBusy) setWorkspaceDialog(null); }}
+          onKeyDown={(e) => { if (e.key === 'Escape' && !workspaceDialogBusy) setWorkspaceDialog(null); }}
+        >
+          <form className="prompt-edit-modal workspace-dialog" role="dialog" aria-modal="true" aria-labelledby="workspace-dialog-title" onSubmit={(e) => void submitWorkspaceDialog(e)}>
+            <div className="prompt-edit-header">
+              <div>
+                <span className="repo-kicker">Workspace</span>
+                <h3 id="workspace-dialog-title">
+                  {workspaceDialog.kind === 'create-project'
+                    ? 'Create project'
+                    : workspaceDialog.kind === 'rename-project'
+                      ? 'Rename project'
+                      : 'Clear conversation history'}
+                </h3>
+              </div>
+              <button type="button" className="icon-button" disabled={workspaceDialogBusy} onClick={() => setWorkspaceDialog(null)} aria-label="Close dialog"><AppIcon name="chrome.close" size={16} /></button>
+            </div>
+            <div className="prompt-edit-body">
+              {workspaceDialog.kind === 'clear-history' ? (
+                <p className="workspace-dialog-copy">Remove all saved conversations from this workspace view? This action cannot be undone.</p>
+              ) : (
+                <label className="workspace-dialog-label">
+                  <span>Project name</span>
+                  <input
+                    autoFocus
+                    className="workspace-dialog-input"
+                    value={workspaceDialogInput}
+                    onChange={(e) => setWorkspaceDialogInput(e.target.value)}
+                    placeholder={workspaceDialog.kind === 'create-project' ? 'e.g. Payments service' : workspaceDialog.currentName}
+                    maxLength={80}
+                    required
+                  />
+                </label>
+              )}
+            </div>
+            <div className="prompt-edit-footer">
+              <button type="button" className="prompt-edit-cancel" disabled={workspaceDialogBusy} onClick={() => setWorkspaceDialog(null)}>Cancel</button>
+              <button
+                type="submit"
+                className={workspaceDialog.kind === 'clear-history' ? 'workspace-dialog-danger' : 'prompt-edit-save'}
+                disabled={workspaceDialogBusy || (workspaceDialog.kind !== 'clear-history' && !workspaceDialogInput.trim())}
+              >
+                {workspaceDialog.kind === 'clear-history'
+                  ? 'Clear history'
+                  : workspaceDialog.kind === 'create-project'
+                    ? workspaceDialogBusy ? 'Creating…' : 'Create project'
+                    : workspaceDialogBusy ? 'Saving…' : 'Save name'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     {toast && <div className="toast-note" role="status">{toast}</div>}

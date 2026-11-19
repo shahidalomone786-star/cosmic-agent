@@ -167,8 +167,8 @@ router.post(
     try {
       const projectId = paramValue(req.params.projectId);
       const access = await resolvePixStudioAccess(req.authUser!.id, projectId, true);
-      if (!access.allowed || !access.role) {
-        res.status(403).json({ error: "Project workspace access denied.", code: "forbidden" });
+      if (!access.allowed || !access.canWrite || !access.role) {
+        res.status(403).json({ error: "Project write access denied.", code: "forbidden" });
         return;
       }
       await startCodeServerInstance(access.ownerUserId, projectId);

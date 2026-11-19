@@ -15,6 +15,7 @@ import {
   searchWorkspace,
   writeWorkspaceFile,
 } from "../workspace/local-workspace";
+import { resolvePnpmOrFallback } from "../workspace/runtime-bin";
 import { redactIndependentAgentText } from "./security";
 import type {
   IndependentAgentChangedFile,
@@ -334,7 +335,8 @@ async function runCommand(
     const value = process.env[key];
     if (value) env[key] = value;
   }
-  const child = spawn(input.executable, input.args, {
+  const resolved = resolvePnpmOrFallback(input.executable, input.args, root);
+  const child = spawn(resolved.command, resolved.args, {
     cwd: root,
     env,
     shell: false,

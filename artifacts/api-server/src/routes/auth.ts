@@ -1,9 +1,29 @@
 import { Router, type IRouter, type Request } from "express";
 import { authenticateUser, createSession, destroySession, normalizeEmail, registerUser, SESSION_COOKIE } from "../lib/auth";
+import { extractSessionId } from "../middlewares/auth-middleware";
 import { DEFAULT_WORKSPACE_PROJECT_ID, ensureWorkspaceProject } from "../ruflo/phase13-governance";
 
 const router: IRouter = Router();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const AUTH_RATE_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_MAX_IP_ATTEMPTS = 60;
+const AUTH_MAX_EMAIL_FAILURES = 15;
+const authAttempts = new Map<string, { startedAt: number; count: number }>();
+
+function consumeAuthBucket(key: string, max: number): number | null {
+  const now = Date.now();
+  const entry = authAttempts.get(key);
+  if (!entry || now - entry.startedAt >= AUTH_RATE_WINDOW_MS) {
+    authAttempts.set(key, { startedAt: now, count: 1 });
+    return null;
+  }
+  if (entry.count >= max) {
+    return Math.max(1, Math.ceil((AUTH_RATE_WINDOW_MS - (now - entry.startedAt)) / 1000));
+  }
+  entry.count += 1;
+  return null;
+}
 
 const isHttpsRequest = (req: Request): boolean => {
   if (req.secure || process.env.NODE_ENV === "production") return true;
@@ -33,6 +53,11 @@ const credentials = (body: unknown) => {
 };
 
 router.post("/auth/register", async (req, res): Promise<void> => {
+  const ipRetry = consumeAuthBucket(`reg-ip:${req.ip || "unknown"}`, AUTH_MAX_IP_ATTEMPTS);
+  if (ipRetry !== null) {
+    res.status(429).setHeader("Retry-After", String(ipRetry)).json({ error: "Too many registration attempts. Please try again shortly.", code: "rate_limited" });
+    return;
+  }
   const { email, password } = credentials(req.body);
   if (!emailPattern.test(email) || password.length < 8 || password.length > 200) {
     res.status(400).json({ error: "Enter a valid email and a password of at least 8 characters." });
@@ -58,12 +83,30 @@ router.post("/auth/register", async (req, res): Promise<void> => {
 });
 
 router.post("/auth/login", async (req, res): Promise<void> => {
+  const ipRetry = consumeAuthBucket(`login-ip:${req.ip || "unknown"}`, AUTH_MAX_IP_ATTEMPTS);
+  if (ipRetry !== null) {
+    res.status(429).setHeader("Retry-After", String(ipRetry)).json({ error: "Too many sign-in attempts. Please wait a moment and try again.", code: "rate_limited" });
+    return;
+  }
   const { email, password } = credentials(req.body);
-  const user = await authenticateUser(email, password);
-  if (!user) {
+  if (!email || !password || password.length > 200) {
     res.status(401).json({ error: "Invalid email or password." });
     return;
   }
+  const emailFailKey = `login-fail:${email}`;
+  const existingEmailEntry = authAttempts.get(emailFailKey);
+  if (existingEmailEntry && Date.now() - existingEmailEntry.startedAt < AUTH_RATE_WINDOW_MS && existingEmailEntry.count >= AUTH_MAX_EMAIL_FAILURES) {
+    const retryAfter = Math.max(1, Math.ceil((AUTH_RATE_WINDOW_MS - (Date.now() - existingEmailEntry.startedAt)) / 1000));
+    res.status(429).setHeader("Retry-After", String(retryAfter)).json({ error: "Too many failed sign-in attempts for this account.", code: "rate_limited" });
+    return;
+  }
+  const user = await authenticateUser(email, password);
+  if (!user) {
+    consumeAuthBucket(emailFailKey, AUTH_MAX_EMAIL_FAILURES);
+    res.status(401).json({ error: "Invalid email or password." });
+    return;
+  }
+  authAttempts.delete(emailFailKey);
   await ensureWorkspaceProject(user.id, DEFAULT_WORKSPACE_PROJECT_ID, "Default workspace");
   const sessionId = await createSession(user.id);
   res.cookie(SESSION_COOKIE, sessionId, cookieOptions(req));
@@ -72,8 +115,7 @@ router.post("/auth/login", async (req, res): Promise<void> => {
 });
 
 router.post("/auth/logout", async (req, res): Promise<void> => {
-  const headerToken = typeof req.headers["x-cosmic-session"] === "string" ? req.headers["x-cosmic-session"].trim() : undefined;
-  await destroySession(req.cookies?.[SESSION_COOKIE] || headerToken);
+  await destroySession(extractSessionId(req));
   res.clearCookie(SESSION_COOKIE, cookieOptions(req));
   res.json({ success: true });
 });

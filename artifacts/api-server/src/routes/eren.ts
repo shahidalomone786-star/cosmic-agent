@@ -107,6 +107,16 @@ router.post("/eren/sessions", async (req, res) => {
       return;
     }
 
+    const access = await resolveWorkspaceAccess(userId, projectId);
+    if (!access) {
+      res.status(404).json({ error: "Workspace project not found.", code: "workspace_not_found" });
+      return;
+    }
+    if (!canWriteWorkspace(access.role)) {
+      res.status(403).json({ error: "Your workspace role is read-only.", code: "workspace_forbidden" });
+      return;
+    }
+
     const promptHash = computeErenPromptHash(task);
     const clientFlightKey = clientRequestId ? `cid:${userId}:${clientRequestId}` : undefined;
     const convPromptFlightKey = rawConversationId
@@ -526,11 +536,17 @@ router.get("/eren/sessions/:sessionId/events", async (req, res) => {
         ? req.query.lastEventId
         : undefined;
 
+  let clientClosed = false;
+  req.on("close", () => {
+    clientClosed = true;
+  });
+
   const sub = await subscribeErenSessionEvents(
     userId,
     req.params.sessionId,
     lastEventId,
     (erenEvent) => {
+      if (res.writableEnded || clientClosed) return;
       res.write(
         `id: ${erenEvent.sequence}\nevent: ${erenEvent.type}\ndata: ${JSON.stringify(erenEvent)}\n\n`,
       );
@@ -538,7 +554,14 @@ router.get("/eren/sessions/:sessionId/events", async (req, res) => {
   );
 
   if (!sub) {
-    res.status(404).json({ error: "Eren session not found." });
+    if (!res.writableEnded) {
+      res.status(404).json({ error: "Eren session not found." });
+    }
+    return;
+  }
+
+  if (clientClosed || res.writableEnded) {
+    sub.unsubscribe();
     return;
   }
 
@@ -549,16 +572,20 @@ router.get("/eren/sessions/:sessionId/events", async (req, res) => {
   res.flushHeaders?.();
 
   for (const ev of sub.replay) {
+    if (res.writableEnded || clientClosed) break;
     res.write(
       `id: ${ev.sequence}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`,
     );
   }
 
   const heartbeat = setInterval(() => {
-    res.write(": heartbeat\n\n");
+    if (!res.writableEnded && !clientClosed) {
+      res.write(": heartbeat\n\n");
+    }
   }, 15_000);
 
   req.on("close", () => {
+    clientClosed = true;
     clearInterval(heartbeat);
     sub.unsubscribe();
   });
@@ -730,12 +757,19 @@ router.get("/eren/terminal/logs/:name", async (req, res) => {
   if (!requireShellMode(res)) return;
 
   const projectId =
-    typeof req.query.projectId === "string" ? req.query.projectId : "default";
+    typeof req.query.projectId === "string" && req.query.projectId.trim()
+      ? req.query.projectId.trim()
+      : "default";
+  const access = await resolveWorkspaceAccess(userId, projectId);
+  if (!access || !canReadWorkspace(access.role)) {
+    res.status(403).json({ error: "Workspace access denied.", code: "workspace_forbidden" });
+    return;
+  }
   const name = req.params.name;
   const tail =
     typeof req.query.tail === "string" ? parseInt(req.query.tail, 10) : 50;
 
-  const logs = readProcessLogs({ userId, projectId, name, tail });
+  const logs = readProcessLogs({ userId, ownerId: access.ownerId, projectId: access.projectId, name, tail });
   if (!logs) {
     res.status(404).json({ error: "Process not found.", code: "process_not_found" });
     return;
@@ -753,9 +787,14 @@ router.post("/eren/terminal/stop/:name", async (req, res) => {
     typeof req.body?.projectId === "string" && req.body.projectId.trim()
       ? req.body.projectId.trim()
       : "default";
+  const access = await resolveWorkspaceAccess(userId, projectId);
+  if (!access || !canWriteWorkspace(access.role)) {
+    res.status(403).json({ error: "Workspace write access required.", code: "workspace_forbidden" });
+    return;
+  }
   const name = req.params.name;
 
-  const result = stopProcess({ userId, projectId, name });
+  const result = stopProcess({ userId, ownerId: access.ownerId, projectId: access.projectId, name });
   res.status(200).json(result);
 });
 
@@ -946,7 +985,7 @@ router.post("/eren/preview/dev-server/start", async (req, res) => {
     return;
   }
 
-  const existing = getRunningProcessForProject(access.projectId);
+  const existing = getRunningProcessForProject(access.projectId, access.ownerId);
   if (existing && existing.running) {
     res.status(200).json({
       running: true,
@@ -1044,7 +1083,14 @@ erenPreviewPublicRouter.use("/eren/preview/:token", async (req, res, next) => {
     next();
     return;
   }
-  const token = decodeURIComponent(rawParam);
+  let token: string;
+  try {
+    token = decodeURIComponent(rawParam);
+  } catch {
+    applyPreviewSecurityHeaders(res);
+    res.status(400).type("text/plain").send("Invalid preview token encoding.");
+    return;
+  }
   const fullOriginal = req.originalUrl || req.url || "/";
   const qIdx = fullOriginal.indexOf("?");
   const pathnameOnly = qIdx >= 0 ? fullOriginal.slice(0, qIdx) : fullOriginal;
@@ -1054,7 +1100,7 @@ erenPreviewPublicRouter.use("/eren/preview/:token", async (req, res, next) => {
 
   if (pathnameOnly === encodedBase || pathnameOnly === rawBase) {
     applyPreviewSecurityHeaders(res);
-    res.redirect(302, `${pathnameOnly}/${searchOnly}`);
+    res.redirect(302, `${encodedBase}/${searchOnly}`);
     return;
   }
 

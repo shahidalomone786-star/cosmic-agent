@@ -1907,8 +1907,15 @@ export interface IdeSessionHandoffToken {
   accessRole: "owner" | "admin" | "collaborator" | "editor" | "viewer";
 }
 
+let ephemeralHandoffSecret: string | null = null;
+
 function getHandoffSecret(): string {
-  return process.env.SESSION_SECRET || "cosmic-agent-default-session-secret";
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured) return configured;
+  if (!ephemeralHandoffSecret) {
+    ephemeralHandoffSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return ephemeralHandoffSecret;
 }
 
 export async function createIdeSessionHandoff(

@@ -48,9 +48,9 @@ export function PreviewPanel({ proposalId, onClose }: { proposalId: string; onCl
       <div className="preview-header-actions"><span className={`preview-state ${status?.state ?? "starting"}`}><span className="preview-state-dot" /> {labels[status?.state ?? "starting"]}</span><button className="icon-button" onClick={onClose} aria-label="Close preview"><AppIcon name="chrome.stop" size={14} /></button></div>
     </div>
     <div className="preview-toolbar">
-      <button onClick={() => setFrameKey((key) => key + 1)} disabled={!running || busy}><AppIcon name="chrome.refresh" size={13} /> Refresh</button>
-      <button onClick={() => canOpen && window.open(status.url, "_blank", "noopener,noreferrer")} disabled={!canOpen}><AppIcon name="chrome.external" size={13} /> Open in new tab</button>
-      <button onClick={() => setFrameKey((key) => key + 1)} disabled={!running || busy}><AppIcon name="chrome.rotateCw" size={13} /> Reload</button>
+      <button type="button" onClick={() => setFrameKey((key) => key + 1)} disabled={!running || busy}><AppIcon name="chrome.refresh" size={13} /> Refresh</button>
+      {canOpen ? <a className="preview-toolbar-link" href={status.url} target="_blank" rel="noopener noreferrer"><AppIcon name="chrome.external" size={13} /> Open in new tab</a> : <button type="button" disabled><AppIcon name="chrome.external" size={13} /> Open in new tab</button>}
+      <button type="button" onClick={() => setFrameKey((key) => key + 1)} disabled={!running || busy}><AppIcon name="chrome.rotateCw" size={13} /> Reload</button>
       {running ? <button onClick={() => void run("stop")} disabled={busy}><AppIcon name="chrome.pause" size={13} /> Stop</button> : <button onClick={() => void run("start")} disabled={busy}><AppIcon name="chrome.play" size={13} /> Start</button>}
       <button onClick={() => void run("restart")} disabled={busy}><AnimatedIcon name="states.running" state={busy ? "running" : "idle"} mode="loop" size={13} /> Restart</button>
     </div>

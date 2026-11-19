@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createChangeProposal, type ChangeProposal } from "./change-proposal";
 import { createLocalProposal } from "../workspace/local-proposal";
 import { ensureWorkspace } from "../workspace/local-workspace";
+import { resolvePnpmOrFallback } from "../workspace/runtime-bin";
 import type { AiProvider } from "./ai-provider";
 import { retrieveRepositoryContext, type LocalWorkspaceRef, type RepositoryContextResult, type RepositoryRef, readRepositoryFile, searchRepository, getRepositoryOverview } from "../repository/github-provider";
 import { classifyCodingIntent } from "./coding-intent";
@@ -500,7 +501,8 @@ export async function executeAgentTool(
       const command = scope === "workspace"
         ? ["run", "typecheck"]
         : ["--filter", `@workspace/${scope === "frontend" ? "cosmic-agent" : "api-server"}`, "run", "typecheck"];
-      const result = await withTimeout(execFileAsync("pnpm", command, {
+      const resolved = resolvePnpmOrFallback("pnpm", command, process.cwd());
+      const result = await withTimeout(execFileAsync(resolved.command, resolved.args, {
         cwd: process.cwd(),
         maxBuffer: 32_000,
         env: { ...process.env, CI: "1" },
@@ -532,7 +534,8 @@ export async function executeAgentTool(
       const command = scope === "workspace"
         ? ["run", "build"]
         : ["--filter", `@workspace/${scope === "frontend" ? "cosmic-agent" : "api-server"}`, "run", "build"];
-      const result = await withTimeout(execFileAsync("pnpm", command, {
+      const resolved = resolvePnpmOrFallback("pnpm", command, process.cwd());
+      const result = await withTimeout(execFileAsync(resolved.command, resolved.args, {
         cwd: process.cwd(),
         maxBuffer: 32_000,
         env: { ...process.env, CI: "1" },

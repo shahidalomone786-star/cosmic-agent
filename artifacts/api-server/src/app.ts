@@ -21,6 +21,14 @@ import { rufloToolAuditLog } from "./ruflo/ruflo-audit";
 import { persistRufloToolAudit } from "./ruflo/ruflo-durable-audit";
 
 const app: Express = express();
+app.disable("x-powered-by");
+
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  next();
+});
 
 // Keep durable evidence attached to the canonical audit log. Sink failures are
 // isolated by RufloToolAuditLog and never change authorization decisions.
@@ -53,9 +61,45 @@ app.use((req, res, next) => {
   );
   next();
 });
+function isAllowedCorsOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+    const appUrl = process.env.APP_URL?.trim();
+    if (appUrl) {
+      try {
+        if (new URL(appUrl).origin === parsed.origin) return true;
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    if (
+      host.endsWith(".run.app") ||
+      host.endsWith(".replit.dev") ||
+      host.endsWith(".replit.app") ||
+      host.endsWith(".googleusercontent.com") ||
+      host.endsWith(".aistudio.google.com") ||
+      host.endsWith(".web.app")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 app.use(
   cors({
-    origin: true,
+    origin(origin, callback) {
+      if (!origin || isAllowedCorsOrigin(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
     credentials: true,
     exposedHeaders: ["X-Cosmic-Session"],
   }),
@@ -112,7 +156,14 @@ export function setDevFrontendMiddleware(mw: express.RequestHandler): void {
   devFrontendMiddleware = mw;
 }
 
-const publicDir = path.resolve(process.cwd(), "artifacts/cosmic-agent/dist/public");
+const publicDirCandidates = [
+  path.resolve(process.cwd(), "artifacts/cosmic-agent/dist/public"),
+  path.resolve(process.cwd(), "../cosmic-agent/dist/public"),
+  path.resolve(import.meta.dirname, "../../cosmic-agent/dist/public"),
+];
+const publicDir =
+  publicDirCandidates.find((candidate) => fs.existsSync(candidate)) ??
+  publicDirCandidates[0];
 if (process.env.NODE_ENV === "production" && fs.existsSync(publicDir)) {
   app.use(express.static(publicDir));
   app.get("/{*path}", (req, res, next) => {
@@ -132,7 +183,7 @@ if (process.env.NODE_ENV === "production" && fs.existsSync(publicDir)) {
   });
 }
 
-app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
+app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
   const typedError = error as { status?: number; type?: string };
   if (
     typedError.type === "entity.too.large" &&
@@ -143,7 +194,30 @@ app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
       .json({ error: "File too large.", code: "payload_too_large" });
     return;
   }
-  next(error);
+  if (typedError.type === "entity.too.large") {
+    res
+      .status(413)
+      .json({ error: "Request body is too large.", code: "payload_too_large" });
+    return;
+  }
+  if (typedError.type === "entity.parse.failed" || error instanceof SyntaxError) {
+    res
+      .status(400)
+      .json({ error: "Invalid JSON request body.", code: "invalid_json" });
+    return;
+  }
+  req.log?.error({ err: error }, "Unhandled server error");
+  if (!res.headersSent) {
+    const status = typeof typedError.status === "number" && typedError.status >= 400 && typedError.status < 500
+      ? typedError.status
+      : 500;
+    res
+      .status(status)
+      .json({
+        error: status >= 500 ? "Internal server error." : "Request could not be processed.",
+        code: status >= 500 ? "internal_error" : "bad_request",
+      });
+  }
 });
 
 export default app;

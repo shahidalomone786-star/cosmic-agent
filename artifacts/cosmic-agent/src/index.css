@@ -202,9 +202,9 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .preview-title, .preview-header-actions, .preview-toolbar, .preview-title > div:last-child { display: flex; align-items: center; }
 .preview-title { gap: 9px; }.preview-title > div:last-child { align-items: flex-start; flex-direction: column; gap: 3px; }.preview-title strong { color: var(--text); font-size: 13px; }.preview-title span { color: var(--muted); font: 9px var(--font-code); }.preview-icon { display: grid; place-items: center; width: 27px; height: 27px; border: 1px solid #3f3f45; border-radius: 7px; color: #d4d4d7; background: #18181b; }
 .preview-header-actions { gap: 10px; }.preview-state { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border: 1px solid #27272b; border-radius: 5px; color: #d4d4d7; font: 9px var(--font-code); }.preview-state.running { border-color: #3f3f45; color: #d4d4d7; background: #09090b; }.preview-state.build_error, .preview-state.runtime_error { border-color: #261416; color: #e5a0a0; background: #261416; }.preview-state-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }.preview-state.starting .preview-state-dot, .preview-state.reloading .preview-state-dot { animation: pulse 1s ease-in-out infinite; }
-.preview-toolbar { flex-wrap: wrap; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--line); }.preview-toolbar button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font: 9px var(--font-code); }.preview-toolbar button:hover:not(:disabled) { border-color: #27272b; background: #09090b; color: var(--text); }.preview-toolbar button:disabled { cursor: not-allowed; opacity: .4; }
+.preview-toolbar { flex-wrap: wrap; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--line); }.preview-toolbar button, .preview-toolbar a.preview-toolbar-link { display: inline-flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font: 9px var(--font-code); text-decoration: none; cursor: pointer; }.preview-toolbar button:hover:not(:disabled), .preview-toolbar a.preview-toolbar-link:hover { border-color: #27272b; background: #09090b; color: var(--text); }.preview-toolbar button:disabled { cursor: not-allowed; opacity: .4; }
 .preview-frame { display: block; width: 100%; height: min(66vh, 620px); border: 0; background: #ffffff; }.preview-empty { display: grid; place-items: center; gap: 7px; min-height: 270px; color: var(--muted); }.preview-empty strong { color: var(--text); font-size: 12px; }.preview-empty span { font: 10px var(--font-code); }.preview-error { margin: 13px; padding: 11px; border: 1px solid #261416; border-radius: 7px; background: #261416; color: #e5a0a0; }.preview-error strong { display: block; margin-bottom: 7px; font-size: 11px; }.preview-error pre { max-height: 180px; overflow: auto; margin: 0; white-space: pre-wrap; color: #e5a0a0; font: 10px/1.5 var(--font-code); }
-@media (max-width: 720px) { .preview-panel { margin-left: 0; }.preview-toolbar button { flex: 1 1 auto; justify-content: center; }.preview-frame { height: 58vh; } }
+@media (max-width: 720px) { .preview-panel { margin-left: 0; }.preview-toolbar button, .preview-toolbar a.preview-toolbar-link { flex: 1 1 auto; justify-content: center; }.preview-frame { height: 58vh; } }
 @media (min-width: 721px) and (max-width: 960px) {
   .agent-scan-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -10501,6 +10501,63 @@ html[data-theme="light"] .prompt-edit-textarea {
 }
 html[data-theme="light"] .prompt-edit-footer {
   background: #fafafa;
+}
+.workspace-dialog {
+  width: min(440px, 94vw);
+}
+.workspace-dialog-copy {
+  margin: 0;
+  font: 13px/1.55 var(--font-ui);
+  color: #d4d4d7;
+}
+.workspace-dialog-label {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font: 12px var(--font-ui);
+  color: #d4d4d7;
+}
+.workspace-dialog-input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(161, 161, 166, 0.24);
+  background: #09090b;
+  color: #f4f4f5;
+  font: 13px var(--font-ui);
+  outline: none;
+}
+.workspace-dialog-input:focus {
+  border-color: rgba(99, 102, 241, 0.7);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
+}
+.workspace-dialog-danger {
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: linear-gradient(145deg, #dc2626, #b91c1c);
+  color: #ffffff;
+  font: 12px var(--font-ui);
+  font-weight: 500;
+  cursor: pointer;
+}
+.workspace-dialog-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.prompt-edit-save:disabled,
+.workspace-dialog-danger:disabled,
+.prompt-edit-cancel:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+html[data-theme="light"] .workspace-dialog-copy,
+html[data-theme="light"] .workspace-dialog-label {
+  color: #3f3f46;
+}
+html[data-theme="light"] .workspace-dialog-input {
+  background: #f9f9fa;
+  color: #18181b;
+  border-color: #d4d4d7;
 }
 
 /* EREN 6B: Live Preview Split View & Mobile Sheet */

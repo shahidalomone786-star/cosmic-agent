@@ -862,9 +862,11 @@ export async function executeErenRunCheck(input: {
       .then(() => true)
       .catch(() => false);
     if (hasTsConfig) {
+      const { resolvePnpmOrFallback } = await import("../workspace/runtime-bin");
+      const resolved = resolvePnpmOrFallback("pnpm", ["exec", "tsc", "--noEmit"], root);
       const res = await runFixedProcess(
-        "pnpm",
-        ["exec", "tsc", "--noEmit"],
+        resolved.command,
+        resolved.args,
         root,
         timeoutMs,
         input.signal,

@@ -1,4 +1,5 @@
 import { recoverInterruptedErenSessionsOnStartup } from "./eren/eren-service";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import type net from "node:net";
 import app, { setDevFrontendMiddleware } from "./app";
@@ -43,8 +44,16 @@ if (process.env.NODE_ENV !== "production") {
       close: () => Promise<void>;
     }>;
   };
+  const viteConfigCandidates = [
+    path.resolve(process.cwd(), "artifacts/cosmic-agent/vite.config.ts"),
+    path.resolve(process.cwd(), "../cosmic-agent/vite.config.ts"),
+    path.resolve(import.meta.dirname, "../../cosmic-agent/vite.config.ts"),
+  ];
+  const viteConfigFile =
+    viteConfigCandidates.find((candidate) => existsSync(candidate)) ??
+    viteConfigCandidates[0];
   const vite = await vitePkg.createServer({
-    configFile: path.resolve(process.cwd(), "artifacts/cosmic-agent/vite.config.ts"),
+    configFile: viteConfigFile,
     server: {
       middlewareMode: true,
       hmr: false,
@@ -72,7 +81,14 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  const projectId = decodeURIComponent(match[1] ?? "default");
+  let projectId: string;
+  try {
+    projectId = decodeURIComponent(match[1] ?? "default");
+  } catch {
+    socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const subpathWithQuery = match[2] || "/";
 
   // Origin validation: reject mismatched Origin, and reject missing Origin when cookie/browser headers are present
@@ -109,8 +125,15 @@ server.on("upgrade", (req, socket, head) => {
   }
 
   const cookies = parseCookies(req.headers.cookie);
-  const parsedUrl = new URL(url, "http://127.0.0.1");
-  const token = cookies["pix_studio_handoff"] || parsedUrl.searchParams.get("handoff") || "";
+  let handoffQuery = "";
+  try {
+    handoffQuery = new URL(url, "http://127.0.0.1").searchParams.get("handoff") || "";
+  } catch {
+    socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  const token = cookies["pix_studio_handoff"] || handoffQuery;
 
   if (!token) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");

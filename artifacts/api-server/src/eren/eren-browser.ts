@@ -252,6 +252,26 @@ export function resolveChromiumExecutable(options?: {
     }
   }
 
+  const headlessShellPath = "/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell";
+  if (!checkedPaths.includes(headlessShellPath)) {
+    checkedPaths.push(headlessShellPath);
+  }
+  if (fileExists(headlessShellPath)) {
+    return {
+      executablePath: headlessShellPath,
+      source: "playwright_bundled",
+      playwrightAvailable,
+      playwrightModulePath,
+      checkedPaths,
+      ...(!playwrightAvailable
+        ? {
+            reason:
+              "Playwright headless shell found, but playwright-core package could not be resolved.",
+          }
+        : {}),
+    };
+  }
+
   return {
     executablePath: null,
     source: "none",
