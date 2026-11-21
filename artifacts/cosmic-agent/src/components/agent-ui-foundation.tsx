@@ -23,6 +23,12 @@ import {
   Undo2,
 } from 'lucide-react';
 import { AnimatedIcon, AppIcon, resolveToolSemanticIcon, type SemanticIconName } from '../icons';
+import {
+  ErenActiveWaveAnimation,
+  TitanThemeIcon,
+  normalizeTitanName,
+  type TitanIconName,
+} from './eren-branding';
 
 export type IconKind =
   | 'read'
@@ -110,9 +116,21 @@ export function semanticForToolAction(tool?: string, kind?: string): SemanticIco
   return undefined;
 }
 
+export function extractTitanNameFromCall(
+  call: Pick<ToolCall, 'tool' | 'args' | 'result'>,
+): TitanIconName | undefined {
+  if ((call.tool ?? '').toLowerCase() !== 'summon_titan') return undefined;
+  const argsRec = asRecord(call.args);
+  const fromArgs = normalizeTitanName(argsRec?.titan_name);
+  if (fromArgs) return fromArgs;
+  const resultRec = parseResultRecord(call.result);
+  return normalizeTitanName(resultRec?.titan_name);
+}
+
 export function ToolIcon({
   kind,
   tool,
+  titanName,
   status,
   size = 16,
   strokeWidth = 1.5,
@@ -121,11 +139,40 @@ export function ToolIcon({
 }: {
   kind: string;
   tool?: string;
+  titanName?: string;
   status?: AgentUiStatus;
   size?: number;
   strokeWidth?: number;
   className?: string;
 }): ReactNode {
+  const resolvedTitan = normalizeTitanName(titanName);
+  if (resolvedTitan) {
+    if (status === 'running') {
+      const waveSize = Math.max(24, Math.round(size * 1.75));
+      return (
+        <span
+          className="tool-icon-wave-host"
+          data-testid="tool-icon-active-wave"
+          style={{ width: size, height: size }}
+        >
+          <span
+            className="tool-icon-wave-overlay"
+            data-testid="eren-tool-wave-animation"
+            aria-hidden="true"
+          >
+            <ErenActiveWaveAnimation size={waveSize} />
+          </span>
+          <TitanThemeIcon
+            titanName={resolvedTitan}
+            size={size}
+            className={className ? `tool-icon-active-glyph ${className}` : 'tool-icon-active-glyph'}
+          />
+        </span>
+      );
+    }
+    return <TitanThemeIcon titanName={resolvedTitan} size={size} className={className} />;
+  }
+
   const semantic = semanticForToolAction(tool, kind);
   if (!semantic) {
     return (
@@ -139,16 +186,28 @@ export function ToolIcon({
     );
   }
   if (status === 'running') {
+    const waveSize = Math.max(24, Math.round(size * 1.75));
     return (
-      <AnimatedIcon
-        name={semantic}
-        state="running"
-        mode="loop"
-        size={size}
-        strokeWidth={strokeWidth}
-        className={className}
-        {...props}
-      />
+      <span
+        className="tool-icon-wave-host"
+        data-testid="tool-icon-active-wave"
+        style={{ width: size, height: size }}
+      >
+        <span
+          className="tool-icon-wave-overlay"
+          data-testid="eren-tool-wave-animation"
+          aria-hidden="true"
+        >
+          <ErenActiveWaveAnimation size={waveSize} />
+        </span>
+        <AppIcon
+          name={semantic}
+          size={size}
+          strokeWidth={strokeWidth}
+          className={className ? `tool-icon-active-glyph ${className}` : 'tool-icon-active-glyph'}
+          {...props}
+        />
+      </span>
     );
   }
   return <AppIcon name={semantic} size={size} strokeWidth={strokeWidth} className={className} {...props} />;
@@ -156,6 +215,7 @@ export function ToolIcon({
 
 export function iconKindForTool(tool: string): IconKind | undefined {
   const name = (tool ?? '').toLowerCase();
+  if (name === 'summon_titan') return 'plan';
   if (name === 'multi_edit') return 'edit';
   if (name === 'code_outline') return 'read';
   if (name === 'find_references') return 'search';
@@ -374,7 +434,26 @@ export function toolCallHumanLine(call: ToolCall): string {
           : undefined;
       return withDur(stepCount != null ? `Preview interact (${stepCount} steps)` : 'Preview interact');
     }
+    if (toolNameLower === 'summon_titan') {
+      const titanName =
+        extractTitanNameFromCall(call) ??
+        (typeof argsRec?.titan_name === 'string' && argsRec.titan_name.trim()
+          ? argsRec.titan_name.trim()
+          : 'Titan');
+      if (call.status === 'running') {
+        return withDur(`Deploying ${titanName}`);
+      }
+      const reportRec = asRecord(resultRec?.report);
+      const reportStatus = typeof reportRec?.status === 'string' ? reportRec.status : undefined;
+      return withDur(
+        reportStatus
+          ? `${titanName} reported (${reportStatus})`
+          : `${titanName} reported back`,
+      );
+    }
   }
+
+  const isRunning = call.status === 'running' && !isErrored;
 
   switch (kind) {
     case 'read': {
@@ -382,11 +461,15 @@ export function toolCallHumanLine(call: ToolCall): string {
       const endLine = typeof argsRec?.end_line === 'number' ? argsRec.end_line : typeof resultRec?.end_line === 'number' ? resultRec.end_line : undefined;
       const rangeText = startLine != null && endLine != null ? `lines ${startLine}-${endLine}` : undefined;
       const lines = summary ?? rangeText ?? (diffFile ? `${diffFile.addedLines ?? 0} lines` : '');
-      const base = target ? `Read ${target}` : 'Read file';
+      const base = isRunning
+        ? (target ? `Reading ${target}` : 'Reading file')
+        : (target ? `Read ${target}` : 'Read file');
       return withDur(lines ? `${base} (${lines})` : base);
     }
     case 'edit': {
-      const base = target ? `Edited ${target}` : 'Edited file';
+      const base = isRunning
+        ? (target ? `Editing ${target}` : 'Editing file')
+        : (target ? `Edited ${target}` : 'Edited file');
       const stats = diffFile ? ` +${diffFile.addedLines ?? 0} -${diffFile.removedLines ?? 0}` : '';
       return withDur(`${base}${stats}`);
     }
@@ -398,7 +481,9 @@ export function toolCallHumanLine(call: ToolCall): string {
             ? `${argsRec.content.split('\n').length} lines`
             : undefined;
       const info = summary ?? linesCount ?? (diffFile?.addedLines ? `${diffFile.addedLines} lines` : '');
-      const base = target ? `Created ${target}` : 'Created file';
+      const base = isRunning
+        ? (target ? `Creating ${target}` : 'Creating file')
+        : (target ? `Created ${target}` : 'Created file');
       return withDur(info ? `${base} (${info})` : base);
     }
     case 'search': {
@@ -419,6 +504,9 @@ export function toolCallHumanLine(call: ToolCall): string {
         typeof resultRec?.total_matches === 'number'
           ? resultRec.total_matches
           : matchesArr?.length;
+      if (isRunning) {
+        return withDur(queryRaw ? `Searching ${quoteSearchQuery(queryRaw)}` : 'Searching');
+      }
       if (queryRaw && filesCount != null && matchesCount != null) {
         return withDur(`Searched ${quoteSearchQuery(queryRaw)} in ${filesCount} ${filesCount === 1 ? 'file' : 'files'}, ${matchesCount} ${matchesCount === 1 ? 'match' : 'matches'}`);
       }
@@ -431,6 +519,9 @@ export function toolCallHumanLine(call: ToolCall): string {
         summary ??
         verbOf(call) ??
         'command';
+      if (isRunning) {
+        return withDur(`Running \`${cmd}\``);
+      }
       const exitPart = exitCode != null ? ` exit ${exitCode}` : '';
       const passedPart = passed != null ? ` (${passed} passed)` : '';
       return withDur(`Ran \`${cmd}\`${exitPart}${passedPart}`);
@@ -440,7 +531,8 @@ export function toolCallHumanLine(call: ToolCall): string {
         summary ??
         (typeof argsRec?.device === 'string' ? argsRec.device : undefined) ??
         (resultRec?.overflow390px !== undefined || resultRec?.horizontal_overflow_at_390px !== undefined ? '390px' : undefined);
-      return withDur(device ? `Viewed preview (${device})` : 'Viewed preview');
+      const verb = isRunning ? 'Viewing preview' : 'Viewed preview';
+      return withDur(device ? `${verb} (${device})` : verb);
     }
     case 'plan': {
       const completed =
@@ -456,18 +548,19 @@ export function toolCallHumanLine(call: ToolCall): string {
             ? argsRec.steps.length
             : undefined;
       const ratio = completed != null && total != null ? ` ${completed}/${total}` : summary ? ` ${summary}` : '';
-      return withDur(`Updated plan${ratio}`);
+      return withDur(`${isRunning ? 'Updating' : 'Updated'} plan${ratio}`);
     }
     case 'rename': {
       const fromPath = typeof argsRec?.from_path === 'string' ? argsRec.from_path : target;
       const toPath = typeof argsRec?.to_path === 'string' ? argsRec.to_path : summary;
+      const verb = isRunning ? 'Renaming' : 'Renamed';
       if (fromPath && toPath) {
-        return withDur(`Renamed ${fromPath} → ${toPath}`);
+        return withDur(`${verb} ${fromPath} → ${toPath}`);
       }
-      return withDur(target ? `Renamed ${target}` : 'Renamed');
+      return withDur(target ? `${verb} ${target}` : verb);
     }
     case 'delete':
-      return withDur(target ? `Deleted ${target}` : 'Deleted');
+      return withDur(isRunning ? (target ? `Deleting ${target}` : 'Deleting') : (target ? `Deleted ${target}` : 'Deleted'));
     case 'error':
       return withDur(`Error: ${error ?? summary ?? 'Failed'}`);
     default:
@@ -499,6 +592,7 @@ export function ToolCallView({
   const [expanded, setExpanded] = useState(open);
   const [raw, setRaw] = useState(false);
   const iconKind = iconKindForTool(grouped.tool) ?? grouped.kind;
+  const titanName = extractTitanNameFromCall(grouped);
   const isRunning = grouped.status === 'running';
 
   return (
@@ -509,7 +603,7 @@ export function ToolCallView({
       data-testid="agent-tool-call-view"
     >
       <summary className="agent-tool-call-summary" data-testid="agent-tool-call-summary">
-        <ToolIcon kind={iconKind ?? 'done'} tool={grouped.tool} status={grouped.status} size={16} strokeWidth={1.5} aria-hidden="true" />
+        <ToolIcon kind={iconKind ?? 'done'} tool={grouped.tool} titanName={titanName} status={grouped.status} size={16} strokeWidth={1.5} aria-hidden="true" />
         <span className="agent-tool-call-line"><strong>{human}</strong></span>
         {grouped.count > 1 && <span className="agent-tool-call-repeat" data-testid="agent-tool-call-repeat"> x {grouped.count}</span>}
         {isRunning && <span className="agent-tool-call-status" data-testid="agent-tool-call-running"> · Running</span>}
@@ -840,6 +934,122 @@ export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetail
           )}
         </>
       )}
+      {call.tool === 'summon_titan' && (() => {
+        const titanName =
+          extractTitanNameFromCall(call) ??
+          (typeof argsRec?.titan_name === 'string' ? argsRec.titan_name : 'Titan');
+        const mode =
+          typeof argsRec?.execution_mode === 'string'
+            ? argsRec.execution_mode
+            : typeof resultRec?.execution_mode === 'string'
+              ? resultRec.execution_mode
+              : undefined;
+        const priority =
+          typeof argsRec?.priority === 'string'
+            ? argsRec.priority
+            : typeof resultRec?.priority === 'string'
+              ? resultRec.priority
+              : undefined;
+        const directive =
+          typeof argsRec?.directive === 'string'
+            ? argsRec.directive
+            : typeof resultRec?.directive === 'string'
+              ? resultRec.directive
+              : undefined;
+        const reportRec = asRecord(resultRec?.report);
+        const reportStatus = typeof reportRec?.status === 'string' ? reportRec.status : undefined;
+        const reportSummary = typeof reportRec?.summary === 'string' ? reportRec.summary : undefined;
+        const findings = Array.isArray(reportRec?.findings)
+          ? reportRec.findings.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const inspected = Array.isArray(reportRec?.files_inspected)
+          ? reportRec.files_inspected.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const modified = Array.isArray(reportRec?.files_modified)
+          ? reportRec.files_modified.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const risks = Array.isArray(reportRec?.risks)
+          ? reportRec.risks.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const usageRec = asRecord(resultRec?.usage);
+        const totalTokens = typeof usageRec?.totalTokens === 'number' ? usageRec.totalTokens : undefined;
+        const turns = typeof resultRec?.turns === 'number' ? resultRec.turns : undefined;
+
+        return (
+          <div data-testid="agent-tool-call-titan-report" style={{ display: 'contents' }}>
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Titan</span>
+              <span>
+                {titanName}
+                {mode ? ` · ${mode}` : ''}
+                {priority ? ` · ${priority}` : ''}
+              </span>
+            </div>
+            {directive && (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Directive</span>
+                <span>{directive}</span>
+              </div>
+            )}
+            {reportStatus && (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Status</span>
+                <span>
+                  {reportStatus}
+                  {turns != null ? ` · ${turns} ${turns === 1 ? 'turn' : 'turns'}` : ''}
+                  {totalTokens != null ? ` · ${totalTokens.toLocaleString()} tokens` : ''}
+                </span>
+              </div>
+            )}
+            {reportSummary && (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Summary</span>
+                <span>{reportSummary}</span>
+              </div>
+            )}
+            {findings.length > 0 && (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Findings</span>
+                <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+                  {findings.map((f, idx) => (
+                    <li key={idx}>{f}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {inspected.length > 0 && (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Inspected</span>
+                <span style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 6 }}>
+                  {inspected.map((p, idx) => (
+                    <FileLink key={idx} path={p} onOpenFile={onOpenFile} />
+                  ))}
+                </span>
+              </div>
+            )}
+            {modified.length > 0 && (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Modified</span>
+                <span style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 6 }}>
+                  {modified.map((p, idx) => (
+                    <FileLink key={idx} path={p} onOpenFile={onOpenFile} />
+                  ))}
+                </span>
+              </div>
+            )}
+            {risks.length > 0 && (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Risks</span>
+                <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+                  {risks.map((r, idx) => (
+                    <li key={idx}>{r}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        );
+      })()}
       {error && <div className="agent-tool-call-field"><span className="agent-tool-call-label">Error</span><span className="agent-tool-call-error">{error}</span></div>}
     </div>
   );

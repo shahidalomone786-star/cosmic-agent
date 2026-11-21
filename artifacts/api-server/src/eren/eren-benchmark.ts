@@ -5,7 +5,7 @@ import {
   readWorkspaceFile,
   writeWorkspaceFile,
 } from "../workspace/local-workspace";
-import { geminiKeyManager, GeminiKeyManager } from "../ai/gemini-key-manager";
+import { getPlatformGeminiKeyManager } from "../ai/gemini-key-manager";
 import { startErenSession } from "./eren-service";
 import {
   EREN_BENCHMARK_MODELS,
@@ -200,10 +200,7 @@ export const EREN_MINI_BENCHMARK_TASKS: MiniBenchmarkTaskSpec[] = [
 ];
 
 export function hasConfiguredLiveGeminiKey(): boolean {
-  if (geminiKeyManager.getStatus().configured > 0) return true;
-  if (GeminiKeyManager.readConfiguredSecrets().length > 0) return true;
-  const single = process.env.GEMINI_API_KEY?.trim();
-  return Boolean(single && single !== "MY_GEMINI_API_KEY");
+  return getPlatformGeminiKeyManager().getStatus().configured > 0;
 }
 
 export async function runErenMiniBenchmark(options?: {

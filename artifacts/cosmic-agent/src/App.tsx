@@ -1,8 +1,6 @@
 import { lazy, Suspense, type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
-  createChangeProposal,
-  createAgentSession,
   type AiModel,
   type AgentSession,
   type ChangeExecutionResult,
@@ -15,7 +13,7 @@ import {
 } from '@workspace/api-client-react';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { reportBrowserError } from '@/components/browser-error-overlay';
-import { captureSessionFromResponse, withSessionInit } from '@/lib/session-token';
+import { captureSessionFromResponse, getStoredSessionToken, withSessionInit } from '@/lib/session-token';
 import { RepositoryPanel, type RepositoryRef } from '@/components/repository-panel';
 import { ResourceStatusPanel } from '@/components/resource-status-panel';
 import { Toaster } from '@/components/ui/toaster';
@@ -46,8 +44,8 @@ import { PromptSkillsLibrary, type PromptItem, type SkillItem } from '@/componen
 const PreviewPanel = lazy(() => import('@/components/preview-panel').then((module) => ({ default: module.PreviewPanel })));
 const AgentUiFoundationPreview = lazy(() => import('@/components/agent-ui-foundation').then((module) => ({ default: module.AgentUiFoundationPreview })));
 const FileExplorerPage = lazy(() => import('@/pages/file-explorer'));
+const ApiKeysPage = lazy(() => import('@/pages/api-keys'));
 const NarrativeRun = lazy(() => import('@/components/narrative-run').then((module) => ({ default: module.NarrativeRun })));
-const IndependentAgentWorkspace = lazy(() => import('@/components/independent-agent-workspace'));
 const DevIconsPage = lazy(() => import('@/pages/dev-icons'));
 
 const queryClient = new QueryClient();
@@ -291,13 +289,13 @@ function AnonymousPrompt() {
 
 function ComposerModePicker({ mode, open, isRunning = false, onToggle, onChange }: { mode: ComposerMode; open: boolean; isRunning?: boolean; onToggle: () => void; onChange: (mode: ComposerMode) => void }) {
   const label = mode === 'ruflo' ? 'Ruflo Mode' : mode === 'agent' ? 'Normal Agent' : mode === 'antigravity' ? 'Antigravity' : mode === 'eren' ? 'Eren' : mode === 'independent-agent' ? 'Agent Mode' : 'Chat';
-  const options: Array<{ value: ComposerMode; label: string; description: string; icon: ReactNode }> = [
+  const options: Array<{ value: ComposerMode; label: string; description: string; icon: ReactNode; disabled?: boolean; badge?: string }> = [
     { value: 'chat', label: 'Chat', description: 'Conversation and technical reasoning', icon: <AppIcon name="modes.chat" size={13} /> },
-    { value: 'agent', label: 'Normal Agent', description: 'Approval-gated repository changes', icon: <AppIcon name="modes.agent" size={13} /> },
+    { value: 'agent', label: 'Normal Agent', description: 'Incomplete agent — maybe available in the future', icon: <AppIcon name="modes.agent" size={13} />, disabled: true, badge: 'Incomplete' },
     { value: 'ruflo', label: 'Ruflo Mode', description: 'Bounded inspection, approval-gated changes', icon: <AppIcon name="modes.ruflo" size={13} /> },
     { value: 'antigravity', label: 'Antigravity', description: 'Read your project and propose approval-gated changes', icon: <AppIcon name="modes.antigravity" size={13} /> },
     { value: 'eren', label: 'Eren', description: 'Eren: fast single agent, edits files directly, undo available', icon: <AppIcon name="modes.eren" size={13} /> },
-    { value: 'independent-agent', label: 'Agent Mode', description: 'Autonomous coding with real workspace tools', icon: <AppIcon name="modes.independent-agent" size={13} /> },
+    { value: 'independent-agent', label: 'Agent Mode', description: 'Incomplete agent — maybe available in the future', icon: <AppIcon name="modes.independent-agent" size={13} />, disabled: true, badge: 'Incomplete' },
   ];
   const activeOption = options.find((opt) => opt.value === mode);
   const triggerIcon = isRunning
@@ -315,17 +313,26 @@ function ComposerModePicker({ mode, open, isRunning = false, onToggle, onChange 
         type="button"
         role="option"
         aria-selected={mode === option.value}
-        className={`composer-mode-option ${mode === option.value ? 'selected' : ''}`}
+        aria-disabled={option.disabled ? 'true' : undefined}
+        disabled={option.disabled}
+        title={option.disabled ? 'Incomplete agent — maybe available in the future' : undefined}
+        className={`composer-mode-option ${mode === option.value ? 'selected' : ''} ${option.disabled ? 'is-disabled' : ''}`}
         key={option.value}
         data-testid={`option-mode-${option.value}`}
-        onClick={() => onChange(option.value)}
+        onClick={() => {
+          if (option.disabled) return;
+          onChange(option.value);
+        }}
       >
         <span className="mode-option-icon">{option.icon}</span>
         <span className="mode-option-content">
-          <strong>{option.label}</strong>
+          <span className="mode-option-title-row">
+            <strong>{option.label}</strong>
+            {option.badge && <span className="mode-option-badge">{option.badge}</span>}
+          </span>
           <small>{option.description}</small>
         </span>
-        {mode === option.value && <AppIcon name="chrome.check" size={14} className="mode-option-check" />}
+        {mode === option.value && !option.disabled && <AppIcon name="chrome.check" size={14} className="mode-option-check" />}
       </button>
     ))}</div>}
   </div>;
@@ -436,7 +443,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [composerMode, setComposerMode] = useState<ComposerMode>(() => {
     try {
       const saved = localStorage.getItem(composerModeKey);
-      if (saved === 'eren' || saved === 'chat' || saved === 'agent' || saved === 'ruflo' || saved === 'antigravity' || saved === 'independent-agent') {
+      if (saved === 'eren' || saved === 'chat' || saved === 'ruflo' || saved === 'antigravity') {
         return saved;
       }
     } catch { /* ignore */ }
@@ -495,6 +502,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [repositoryOpen, setRepositoryOpen] = useState(false);
   const [resourceOpen, setResourceOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
   const [exploreOpen, setExploreOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [attachedPrompt, setAttachedPrompt] = useState<PromptItem | null>(null);
@@ -523,6 +532,23 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     window.addEventListener('keydown', handleGlobalKbd);
     return () => window.removeEventListener('keydown', handleGlobalKbd);
   }, []);
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const handlePointer = (event: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const handleKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setAccountMenuOpen(false);
+    };
+    window.addEventListener('mousedown', handlePointer);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('mousedown', handlePointer);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [accountMenuOpen]);
   const abortRef = useRef<AbortController | null>(null);
   const serverConversationIdsRef = useRef<Set<string>>(new Set());
   const pendingConversationWritesRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -704,50 +730,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     }
   };
 
-  const hasLocalWorkspaceContext = async (request: string): Promise<boolean> => {
-    const params = new URLSearchParams({ request });
-    if (contextPaths.length) params.set('paths', contextPaths.join(','));
-     const response = await fetch(`/api/workspace/${encodeURIComponent(projectId)}/inspect?${params.toString()}`, withSessionInit());
-    if (response.status === 404) return false;
-    const body = await response.text();
-    let parsed: { error?: string; structure?: unknown[]; filesRead?: unknown[] } = {};
-    try { parsed = body ? JSON.parse(body) as typeof parsed : {}; } catch { /* apiJson reports malformed responses elsewhere */ }
-    if (!response.ok) throw new ApiHttpError((parsed.error ?? body) || 'Workspace inspection failed.', response.status);
-    return (parsed.structure?.length ?? 0) > 0 || (parsed.filesRead?.length ?? 0) > 0;
-  };
-
-  const startNormalAgent = async (request: string) => {
-    if (!selectedModel) return;
-    const executionEpoch = executionEpochRef.current;
-    setProposalRequest(request);
-    setDraft('');
-    setProposal(null);
-    setAgentSession(null);
-    setIsProposing(true);
-    try {
-      const localFirst = await hasLocalWorkspaceContext(request);
-      if (executionEpoch !== executionEpochRef.current) return;
-      if (localFirst) {
-        const result = await apiJson<{ proposal?: ChangeProposal; informational?: { summary: string; files: string[]; context: string }; session: RuntimeSession }>(
-          `/api/workspace/${encodeURIComponent(projectId)}/proposal`,
-          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request, model: selectedModel.id, paths: contextPaths }) },
-        );
-        if (executionEpoch !== executionEpochRef.current) return;
-        if (result.proposal) setProposal(result.proposal);
-        setAgentSession(result.session);
-      } else if (repository) {
-        const nextSession = await createAgentSession({ model: selectedModel.id, task: request, repository, paths: contextPaths, projectId }) as RuntimeSession;
-        if (executionEpoch !== executionEpochRef.current) return;
-        setAgentSession(nextSession);
-        if (nextSession.proposalData) setProposal(nextSession.proposalData);
-      } else {
-        throw new Error('No local workspace or connected repository is available for this request.');
-      }
-    } catch (error) {
-      if (executionEpoch === executionEpochRef.current) throw error;
-    } finally {
-      if (executionEpoch === executionEpochRef.current) setIsProposing(false);
-    }
+  const startNormalAgent = async (_request: string) => {
+    throw new Error('Incomplete agent — maybe available in the future.');
   };
 
    useEffect(() => {
@@ -1065,6 +1049,11 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     clearTransientExecutionState();
   };
   const selectComposerMode = (nextMode: ComposerMode) => {
+    if (nextMode === 'agent' || nextMode === 'independent-agent') {
+      notify('Incomplete agent — maybe available in the future.');
+      setComposerMenuOpen(false);
+      return;
+    }
     setComposerMode(nextMode);
     setComposerMenuOpen(false);
     if (nextMode !== composerMode) clearTransientExecutionState();
@@ -1072,13 +1061,13 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const modeDescription = composerMode === 'ruflo'
     ? 'Bounded inspection · proposal boundary only'
     : composerMode === 'agent'
-      ? 'Approval-gated repository changes'
+      ? 'Incomplete agent — maybe available in the future'
       : composerMode === 'antigravity'
         ? 'Project-aware read and proposal mode'
         : composerMode === 'eren'
           ? 'Eren: fast single agent, edits files directly, undo available'
         : composerMode === 'independent-agent'
-          ? 'Autonomous coding · real workspace tools'
+          ? 'Incomplete agent — maybe available in the future'
       : 'Conversation and technical reasoning';
 
   const startErenTurn = async (text: string, options?: { alreadyLocked?: boolean }) => {
@@ -1167,6 +1156,10 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
 
    const handleSend = async (event?: FormEvent) => {
     event?.preventDefault();
+    if (composerMode === 'agent' || composerMode === 'independent-agent') {
+      notify('Incomplete agent — maybe available in the future.');
+      return;
+    }
     const rawDraft = draft.trim();
     if ((!rawDraft && !attachedPrompt) || !historyReady || isStreaming || isProposing || isStartingRuflo || isStartingAntigravity || isStartingEren || !selectedModel) return;
     if (composerMode === 'eren' && erenSendInFlightRef.current) return;
@@ -1286,15 +1279,6 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
         if (executionEpoch === executionEpochRef.current) notify(error instanceof Error ? error.message : 'Could not start Ruflo Mode.');
       } finally {
         if (executionEpoch === executionEpochRef.current) setIsStartingRuflo(false);
-      }
-      return;
-    }
-    const useNormalAgent = composerMode === 'agent' || isCodingRequest(text);
-    if (useNormalAgent) {
-      try {
-        await startNormalAgent(text);
-      } catch (error) {
-        notify(error instanceof Error ? error.message : 'Could not generate a change proposal.');
       }
       return;
     }
@@ -1497,13 +1481,19 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   />;
 
   if (composerMode === 'independent-agent') {
-    return <Suspense fallback={<div className="ia-loading-screen" role="status">Loading Agent Mode…</div>}>
-      <IndependentAgentWorkspace
-        projectId={projectId}
-        projectName={activeProject?.name ?? 'Default project'}
-        onExit={() => selectComposerMode('chat')}
-      />
-    </Suspense>;
+    return <main className="auth-shell">
+      <section className="auth-card">
+        <div className="auth-brand"><ProductBrand expanded iconSize={17} /></div>
+        <div className="auth-heading">
+          <span className="repo-kicker"><AppIcon name="states.warning" size={12} /> Agent Mode Unavailable</span>
+          <h1>Incomplete agent</h1>
+          <p>Incomplete agent — maybe available in the future.</p>
+        </div>
+        <button type="button" className="auth-submit" onClick={() => selectComposerMode('chat')}>
+          <AppIcon name="chrome.back" size={15} /> Return to Chat
+        </button>
+      </section>
+    </main>;
   }
 
   return <div
@@ -1529,7 +1519,66 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           <button className="repo-toggle" onClick={() => setRepositoryOpen((open) => !open)} aria-label="Toggle repository explorer"><AppIcon name="chrome.branch" size={15} /> Repository</button>
         </div>
         <button type="button" className="clear-history" onClick={() => setWorkspaceDialog({ kind: 'clear-history' })}><AppIcon name="chrome.trash" size={15} /> Clear history</button>
-        <div className="sidebar-account"><div className="account-avatar">{user.email.slice(0, 2).toUpperCase()}</div><div><strong>{user.email}</strong><small>Private workspace</small></div><button className="account-menu-button" onClick={() => setSettingsOpen(true)} aria-label="Open settings"><AppIcon name="chrome.settings" size={15} /></button><button className="account-menu-button" onClick={() => void apiJson('/api/auth/logout', { method: 'POST' }).then(onLogout)} aria-label="Sign out"><AppIcon name="chrome.logout" size={15} /></button></div>
+        <div className="sidebar-account" ref={accountMenuRef}>
+          <button
+            type="button"
+            className="sidebar-account-trigger"
+            onClick={() => setAccountMenuOpen((open) => !open)}
+            aria-haspopup="menu"
+            aria-expanded={accountMenuOpen}
+            aria-label="User menu"
+            data-testid="button-user-menu"
+          >
+            <div className="account-avatar">{user.email.slice(0, 2).toUpperCase()}</div>
+            <div className="sidebar-account-meta">
+              <strong>{user.email}</strong>
+              <small>Private workspace</small>
+            </div>
+          </button>
+          <button className="account-menu-button" onClick={() => setSettingsOpen(true)} aria-label="Open settings"><AppIcon name="chrome.settings" size={15} /></button>
+          <button className="account-menu-button" onClick={() => void apiJson('/api/auth/logout', { method: 'POST' }).then(onLogout)} aria-label="Sign out"><AppIcon name="chrome.logout" size={15} /></button>
+          {accountMenuOpen && (
+            <div className="sidebar-account-menu" role="menu" aria-label="Account menu" data-testid="menu-user-account">
+              <Link
+                href="/settings/api-keys"
+                className="sidebar-account-menu-item"
+                role="menuitem"
+                data-testid="menuitem-user-api-keys"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setSidebarOpen(false);
+                }}
+              >
+                <AppIcon name="chrome.key" size={14} />
+                <span>AI keys</span>
+              </Link>
+              <button
+                type="button"
+                className="sidebar-account-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setSettingsOpen(true);
+                }}
+              >
+                <AppIcon name="chrome.settings" size={14} />
+                <span>Control Center</span>
+              </button>
+              <button
+                type="button"
+                className="sidebar-account-menu-item is-danger"
+                role="menuitem"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  void apiJson('/api/auth/logout', { method: 'POST' }).then(onLogout);
+                }}
+              >
+                <AppIcon name="chrome.logout" size={14} />
+                <span>Sign out</span>
+              </button>
+            </div>
+          )}
+        </div>
        </div>
     </aside>
     {sidebarOpen && <button className="drawer-overlay" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar" />}
@@ -1599,6 +1648,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                  <ErenMultiTurnThread
                    conversationId={erenConversationId}
                    projectId={projectId}
+                   authToken={getStoredSessionToken()}
                    activeSessionId={erenSessionId || null}
                    optimisticTurn={erenOptimisticPrompt}
                    onStatusChange={(nextStatus: any) => {
@@ -1624,11 +1674,13 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                      if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
                      setErenPreviewOpen(true);
                    }}
+                   onOpenApiKeys={() => setLocation('/settings/api-keys')}
                  />
                ) : (
                  <ErenPanel
                    sessionId={erenSessionId || null}
                    projectId={projectId}
+                   authToken={getStoredSessionToken()}
                    activeTask={erenTask || proposalRequest}
                    onStatusChange={(nextStatus) => setErenStatus(nextStatus)}
                    onChangedFiles={(files) => setErenChangedFiles(files)}
@@ -1648,6 +1700,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                      if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
                      setErenPreviewOpen(true);
                    }}
+                   onOpenApiKeys={() => setLocation('/settings/api-keys')}
                  />
                )
              )}
@@ -1837,7 +1890,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     <RepositoryPanel open={repositoryOpen} repository={repository} onRepositoryChange={(next) => { setRepository(next); if (!next) setContextPaths([]); }} contextPaths={contextPaths} onAddContext={(path) => setContextPaths((current) => current.includes(path) ? current : [...current, path])} onRemoveContext={(path) => setContextPaths((current) => current.filter((item) => item !== path))} onClose={() => setRepositoryOpen(false)} />
      {resourceOpen && <button className="drawer-overlay resource-overlay" onClick={() => setResourceOpen(false)} aria-label="Close resource status" />}
      <ResourceStatusPanel open={resourceOpen} onClose={() => setResourceOpen(false)} />
-       {settingsOpen && <><button className="drawer-overlay settings-overlay" onClick={() => setSettingsOpen(false)} aria-label="Close settings" /><ControlCenter projectId={projectId} onClose={() => setSettingsOpen(false)} onOpenFiles={() => { setSettingsOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} notify={notify} integrationDetail={(onBack) => <GitHubSettings embedded onBack={onBack} onClose={() => setSettingsOpen(false)} notify={notify} />} /></>}
+       {settingsOpen && <><button className="drawer-overlay settings-overlay" onClick={() => setSettingsOpen(false)} aria-label="Close settings" /><ControlCenter projectId={projectId} onClose={() => setSettingsOpen(false)} onOpenFiles={() => { setSettingsOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onOpenApiKeys={() => { setSettingsOpen(false); setLocation('/settings/api-keys'); }} notify={notify} integrationDetail={(onBack) => <GitHubSettings embedded onBack={onBack} onClose={() => setSettingsOpen(false)} notify={notify} />} /></>}
       <ExploreDialog open={exploreOpen} repository={repository} previewProposalId={previewProposalId} onClose={() => setExploreOpen(false)} onPreview={() => { setExploreOpen(false); setLocation(`/preview/${encodeURIComponent(previewProposalId)}`); }} onBrowseFiles={() => { setExploreOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onConnectRepository={() => { setExploreOpen(false); setRepositoryOpen(true); }} onOpenLibrary={() => { setExploreOpen(false); setLibraryOpen(true); }} />
       <PromptSkillsLibrary
         open={libraryOpen}
@@ -2151,13 +2204,6 @@ function friendlyAuthError(cause: unknown) {
   return 'We could not complete that sign-in. Please try again.';
 }
 function friendlyError(message: string) { const lower = message.toLowerCase(); if (lower.includes('rate') || lower.includes('limit')) return 'The provider is temporarily busy. Please wait a moment and try again.'; if (lower.includes('unavailable') || lower.includes('configured')) return 'This model is unavailable right now. Try another model from the selector.'; return 'We could not reach the provider. Check your connection and try again.'; }
-function isCodingRequest(text: string) {
-  const normalized = text.trim();
-  if (!normalized) return false;
-  if (/^(can|could|would|will|do|does|is|are|what|which|where|how|why|show|tell|explain|describe|inspect|understand|analy[sz]e|review|audit|read|see|list|find|locate)\b/i.test(normalized)
-    && !/\b(add|edit|fix|change|update|remove|delete|rename|refactor|implement|modify|replace|improve|debug|configure|set\s+up|setup)\b/i.test(normalized)) return false;
-  return /\b(create|add|build|edit|fix|change|update|remove|delete|rename|refactor|implement|modify|replace|improve|debug|configure|set up|setup)\b/i.test(normalized);
-}
 function PreviewPage() {
   const { proposalId = '' } = useParams<{ proposalId: string }>();
   const [, setLocation] = useLocation();
@@ -2169,7 +2215,7 @@ function RouteLoading() {
 function Router({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onLogout: () => void; theme: ThemeMode; onToggleTheme: () => void }) {
   const projectId = new URLSearchParams(window.location.search).get('projectId') ?? 'default';
   const [location] = useLocation();
-  return <ErrorBoundary resetKey={location}><Suspense fallback={<RouteLoading />}><Switch><Route path="/">{() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />}</Route><Route path="/files">{() => <FileExplorerPage user={user} projectId={projectId} />}</Route><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run">{() => <NarrativeRun />}</Route>{import.meta.env.DEV && <Route path="/dev/icons" component={DevIconsPage} />}<Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
+  return <ErrorBoundary resetKey={location}><Suspense fallback={<RouteLoading />}><Switch><Route path="/">{() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />}</Route><Route path="/files">{() => <FileExplorerPage user={user} projectId={projectId} />}</Route><Route path="/settings/api-keys">{() => <ApiKeysPage user={user} />}</Route><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run">{() => <NarrativeRun />}</Route>{import.meta.env.DEV && <Route path="/dev/icons" component={DevIconsPage} />}<Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
 }
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);

@@ -8,6 +8,7 @@ import {
   workspaceProjectsTable,
   usersTable,
 } from "@workspace/db";
+import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 import type { RufloJobRecord, RufloJobStore } from "./ruflo-jobs";
 
 export type WorkspaceRole = "owner" | "collaborator" | "viewer";
@@ -215,8 +216,24 @@ const RATE_LIMITS: Record<string, { max: number; windowMs: number }> = {
   file_read: { max: 240, windowMs: 60_000 },
   file_write: { max: 60, windowMs: 60_000 },
   secret: { max: 20, windowMs: 60_000 },
+  keys_read: { max: 120, windowMs: 60_000 },
+  keys_mutate: { max: 30, windowMs: 60_000 },
+  keys_test: { max: 20, windowMs: 60_000 },
   api: { max: 600, windowMs: 60_000 },
 };
+
+export function resetUserRateLimitsForTest(userId?: string): void {
+  if (!userId) {
+    rateBuckets.clear();
+    return;
+  }
+  const prefix = `${userId}:`;
+  for (const key of rateBuckets.keys()) {
+    if (key.startsWith(prefix)) {
+      rateBuckets.delete(key);
+    }
+  }
+}
 
 export function enforceUserRateLimit(userId: string, action: keyof typeof RATE_LIMITS): void {
   const now = Date.now();
@@ -326,6 +343,10 @@ function fromJobRow(row: typeof rufloJobsTable.$inferSelect): RufloJobRecord {
 function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(metadata).slice(0, 24).map(([key, value]) => [
     key,
-    /(secret|token|password|credential|authorization|cookie|private)/i.test(key) ? "[redacted]" : typeof value === "string" ? value.slice(0, 500) : value,
+    /(secret|token|password|credential|authorization|cookie|private|api[_-]?key|ciphertext|plaintext)/i.test(key)
+      ? "[redacted]"
+      : typeof value === "string"
+        ? redactSecrets(value).slice(0, 500)
+        : redactSecretsInObject(value),
   ]));
 }

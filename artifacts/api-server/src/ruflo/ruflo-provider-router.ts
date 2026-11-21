@@ -8,6 +8,12 @@ import type {
 } from "../ai/ai-provider";
 import { GroqProviderError } from "../ai/groq-provider";
 import { gatewayProviderIdForModel } from "../ai/openai-compatible-gateway-provider";
+import { KeyVaultDisabledError } from "../keys/key-vault-crypto";
+import {
+  PlatformKeysDisabledError,
+  UserKeysExhaustedError,
+} from "../keys/user-key-pool";
+import { redactSecrets } from "../lib/redact-secrets";
 import {
   RufloBudgetLimitError,
   RufloCostTracker,
@@ -231,6 +237,7 @@ export class RufloProviderGateway implements AiProvider {
     readonly tracker: RufloCostTracker,
     private readonly context: {
       sessionId: string;
+      ownerId?: string;
       taskId?: string;
       capability: RufloCapabilityClass;
       agentRole?: string;
@@ -336,6 +343,9 @@ export class RufloProviderGateway implements AiProvider {
         this.tracker.assertRetryAllowed(retries);
         const candidateRequest = {
           ...request,
+          ...(this.context.ownerId && !request.ownerId
+            ? { ownerId: this.context.ownerId }
+            : {}),
           model: candidate.model.id,
           // Ruflo owns model/provider fallback at this boundary. Keep each
           // provider invocation to one key attempt so a single provider's
@@ -434,6 +444,13 @@ export class RufloProviderGateway implements AiProvider {
             failure,
           });
           if (error instanceof RufloBudgetLimitError) throw error;
+          if (
+            error instanceof UserKeysExhaustedError ||
+            error instanceof PlatformKeysDisabledError ||
+            error instanceof KeyVaultDisabledError
+          ) {
+            throw error;
+          }
           if (streaming && isStreamingOutput(error)) throw error;
           if (classification === "context_limit" || classification === "authentication/configuration") break;
           if (attempt + 1 < maxAttempts) retries += 1;
@@ -518,7 +535,7 @@ function providerErrorMetadata(error: unknown): {
   if (!error || typeof error !== "object") return {};
   const value = error as Record<string, unknown>;
   const providerDetail = typeof value.providerDetail === "string"
-    ? value.providerDetail.slice(0, 240)
+    ? redactSecrets(value.providerDetail).slice(0, 240)
     : undefined;
   return {
     errorCode: typeof value.code === "string" ? value.code : undefined,

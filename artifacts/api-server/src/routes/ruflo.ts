@@ -1,9 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { logger } from "../lib/logger";
+import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 import { requireAuthenticatedUser } from "../middlewares/auth-middleware";
 import { providerManager } from "../ai/provider-manager";
-import { geminiKeyManager } from "../ai/gemini-key-manager";
+import { KeyVaultDisabledError } from "../keys/key-vault-crypto";
+import {
+  PlatformKeysDisabledError,
+  resolveKeySource,
+  UserKeysExhaustedError,
+} from "../keys/user-key-pool";
 import { classifyCodingIntent } from "../ai/coding-intent";
 import { createInformationalRufloPlanner, createRufloToolExecutor, DEFAULT_RUFLO_LIMITS, getRufloInspectionScope, runRufloSession, type RufloEvent, type RufloSession } from "../ruflo/ruflo-runtime";
 import { rufloSessionStore } from "../ruflo/database-session-store";
@@ -523,7 +529,18 @@ router.post("/ruflo/swarms/:swarmId/cancel", async (req, res) => {
   }
 });
 
-router.get("/ruflo/providers", (_req, res) => {
+router.get("/ruflo/providers", async (req, res) => {
+  const emptyStatus = {
+    configured: 0,
+    available: 0,
+    configuredKeyCount: 0,
+    loadedKeyCount: 0,
+    usableKeyCount: 0,
+    keys: [],
+  };
+  const geminiPool = await resolveKeySource(req.authUser?.id, "gemini").catch(
+    () => null,
+  );
   res.json({
     providers: rufloModelRouter.discover().map((availability) => ({
       provider: availability.provider,
@@ -539,7 +556,7 @@ router.get("/ruflo/providers", (_req, res) => {
         costTier: model.costTier,
       })),
     })),
-    geminiKeyPool: geminiKeyManager.getStatus(),
+    geminiKeyPool: geminiPool ? geminiPool.getStatus() : emptyStatus,
     unsupportedProviders: ["openai", "anthropic", "cohere", "ollama"],
   });
 });
@@ -757,10 +774,14 @@ router.post("/ruflo/sessions", async (req, res) => {
     let providerStage: RufloOperationStage = "planning";
     const provider = new RufloProviderGateway(routing, costTracker, {
       sessionId: stored.id,
+      ownerId: userId,
       capability: routing.capability,
       operationStage: () => providerStage,
       onAttempt: (attempt) => {
         if (!attempt.fallbackUsed && !attempt.classification) return;
+        const safeFailure = attempt.failure
+          ? redactSecretsInObject(attempt.failure)
+          : undefined;
         logger.info({
           sessionId: stored.id,
           provider: attempt.provider,
@@ -779,14 +800,14 @@ router.post("/ruflo/sessions", async (req, res) => {
             capability: attempt.capability,
             fallbackUsed: attempt.fallbackUsed,
             classification: attempt.classification,
-          failure: attempt.failure,
+            failure: safeFailure,
           },
         );
-        if (attempt.failure) {
+        if (safeFailure) {
           void rufloSessionStore.createActivity(userId, {
             sessionId: stored.id,
             kind: "provider_attempt",
-            message: `${attempt.failure.stage ?? "provider"}: ${attempt.failure.classification}${attempt.failure.httpStatus ? ` (HTTP ${attempt.failure.httpStatus})` : ""}${attempt.failure.providerDetail ? ` — ${attempt.failure.providerDetail}` : ""}`,
+            message: redactSecrets(`${safeFailure.stage ?? "provider"}: ${safeFailure.classification}${safeFailure.httpStatus ? ` (HTTP ${safeFailure.httpStatus})` : ""}${safeFailure.providerDetail ? ` — ${safeFailure.providerDetail}` : ""}`),
           }).catch(() => undefined);
         }
       },
@@ -2625,7 +2646,7 @@ function parseRepository(value: unknown): RepositoryRef | undefined {
 }
 
 function publicError(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error && error.message) return redactSecrets(error.message);
   return "Ruflo could not start this session.";
 }
 
@@ -2664,25 +2685,40 @@ function sendRufloSwarmError(
         : error.code === "context_conflict" || error.code === "lease_taken" || error.code === "topology"
           ? 409
           : error.code === "configuration" ? 503 : 400;
-    res.status(status).json({ error: error.message, code: error.code });
+    res.status(status).json({ error: redactSecrets(error.message), code: error.code });
     return;
   }
   res.status(400).json({ error: publicError(error), code: "swarm_request_failed" });
 }
 
 function proposalError(error: unknown): { code: string; message: string } {
+  if (error instanceof UserKeysExhaustedError) {
+    return {
+      code: error.code,
+      message: redactSecrets(error.message),
+    };
+  }
+  if (
+    error instanceof PlatformKeysDisabledError ||
+    error instanceof KeyVaultDisabledError
+  ) {
+    return {
+      code: error.code,
+      message: redactSecrets(error.message),
+    };
+  }
   if (error instanceof RufloProviderGatewayError) {
     return {
       code: "provider_gateway_failure",
-      message: error.message,
+      message: redactSecrets(error.message),
     };
   }
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string" && error instanceof Error) {
-    return { code: error.code, message: error.message };
+    return { code: error.code, message: redactSecrets(error.message) };
   }
   return {
     code: "proposal_failure",
-    message: error instanceof Error ? error.message : "The Ruflo proposal could not be generated.",
+    message: error instanceof Error ? redactSecrets(error.message) : "The Ruflo proposal could not be generated.",
   };
 }
 

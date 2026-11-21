@@ -16,6 +16,8 @@ tags:
     description: Bounded, approval-gated agent runtime
   - name: ruflo
     description: Bounded Ruflo workflow and protected Git operations
+  - name: keys
+    description: Encrypted per-user AI provider API key vault
 paths:
   /healthz:
     get:
@@ -924,6 +926,221 @@ paths:
           description: Authenticated user required
         "404":
           description: Secret not found
+  /keys:
+    get:
+      operationId: getApiKeysVault
+      tags: [keys]
+      summary: Get API keys vault state, stored masked keys, rotation settings, and limits
+      description: Always returns a well-formed envelope including vault status (enabled, reason, storage, devKey), keys array, settings, and limits. Plaintext keys and ciphertexts are never returned.
+      responses:
+        "200":
+          description: Vault enabled and loaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeysVaultResponse"
+        "401":
+          description: Authentication required
+        "503":
+          description: Vault disabled or database unavailable (well-formed vault contract body)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeysVaultResponse"
+    post:
+      operationId: addApiKeys
+      tags: [keys]
+      summary: Validate and store one or more provider API keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddApiKeysInput"
+      responses:
+        "200":
+          description: Validation finished with no new keys added
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkAddApiKeysResponse"
+        "201":
+          description: One or more keys validated and stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkAddApiKeysResponse"
+        "400":
+          description: Invalid payload
+        "401":
+          description: Authentication required
+        "503":
+          description: Vault disabled or database unavailable
+    delete:
+      operationId: deleteAllApiKeys
+      tags: [keys]
+      summary: Permanently delete all stored API keys for the current user
+      responses:
+        "200":
+          description: All keys removed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyDeleteAllResult"
+        "401":
+          description: Authentication required
+        "503":
+          description: Vault disabled or database unavailable
+  /keys/settings:
+    get:
+      operationId: getApiKeySettings
+      tags: [keys]
+      summary: Get rotation strategy and fallback policy
+      responses:
+        "200":
+          description: Rotation settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeySettingsResponse"
+        "401":
+          description: Authentication required
+        "503":
+          description: Vault disabled or database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeySettingsResponse"
+    put:
+      operationId: updateApiKeySettings
+      tags: [keys]
+      summary: Update rotation strategy or fallback policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateApiKeySettingsInput"
+      responses:
+        "200":
+          description: Updated rotation settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeySettingsResponse"
+        "400":
+          description: Invalid settings payload
+        "401":
+          description: Authentication required
+        "503":
+          description: Vault disabled or database unavailable
+  /keys/activity:
+    get:
+      operationId: listApiKeyActivity
+      tags: [keys]
+      summary: List recent key lifecycle events (up to 200 stored, 50 default)
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: number
+            minimum: 1
+            maximum: 200
+      responses:
+        "200":
+          description: Recent key lifecycle events
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyActivityResponse"
+        "401":
+          description: Authentication required
+        "503":
+          description: Vault disabled or database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyActivityResponse"
+  /keys/{id}:
+    patch:
+      operationId: updateApiKey
+      tags: [keys]
+      summary: Rename or enable/disable an owned API key
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchApiKeyInput"
+      responses:
+        "200":
+          description: Updated key metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyUpdateResult"
+        "400":
+          description: Invalid update payload
+        "401":
+          description: Authentication required
+        "404":
+          description: Key not found
+        "503":
+          description: Vault disabled or database unavailable
+    delete:
+      operationId: deleteApiKey
+      tags: [keys]
+      summary: Permanently delete one owned API key
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Key permanently deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyDeleteResult"
+        "401":
+          description: Authentication required
+        "404":
+          description: Key not found
+        "503":
+          description: Vault disabled or database unavailable
+  /keys/{id}/test:
+    post:
+      operationId: testApiKey
+      tags: [keys]
+      summary: Validate an owned API key live against the provider API
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Validation result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyTestResult"
+        "401":
+          description: Authentication required
+        "404":
+          description: Key not found
+        "503":
+          description: Vault disabled or database unavailable
 components:
   schemas:
     HealthStatus:
@@ -2042,4 +2259,216 @@ components:
         createdAt: { type: string }
         lastUsedAt: { type: [string, "null"] }
       required: [id, name, maskedValue, createdAt, lastUsedAt]
+    KeyVaultProvider:
+      type: string
+      enum: [gemini, groq]
+    KeyVaultStoredStatus:
+      type: string
+      enum: [unchecked, healthy, invalid, disabled]
+    KeyVaultSelectionStrategy:
+      type: string
+      enum: [round_robin, priority_failover, least_used]
+    KeyVaultFallbackPolicy:
+      type: string
+      enum: [strict_user_only, platform_when_empty]
+    KeyVaultStorageMode:
+      type: string
+      enum: [persistent, temporary]
+    KeyVaultStatusInfo:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        reason: { type: [string, "null"] }
+        storage: { $ref: "#/components/schemas/KeyVaultStorageMode" }
+        devKey: { type: boolean }
+      required: [enabled, reason, storage, devKey]
+    KeyVaultLimits:
+      type: object
+      properties:
+        maxKeysPerOwner: { type: number }
+        maxBatchSize: { type: number }
+        activityRetention: { type: number }
+      required: [maxKeysPerOwner, maxBatchSize, activityRetention]
+    KeyVaultCooldownEntry:
+      type: object
+      properties:
+        until: { type: number }
+        count: { type: number }
+      required: [until, count]
+    KeyVaultDailyUsage:
+      type: object
+      properties:
+        date: { type: string }
+        requests: { type: number }
+        tokens: { type: number }
+        errors: { type: number }
+      required: [date, requests, tokens, errors]
+    PublicVaultKey:
+      type: object
+      properties:
+        id: { type: string }
+        provider: { $ref: "#/components/schemas/KeyVaultProvider" }
+        label: { type: string }
+        last4: { type: string }
+        status: { $ref: "#/components/schemas/KeyVaultStoredStatus" }
+        statusReason: { type: [string, "null"] }
+        cooldowns:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/KeyVaultCooldownEntry"
+        position: { type: number }
+        createdAt: { type: string }
+        lastValidatedAt: { type: [string, "null"] }
+        lastUsedAt: { type: [string, "null"] }
+        dailyUsage: { $ref: "#/components/schemas/KeyVaultDailyUsage" }
+      required:
+        - id
+        - provider
+        - label
+        - last4
+        - status
+        - statusReason
+        - cooldowns
+        - position
+        - createdAt
+        - lastValidatedAt
+        - lastUsedAt
+        - dailyUsage
+    VaultKeySettings:
+      type: object
+      properties:
+        strategy: { $ref: "#/components/schemas/KeyVaultSelectionStrategy" }
+        fallbackPolicy: { $ref: "#/components/schemas/KeyVaultFallbackPolicy" }
+        allowPlatformKeys: { type: boolean }
+      required: [strategy, fallbackPolicy, allowPlatformKeys]
+    VaultKeyEventItem:
+      type: object
+      properties:
+        id: { type: string }
+        keyId: { type: [string, "null"] }
+        provider: { $ref: "#/components/schemas/KeyVaultProvider" }
+        eventType: { type: string }
+        fingerprint: { type: string }
+        details: { type: [string, "null"] }
+        createdAt: { type: string }
+      required: [id, keyId, provider, eventType, fingerprint, details, createdAt]
+    ApiKeysVaultResponse:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        keys:
+          type: array
+          items: { $ref: "#/components/schemas/PublicVaultKey" }
+        settings: { $ref: "#/components/schemas/VaultKeySettings" }
+        limits: { $ref: "#/components/schemas/KeyVaultLimits" }
+        error: { type: string }
+        code: { type: string }
+      required: [vault, keys, settings, limits]
+    ApiKeySettingsResponse:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        settings: { $ref: "#/components/schemas/VaultKeySettings" }
+        limits: { $ref: "#/components/schemas/KeyVaultLimits" }
+        error: { type: string }
+        code: { type: string }
+      required: [vault, settings, limits]
+    ApiKeyActivityResponse:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/VaultKeyEventItem" }
+        limits: { $ref: "#/components/schemas/KeyVaultLimits" }
+        error: { type: string }
+        code: { type: string }
+      required: [vault, events, limits]
+    AddApiKeysInput:
+      type: object
+      properties:
+        provider: { $ref: "#/components/schemas/KeyVaultProvider" }
+        keys:
+          oneOf:
+            - type: string
+              minLength: 1
+              maxLength: 50000
+            - type: array
+              minItems: 1
+              maxItems: 100
+              items:
+                type: string
+                maxLength: 500
+        label: { type: string, minLength: 1, maxLength: 80 }
+      required: [provider, keys]
+    BulkAddOutcomeStatus:
+      type: string
+      enum: [added, invalid, duplicate, valid-but-rate-limited, network-error]
+    BulkAddLineOutcome:
+      type: object
+      properties:
+        line: { type: number }
+        provider: { $ref: "#/components/schemas/KeyVaultProvider" }
+        status: { $ref: "#/components/schemas/BulkAddOutcomeStatus" }
+        last4: { type: string }
+        reason: { type: string }
+        key: { $ref: "#/components/schemas/PublicVaultKey" }
+      required: [line, provider, status]
+    BulkAddSummary:
+      type: object
+      properties:
+        added: { type: number }
+        invalid: { type: number }
+        duplicate: { type: number }
+        validButRateLimited: { type: number }
+        networkError: { type: number }
+      required: [added, invalid, duplicate, validButRateLimited, networkError]
+    BulkAddApiKeysResponse:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        results:
+          type: array
+          items: { $ref: "#/components/schemas/BulkAddLineOutcome" }
+        summary: { $ref: "#/components/schemas/BulkAddSummary" }
+      required: [vault, results, summary]
+    UpdateApiKeySettingsInput:
+      type: object
+      properties:
+        strategy: { $ref: "#/components/schemas/KeyVaultSelectionStrategy" }
+        fallbackPolicy: { $ref: "#/components/schemas/KeyVaultFallbackPolicy" }
+    PatchApiKeyInput:
+      type: object
+      properties:
+        label: { type: string, minLength: 1, maxLength: 80 }
+        enabled: { type: boolean }
+    ApiKeyUpdateResult:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        key: { $ref: "#/components/schemas/PublicVaultKey" }
+      required: [vault, key]
+    ApiKeyTestResult:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        status: { type: string, enum: [healthy, invalid, valid-but-rate-limited, network-error] }
+        reason: { type: string }
+        key: { $ref: "#/components/schemas/PublicVaultKey" }
+      required: [vault, status, key]
+    ApiKeyDeleteResult:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        deleted: { type: boolean }
+        id: { type: string }
+      required: [vault, deleted, id]
+    ApiKeyDeleteAllResult:
+      type: object
+      properties:
+        vault: { $ref: "#/components/schemas/KeyVaultStatusInfo" }
+        deleted: { type: boolean }
+        deletedCount: { type: number }
+      required: [vault, deleted, deletedCount]
+
 

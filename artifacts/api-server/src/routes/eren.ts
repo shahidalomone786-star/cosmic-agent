@@ -46,6 +46,7 @@ import {
 } from "../ruflo/phase13-governance";
 import { getFreeCodingModel } from "@workspace/api-zod";
 import { EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
+import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 
 const router: IRouter = Router();
 
@@ -365,7 +366,7 @@ router.post("/eren/sessions", async (req, res) => {
     }
     const message =
       error instanceof Error ? error.message : "Failed to start Eren session.";
-    res.status(400).json({ error: message });
+    res.status(400).json({ error: redactSecrets(message) });
   }
 });
 
@@ -377,7 +378,7 @@ router.get("/eren/sessions", async (req, res) => {
   const projectId =
     typeof req.query.projectId === "string" ? req.query.projectId : undefined;
   const sessions = await listErenSessions(userId, projectId);
-  res.json({ sessions });
+  res.json(redactSecretsInObject({ sessions }));
 });
 
 // GET /api/eren/sessions/:sessionId -> get session & trace (works after refresh or restart)
@@ -390,14 +391,16 @@ router.get("/eren/sessions/:sessionId", async (req, res) => {
     res.status(404).json({ error: "Eren session not found." });
     return;
   }
-  res.json({
-    session,
-    trace: session.events,
-    events: session.events,
-    narrationLog: session.narrationLog,
-    changedFiles: session.changedFiles,
-    usage: session.usage,
-  });
+  res.json(
+    redactSecretsInObject({
+      session,
+      trace: session.events,
+      events: session.events,
+      narrationLog: session.narrationLog,
+      changedFiles: session.changedFiles,
+      usage: session.usage,
+    }),
+  );
 });
 
 // GET /api/eren/sessions/:sessionId/trace -> trace endpoint working after refresh or restart
@@ -410,35 +413,37 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
     res.status(404).json({ error: "Eren session not found." });
     return;
   }
-  res.json({
-    sessionId: session.id,
-    projectId: session.projectId,
-    task: session.task,
-    conversationId: session.conversationId,
-    turnOrder: session.turnOrder,
-    status: session.status,
-    model: session.model,
-    requestedModel: session.requestedModel ?? session.model,
-    effectiveModel: session.effectiveModel ?? session.model,
-    modelNotices: session.modelNotices ?? [],
-    turn: session.turn,
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
-    completedAt: session.completedAt,
-    pausedAt: session.pausedAt,
-    pauseReason: session.pauseReason,
-    pendingQuestion: session.pendingQuestion,
-    plan: session.plan,
-    undoAvailable: session.canUndo,
-    usage: session.usage,
-    narrationLog: session.narrationLog,
-    summary: session.summary,
-    changedFiles: session.changedFiles,
-    trace: session.events,
-    events: session.events,
-    error: session.error,
-    errorCode: session.errorCode,
-  });
+  res.json(
+    redactSecretsInObject({
+      sessionId: session.id,
+      projectId: session.projectId,
+      task: session.task,
+      conversationId: session.conversationId,
+      turnOrder: session.turnOrder,
+      status: session.status,
+      model: session.model,
+      requestedModel: session.requestedModel ?? session.model,
+      effectiveModel: session.effectiveModel ?? session.model,
+      modelNotices: session.modelNotices ?? [],
+      turn: session.turn,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      completedAt: session.completedAt,
+      pausedAt: session.pausedAt,
+      pauseReason: session.pauseReason,
+      pendingQuestion: session.pendingQuestion,
+      plan: session.plan,
+      undoAvailable: session.canUndo,
+      usage: session.usage,
+      narrationLog: session.narrationLog,
+      summary: session.summary,
+      changedFiles: session.changedFiles,
+      trace: session.events,
+      events: session.events,
+      error: session.error,
+      errorCode: session.errorCode,
+    }),
+  );
 });
 
 // GET /api/eren/conversations/:conversationId -> return all turns in conversation
@@ -475,11 +480,13 @@ router.get("/eren/conversations/:conversationId", async (req, res) => {
       },
     }));
 
-  res.json({
-    conversationId,
-    turns,
-    runs: turns,
-  });
+  res.json(
+    redactSecretsInObject({
+      conversationId,
+      turns,
+      runs: turns,
+    }),
+  );
 });
 
 // POST /api/eren/sessions/:sessionId/resume -> resume a paused run
@@ -566,8 +573,9 @@ router.get("/eren/sessions/:sessionId/events", async (req, res) => {
     lastEventId,
     (erenEvent) => {
       if (res.writableEnded || clientClosed) return;
+      const safeEvent = redactSecretsInObject(erenEvent);
       res.write(
-        `id: ${erenEvent.sequence}\nevent: ${erenEvent.type}\ndata: ${JSON.stringify(erenEvent)}\n\n`,
+        `id: ${safeEvent.sequence}\nevent: ${safeEvent.type}\ndata: ${JSON.stringify(safeEvent)}\n\n`,
       );
     },
   );
@@ -592,8 +600,9 @@ router.get("/eren/sessions/:sessionId/events", async (req, res) => {
 
   for (const ev of sub.replay) {
     if (res.writableEnded || clientClosed) break;
+    const safeEvent = redactSecretsInObject(ev);
     res.write(
-      `id: ${ev.sequence}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`,
+      `id: ${safeEvent.sequence}\nevent: ${safeEvent.type}\ndata: ${JSON.stringify(safeEvent)}\n\n`,
     );
   }
 

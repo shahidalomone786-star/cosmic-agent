@@ -82,3 +82,19 @@ export async function destroySession(sessionId: string | undefined): Promise<voi
 export async function purgeExpiredSessions(): Promise<void> {
   await db.delete(sessionsTable).where(lt(sessionsTable.expiresAt, new Date()));
 }
+
+export async function deleteUserAccount(userId: string): Promise<boolean> {
+  if (!userId) return false;
+  const existingSessions = await db
+    .select({ id: sessionsTable.id })
+    .from(sessionsTable)
+    .where(eq(sessionsTable.userId, userId));
+  for (const s of existingSessions) {
+    revokedAuthSessionIds.add(s.id);
+  }
+  const deleted = await db
+    .delete(usersTable)
+    .where(eq(usersTable.id, userId))
+    .returning({ id: usersTable.id });
+  return deleted.length > 0;
+}

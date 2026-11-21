@@ -11,8 +11,11 @@ import {
   dedupeErenStoredTurns,
   resolveErenTurnSessionId,
   normalizeErenEvent,
+  hasTruncatedErenEventFields,
+  parseErenSseFrames,
   formatErenDuration,
   formatErenTokens,
+  buildErenAuthHeaders,
 } from '../test-dist/eren-panel.mjs';
 
 const sampleCompletedTrace = {
@@ -650,6 +653,538 @@ test('EREN 7B: renders crisp UI action rows for all 11 7B tools and interactive 
   assert.match(html, /data-testid="input-eren-question-answer"/);
   assert.match(html, /data-testid="button-eren-question-submit"/);
 });
+
+test('EREN 8C: paused state links to /settings/api-keys and Worked details list used personal key labels without secrets', () => {
+  const pausedWithReason = {
+    sessionId: 'eren-8c-paused',
+    projectId: 'default',
+    task: 'Build feature',
+    status: 'paused',
+    createdAt: '2026-11-20T10:00:00.000Z',
+    pauseReason: 'all your keys are cooling down or invalid',
+    narration: [],
+    changedFiles: [],
+    usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120, durationMs: 2000, turnCount: 1, toolCallCount: 0 },
+    undoAvailable: false,
+    events: [],
+  };
+
+  const pausedHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: pausedWithReason,
+      onResume: () => undefined,
+      onOpenApiKeys: () => undefined,
+    }),
+  );
+  assert.match(pausedHtml, /data-testid="link-eren-add-keys"/);
+  assert.match(pausedHtml, /href="\/settings\/api-keys"/);
+  assert.match(pausedHtml, /Add your own keys/);
+  assert.match(pausedHtml, /all your keys are cooling down or invalid/);
+
+  const multiKeyTrace = {
+    ...sampleCompletedTrace,
+    sessionId: 'eren-8c-keys',
+    events: [
+      ...sampleCompletedTrace.events,
+      { id: 90, sessionId: 'eren-8c-keys', type: 'usage_recorded', keyId: 'k1', keyLabel: 'Primary', timestamp: '2026-11-20T10:00:08Z' },
+      { id: 91, sessionId: 'eren-8c-keys', type: 'usage_recorded', keyId: 'k2', keyLabel: 'Backup', timestamp: '2026-11-20T10:00:09Z' },
+      { id: 92, sessionId: 'eren-8c-keys', type: 'usage_recorded', keyId: 'k1', keyLabel: 'Primary', timestamp: '2026-11-20T10:00:10Z' },
+      { id: 93, sessionId: 'eren-8c-keys', type: 'usage_recorded', keyId: 'k3', keyLabel: 'Work', timestamp: '2026-11-20T10:00:11Z' },
+    ],
+  };
+
+  const workedHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: multiKeyTrace,
+    }),
+  );
+  assert.match(workedHtml, /data-testid="text-eren-used-keys"/);
+  assert.match(workedHtml, /Used 3 of your keys \(<!-- -->Primary, Backup, Work<!-- -->\)|Used 3 of your keys \(Primary, Backup, Work\)/);
+  assert.doesNotMatch(workedHtml, /AIza/);
+});
+
+test('EREN TRACE FIX: parseErenSseFrames handles LF/CRLF, chunk boundaries, multi-line data, wrapped payloads, and EOF flush', () => {
+  const chunk1 = [
+    ': keepalive',
+    'id: 1',
+    'event: tool_started',
+    'data: {"sessionId":"s1","tool":"read_file",',
+    'data: "input":{"path":"style.css"}}',
+    '',
+    'id: 2\r',
+    'event: terminal_output\r',
+    'data: {"erenEvent":{"sessionId":"s1","type":"terminal_output","tool":"run_command","output":{"chunk":"PASS"}}}',
+  ].join('\n');
+
+  const first = parseErenSseFrames(chunk1, '', false);
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].type, 'tool_started');
+  assert.equal(first.events[0].seq, 1);
+  assert.equal(first.events[0].input.path, 'style.css');
+
+  // Second frame arrives split across chunks and closes at EOF without trailing blank line
+  const second = parseErenSseFrames('', first.remainder, true);
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].type, 'terminal_output');
+  assert.equal(second.events[0].seq, 2);
+  assert.equal(second.events[0].output.chunk, 'PASS');
+});
+
+test('EREN TRACE FIX: strips depth-truncated SSE placeholders and flags truncated events for fast trace hydration', () => {
+  const truncatedRaw = {
+    id: '4',
+    seq: 4,
+    sessionId: 's-trunc',
+    type: 'tool_started',
+    tool: 'edit_file',
+    toolCallId: 'tc-edit',
+    input: { path: '[truncated]', old_string: '[truncated]' },
+    timestamp: '2026-11-20T12:00:00Z',
+  };
+  assert.equal(hasTruncatedErenEventFields(truncatedRaw), true);
+  const normalized = normalizeErenEvent(truncatedRaw, 's-trunc');
+  assert.equal(normalized.filePath, undefined);
+  assert.equal(normalized.toolArgs?.path, undefined);
+
+  const cleanRaw = {
+    id: '5',
+    seq: 5,
+    sessionId: 's-trunc',
+    type: 'tool_started',
+    tool: 'edit_file',
+    toolCallId: 'tc-edit',
+    input: { path: 'style.css' },
+    timestamp: '2026-11-20T12:00:01Z',
+  };
+  assert.equal(hasTruncatedErenEventFields(cleanRaw), false);
+  assert.equal(normalizeErenEvent(cleanRaw, 's-trunc').filePath, 'style.css');
+});
+
+test('EREN TRACE FIX: live running trace auto-expands ActionGroup, keeps active tool status across file_changed/terminal_output, strips boilerplate messages, and collapses on completion', () => {
+  const liveTrace = {
+    sessionId: 'eren-live-trace-fix',
+    projectId: 'default',
+    task: 'Edit style.css and run checks',
+    status: 'running',
+    createdAt: '2026-11-20T12:00:00.000Z',
+    narration: [],
+    changedFiles: [],
+    usage: { inputTokens: 200, outputTokens: 40, totalTokens: 240, durationMs: 1200, turnCount: 1, toolCallCount: 2 },
+    undoAvailable: false,
+    events: [
+      {
+        id: '1',
+        seq: 1,
+        sessionId: 'eren-live-trace-fix',
+        type: 'tool_started',
+        tool: 'read_file',
+        toolCallId: 'tc-read',
+        input: { path: 'style.css', start_line: 1, end_line: 10 },
+        message: 'Running read_file',
+        timestamp: '2026-11-20T12:00:01.000Z',
+      },
+      {
+        id: '2',
+        seq: 2,
+        sessionId: 'eren-live-trace-fix',
+        type: 'tool_completed',
+        tool: 'read_file',
+        toolCallId: 'tc-read',
+        input: { path: 'style.css', start_line: 1, end_line: 10 },
+        output: { ok: true, durationMs: 120, start_line: 1, end_line: 10, content: 'body { color: #fff; }' },
+        message: 'read_file completed.',
+        timestamp: '2026-11-20T12:00:01.120Z',
+      },
+      {
+        id: '3',
+        seq: 3,
+        sessionId: 'eren-live-trace-fix',
+        type: 'tool_started',
+        tool: 'edit_file',
+        toolCallId: 'tc-edit',
+        input: { path: 'style.css' },
+        message: 'Running edit_file',
+        timestamp: '2026-11-20T12:00:02.000Z',
+      },
+      {
+        id: '4',
+        seq: 4,
+        sessionId: 'eren-live-trace-fix',
+        type: 'file_changed',
+        toolCallId: 'tc-edit',
+        filePath: 'style.css',
+        operation: 'updated',
+        addedLines: 3,
+        removedLines: 1,
+        timestamp: '2026-11-20T12:00:02.200Z',
+      },
+    ],
+  };
+
+  const liveHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: liveTrace,
+      onStop: () => undefined,
+      onOpenFile: () => undefined,
+    }),
+  );
+
+  // ActionGroup auto-opens while running so live ToolCallView rows are immediately visible
+  assert.match(liveHtml, /<details class="narrative-actions" data-testid="[^"]+" open="">/);
+  // Boilerplate "read_file completed." stripped so rich line range summary renders
+  assert.match(liveHtml, /Read style\.css \(lines 1-10\)/);
+  assert.doesNotMatch(liveHtml, /read_file completed\./);
+  // Active running tool row uses present-continuous phrasing + Running status
+  assert.match(liveHtml, /Editing style\.css/);
+  assert.match(liveHtml, /data-testid="agent-tool-call-running"/);
+  // Running status row keeps "Editing style.css…" instead of reverting to generic "Working on workspace files…"
+  assert.match(liveHtml, /data-testid="status-eren-running"[\s\S]*Editing style\.css…/);
+
+  // Once the run completes, the ActionGroup defaults back to collapsed
+  const completedTrace = {
+    ...liveTrace,
+    status: 'completed',
+    events: [
+      ...liveTrace.events,
+      {
+        id: '5',
+        seq: 5,
+        sessionId: 'eren-live-trace-fix',
+        type: 'tool_completed',
+        tool: 'edit_file',
+        toolCallId: 'tc-edit',
+        input: { path: 'style.css' },
+        output: { ok: true, durationMs: 280 },
+        timestamp: '2026-11-20T12:00:02.280Z',
+      },
+    ],
+  };
+  const completedHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: completedTrace,
+      onOpenFile: () => undefined,
+    }),
+  );
+  assert.match(completedHtml, /<details class="narrative-actions" data-testid="[^"]+">/);
+  assert.doesNotMatch(completedHtml, /<details class="narrative-actions" data-testid="[^"]+" open="">/);
+  assert.match(completedHtml, /Edited style\.css \+3 -1/);
+});
+
+test('EREN BRANDING: renders theme-aware custom logo, continuous loading.json, and active-only wave.json over running tool icons', () => {
+  const liveTrace = {
+    sessionId: 'eren-brand-live',
+    projectId: 'default',
+    task: 'Edit style.css',
+    status: 'running',
+    createdAt: '2026-11-20T12:00:00.000Z',
+    narration: [],
+    changedFiles: [],
+    usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120, durationMs: 800, turnCount: 1, toolCallCount: 2 },
+    undoAvailable: false,
+    events: [
+      {
+        id: '1',
+        seq: 1,
+        sessionId: 'eren-brand-live',
+        type: 'tool_started',
+        tool: 'read_file',
+        toolCallId: 'tc-done',
+        input: { path: 'style.css' },
+        timestamp: '2026-11-20T12:00:01.000Z',
+      },
+      {
+        id: '2',
+        seq: 2,
+        sessionId: 'eren-brand-live',
+        type: 'tool_completed',
+        tool: 'read_file',
+        toolCallId: 'tc-done',
+        input: { path: 'style.css' },
+        output: { ok: true, durationMs: 90 },
+        timestamp: '2026-11-20T12:00:01.090Z',
+      },
+      {
+        id: '3',
+        seq: 3,
+        sessionId: 'eren-brand-live',
+        type: 'tool_started',
+        tool: 'edit_file',
+        toolCallId: 'tc-active',
+        input: { path: 'style.css' },
+        timestamp: '2026-11-20T12:00:02.000Z',
+      },
+    ],
+  };
+
+  const liveHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: liveTrace,
+      onStop: () => undefined,
+    }),
+  );
+
+  // 1. Custom logo renders in running status row (defaults to dark theme in Node SSR)
+  assert.match(liveHtml, /data-testid="img-eren-status-logo"/);
+  assert.match(liveHtml, /src="\/assets\/eren\/logo-dark\.png"/);
+
+  // 2. loading.json renders inside status-eren-running with its 3 colored ring strokes
+  assert.match(liveHtml, /data-testid="eren-loading-animation"/);
+  assert.match(liveHtml, /class="eren-loading-lottie"/);
+  assert.match(liveHtml, /#f203d0|#f9a806|#00a8f2/i);
+
+  // 3. wave.json renders ONLY for the active running tool icon (1 in ActionGroup summary + 1 in ToolCallView row = 2), NOT for the completed read_file tool
+  const waveMatches = [...liveHtml.matchAll(/data-testid="eren-tool-wave-animation"/g)];
+  assert.equal(waveMatches.length, 2, 'Expected wave.json exclusively on the 1 active tool icon (summary + row)');
+  assert.match(liveHtml, /<linearGradient/);
+
+  // 4. Once all tools complete and session finishes, logo, loading.json, and wave.json all unmount
+  const completedTrace = {
+    ...liveTrace,
+    status: 'completed',
+    events: [
+      ...liveTrace.events,
+      {
+        id: '4',
+        seq: 4,
+        sessionId: 'eren-brand-live',
+        type: 'tool_completed',
+        tool: 'edit_file',
+        toolCallId: 'tc-active',
+        input: { path: 'style.css' },
+        output: { ok: true, durationMs: 210 },
+        timestamp: '2026-11-20T12:00:02.210Z',
+      },
+    ],
+  };
+
+  const completedHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: completedTrace,
+    }),
+  );
+  assert.doesNotMatch(completedHtml, /data-testid="img-eren-status-logo"/);
+  assert.doesNotMatch(completedHtml, /data-testid="eren-loading-animation"/);
+  assert.doesNotMatch(completedHtml, /data-testid="eren-tool-wave-animation"/);
+});
+
+test('EREN AUTH HEADERS: attaches x-cosmic-session and Bearer headers from prop or localStorage for iframe trace/SSE auth', () => {
+  const explicit = buildErenAuthHeaders('sess-prop-token', { Accept: 'text/event-stream' });
+  assert.equal(explicit['x-cosmic-session'], 'sess-prop-token');
+  assert.equal(explicit.Authorization, 'Bearer sess-prop-token');
+  assert.equal(explicit.Accept, 'text/event-stream');
+
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.window = {
+      localStorage: {
+        getItem: (key) => (key === 'cosmic_session_token' ? 'sess-storage-token' : null),
+      },
+    };
+    const fromStorage = buildErenAuthHeaders(undefined, { 'Last-Event-ID': '4' });
+    assert.equal(fromStorage['x-cosmic-session'], 'sess-storage-token');
+    assert.equal(fromStorage.Authorization, 'Bearer sess-storage-token');
+    assert.equal(fromStorage['Last-Event-ID'], '4');
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+});
+
+test('EREN TITAN UI: theme-aware Titan icons, active-only wave.json overlay, and structured Titan report details', () => {
+  for (const file of [
+    'attack-titan-dark.png',
+    'attack-titan-light.png',
+    'colossal-titan-dark.png',
+    'colossal-titan-light.png',
+    'armored-titan-dark.png',
+    'armored-titan-light.png',
+  ]) {
+    assert.equal(
+      fs.existsSync(new URL(`../public/assets/eren/titans/${file}`, import.meta.url)),
+      true,
+      `Missing Titan icon asset: ${file}`,
+    );
+  }
+
+  const runningTitanTrace = {
+    sessionId: 'eren-titan-ui-01',
+    projectId: 'default',
+    task: 'Audit routes and refactor parser using Titan sub-agents',
+    status: 'running',
+    createdAt: '2026-11-21T10:00:00.000Z',
+    narration: ['I will deploy Colossal Titan to audit routes and Attack Titan to refactor parser.ts.'],
+    changedFiles: [],
+    usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250, durationMs: 1200, turnCount: 1, toolCallCount: 2 },
+    undoAvailable: false,
+    events: [
+      {
+        id: '1',
+        seq: 1,
+        sessionId: 'eren-titan-ui-01',
+        type: 'tool_started',
+        tool: 'summon_titan',
+        toolCallId: 'tc-colossal',
+        input: {
+          titan_name: 'Colossal Titan',
+          directive: 'Audit API route validation.',
+          execution_mode: 'read_only',
+          priority: 'normal',
+        },
+        timestamp: '2026-11-21T10:00:01.000Z',
+      },
+      {
+        id: '2',
+        seq: 2,
+        sessionId: 'eren-titan-ui-01',
+        type: 'tool_completed',
+        tool: 'summon_titan',
+        toolCallId: 'tc-colossal',
+        input: {
+          titan_name: 'Colossal Titan',
+          directive: 'Audit API route validation.',
+          execution_mode: 'read_only',
+          priority: 'normal',
+        },
+        output: {
+          ok: true,
+          titan_name: 'Colossal Titan',
+          execution_mode: 'read_only',
+          priority: 'normal',
+          directive: 'Audit API route validation.',
+          turns: 2,
+          usage: { inputTokens: 120, outputTokens: 40, totalTokens: 160 },
+          durationMs: 420,
+          report: {
+            status: 'completed',
+            summary: 'Audited routes/api.ts and found 1 missing schema check.',
+            findings: ['POST /items missing title length guard'],
+            files_inspected: ['src/routes/api.ts'],
+            files_modified: [],
+            risks: ['Unbounded title string'],
+          },
+        },
+        timestamp: '2026-11-21T10:00:01.420Z',
+      },
+      {
+        id: '3',
+        seq: 3,
+        sessionId: 'eren-titan-ui-01',
+        type: 'tool_started',
+        tool: 'summon_titan',
+        toolCallId: 'tc-attack',
+        input: {
+          titan_name: 'Attack Titan',
+          directive: 'Refactor src/parser.ts to handle empty inputs safely.',
+          execution_mode: 'write_enabled',
+          priority: 'high',
+        },
+        timestamp: '2026-11-21T10:00:02.000Z',
+      },
+    ],
+  };
+
+  // Dark theme (default SSR)
+  const darkHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: runningTitanTrace,
+      onStop: () => undefined,
+    }),
+  );
+  assert.match(darkHtml, /Deploying Attack Titan/);
+  assert.match(darkHtml, /Colossal Titan reported \(completed\)/);
+  assert.match(darkHtml, /src="\/assets\/eren\/titans\/attack-titan-dark\.png"/);
+  assert.match(darkHtml, /src="\/assets\/eren\/titans\/colossal-titan-dark\.png"/);
+  // Wave overlay appears ONLY on the 1 running Titan (1 in summary strip + 1 in row = 2), NOT on completed Colossal Titan
+  const darkWaves = [...darkHtml.matchAll(/data-testid="eren-tool-wave-animation"/g)];
+  assert.equal(darkWaves.length, 2, 'Expected wave.json exclusively on running Attack Titan icon');
+  // Structured Titan report details render cleanly
+  assert.match(darkHtml, /data-testid="agent-tool-call-titan-report"/);
+  assert.match(darkHtml, /Audited routes\/api\.ts and found 1 missing schema check\./);
+  assert.match(darkHtml, /POST \/items missing title length guard/);
+  assert.match(darkHtml, /src\/routes\/api\.ts/);
+  assert.match(darkHtml, /Unbounded title string/);
+
+  // Light theme (documentElement data-theme="light")
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = {
+      documentElement: {
+        getAttribute: (name) => (name === 'data-theme' ? 'light' : null),
+      },
+    };
+    const lightHtml = renderToStaticMarkup(
+      createElement(ErenTranscriptView, {
+        trace: runningTitanTrace,
+        onStop: () => undefined,
+      }),
+    );
+    assert.match(lightHtml, /src="\/assets\/eren\/titans\/attack-titan-light\.png"/);
+    assert.match(lightHtml, /src="\/assets\/eren\/titans\/colossal-titan-light\.png"/);
+  } finally {
+    if (prevDoc === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = prevDoc;
+    }
+  }
+
+  // Once Attack Titan completes, wave.json unmounts immediately while Titan icons remain
+  const finishedTitanTrace = {
+    ...runningTitanTrace,
+    status: 'completed',
+    events: [
+      ...runningTitanTrace.events,
+      {
+        id: '4',
+        seq: 4,
+        sessionId: 'eren-titan-ui-01',
+        type: 'tool_completed',
+        tool: 'summon_titan',
+        toolCallId: 'tc-attack',
+        input: {
+          titan_name: 'Attack Titan',
+          directive: 'Refactor src/parser.ts to handle empty inputs safely.',
+          execution_mode: 'write_enabled',
+          priority: 'high',
+        },
+        output: {
+          ok: true,
+          titan_name: 'Attack Titan',
+          execution_mode: 'write_enabled',
+          turns: 3,
+          usage: { inputTokens: 180, outputTokens: 60, totalTokens: 240 },
+          durationMs: 650,
+          report: {
+            status: 'completed',
+            summary: 'Refactored parser.ts with empty-input guard.',
+            findings: [],
+            files_inspected: ['src/parser.ts'],
+            files_modified: ['src/parser.ts'],
+            risks: [],
+          },
+        },
+        timestamp: '2026-11-21T10:00:02.650Z',
+      },
+    ],
+  };
+
+  const finishedHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: finishedTitanTrace,
+    }),
+  );
+  assert.doesNotMatch(finishedHtml, /data-testid="eren-tool-wave-animation"/);
+  assert.match(finishedHtml, /Attack Titan reported \(completed\)/);
+  assert.match(finishedHtml, /src="\/assets\/eren\/titans\/attack-titan-dark\.png"/);
+  assert.match(finishedHtml, /src\/parser\.ts/);
+});
+
+
+
+
 
 
 

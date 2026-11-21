@@ -22,8 +22,13 @@ import { CreateChangeProposalBody, CreateChangeProposalResponse } from "@workspa
 import { createChangeProposal, ProposalError, type ChangeProposal } from "../ai/change-proposal";
 import { commitProposal, executeProposal, getCommitReview, getPushReview, getRegisteredProposal, markProposalValidated, pushProposal, registerProposal, rejectAppliedProposal, undoProposal, stageProposal, PatchExecutionError } from "../repository/patch-executor";
 import { GitHubWriteProviderError } from "../repository/github-write-provider";
-import { groqKeyManager } from "../ai/groq-key-manager";
-import { geminiKeyManager } from "../ai/gemini-key-manager";
+import { KeyVaultDisabledError } from "../keys/key-vault-crypto";
+import {
+  PlatformKeysDisabledError,
+  resolveKeySource,
+  UserKeysExhaustedError,
+} from "../keys/user-key-pool";
+import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 import { executeWorkerTool, getWorkerContext, validateWorkerReport, workerReportSchema, workerToolRequestSchema } from "../ai/worker-runtime";
 import { getGitHubResourceStatus } from "../repository/github-resource-manager";
 import { getContextResourceStatus, RETRY_CONTEXT_CHARS } from "../repository/context-manager";
@@ -109,6 +114,13 @@ router.use((req, res, next) => {
     return;
   }
   if (requireAuthenticatedUser(req, res)) next();
+});
+
+router.use("/ai/agent", (_req, res) => {
+  res.status(403).json({
+    error: "Incomplete agent — maybe available in the future.",
+    code: "agent_disabled",
+  });
 });
 
 router.get("/ai/agent/tools", (_req, res) => {
@@ -327,14 +339,15 @@ router.post("/ai/antigravity/interactions", async (req, res) => {
     try {
       const result = await provider.runInteraction({
         input: task,
+        ownerId: user.id,
         workspace: bridgeContext,
         onFunctionCall: async (call) => {
-          const inputSummary = JSON.stringify(call.arguments).slice(0, 4_000);
+          const inputSummary = redactSecrets(JSON.stringify(call.arguments)).slice(0, 4_000);
           await rufloSessionStore.createActivity(user.id, {
             sessionId: session.id,
             kind: "antigravity_tool_call",
             message: `Antigravity called ${call.name}.`,
-            metadata: { tool: call.name, callId: call.callId, projectId: workspace.projectId, input: call.arguments, status: "started" },
+            metadata: redactSecretsInObject({ tool: call.name, callId: call.callId, projectId: workspace.projectId, input: call.arguments, status: "started" }),
           });
           try {
             const toolResult = await executeAntigravityProjectTool(bridgeContext, call.name, call.arguments, proposalDraft);
@@ -342,11 +355,11 @@ router.post("/ai/antigravity/interactions", async (req, res) => {
               sessionId: session.id,
               kind: "antigravity_tool_call",
               message: `Antigravity completed ${call.name}.`,
-              metadata: { tool: call.name, callId: call.callId, projectId: workspace.projectId, inputSummary, result: toolResult, status: "completed" },
+              metadata: redactSecretsInObject({ tool: call.name, callId: call.callId, projectId: workspace.projectId, inputSummary, result: toolResult, status: "completed" }),
             });
             return toolResult;
           } catch (error) {
-            const message = error instanceof Error ? error.message : "The Antigravity project tool failed safely.";
+            const message = redactSecrets(error instanceof Error ? error.message : "The Antigravity project tool failed safely.");
             await rufloSessionStore.createActivity(user.id, {
               sessionId: session.id,
               kind: "antigravity_tool_call",
@@ -365,11 +378,12 @@ router.post("/ai/antigravity/interactions", async (req, res) => {
           });
         },
         onStep: async (step: AntigravityTraceEvent) => {
+          const cleanStep = redactSecretsInObject(step);
           await rufloSessionStore.createActivity(user.id, {
             sessionId: session.id,
             kind: "antigravity_trace",
-            message: step.summary,
-            metadata: { trace: step },
+            message: cleanStep.summary,
+            metadata: { trace: cleanStep },
           });
         },
       });
@@ -394,12 +408,12 @@ router.post("/ai/antigravity/interactions", async (req, res) => {
         sessionId: session.id,
         kind: "antigravity_result",
         message: "Antigravity produced a final result.",
-        metadata: {
+        metadata: redactSecretsInObject({
           interactionId: result.interactionId,
           output: result.output,
           usage: result.usage ?? null,
           rawUsage: result.rawUsage ?? null,
-        },
+        }),
       });
       await rufloSessionStore.createActivity(user.id, {
         sessionId: session.id,
@@ -416,14 +430,22 @@ router.post("/ai/antigravity/interactions", async (req, res) => {
       });
       await rufloSessionStore.updateSessionStatus(user.id, session.id, "completed");
     } catch (error) {
+      const safeErrMsg = redactSecrets(error instanceof Error ? error.message : "Antigravity failed inside its isolated sandbox.");
+      const safeDetail = error instanceof GroqProviderError && error.providerDetail ? redactSecrets(error.providerDetail) : undefined;
       await rufloSessionStore.createActivity(user.id, {
         sessionId: session.id,
         kind: "antigravity_error",
-        message: error instanceof Error ? error.message : "Antigravity failed inside its isolated sandbox.",
+        message: safeErrMsg,
         metadata: {
-          code: error instanceof GroqProviderError ? error.code : "temporary_failure",
-          error: error instanceof Error ? error.message : "Antigravity failed inside its isolated sandbox.",
-          providerDetail: error instanceof GroqProviderError ? error.providerDetail : undefined,
+          code: error instanceof UserKeysExhaustedError
+            ? error.code
+            : error instanceof PlatformKeysDisabledError || error instanceof KeyVaultDisabledError
+              ? error.code
+              : error instanceof GroqProviderError
+                ? error.code
+                : "temporary_failure",
+          error: safeErrMsg,
+          providerDetail: safeDetail,
         },
       }).catch(() => undefined);
       await rufloSessionStore.updateSessionStatus(user.id, session.id, "failed").catch(() => undefined);
@@ -455,7 +477,7 @@ router.get("/ai/antigravity/interactions/:sessionId/trace", async (req, res) => 
     const errorMetadata = errorActivity?.metadata ?? {};
       const modelActivity = [...activities].reverse().find((activity) => activity.kind === "antigravity_model");
       const modelMetadata = modelActivity?.metadata ?? {};
-      res.json({
+      res.json(redactSecretsInObject({
         session,
         model: typeof modelMetadata.requestedModel === "string" ? modelMetadata.requestedModel : "antigravity-preview-09-2026",
         executionAgent: typeof modelMetadata.executionAgent === "string" ? modelMetadata.executionAgent : "antigravity-preview-09-2026",
@@ -489,15 +511,20 @@ router.get("/ai/antigravity/interactions/:sessionId/trace", async (req, res) => 
         message: errorMetadata.error,
         ...(typeof errorMetadata.providerDetail === "string" ? { providerDetail: errorMetadata.providerDetail } : {}),
       } : undefined,
-    });
+    }));
   } catch (error) {
-    res.status(503).json({ error: error instanceof Error ? error.message : "Antigravity trace could not be read.", code: "trace_unavailable" });
+    res.status(503).json({ error: redactSecrets(error instanceof Error ? error.message : "Antigravity trace could not be read."), code: "trace_unavailable" });
   }
 });
 
-router.get("/ai/resources", (_req, res) => {
-  const groqStatus = groqKeyManager.getStatus();
-  const geminiStatus = geminiKeyManager.getStatus();
+router.get("/ai/resources", async (req, res) => {
+  const emptyStatus = { configured: 0, available: 0, keys: [] as Array<{ id: string; status: "available" | "rate_limited" | "invalid"; cooldownUntil?: number; rateLimitCount: number }> };
+  const [groqManager, geminiManager] = await Promise.all([
+    resolveKeySource(req.authUser?.id, "groq").catch(() => null),
+    resolveKeySource(req.authUser?.id, "gemini").catch(() => null),
+  ]);
+  const groqStatus = groqManager ? groqManager.getStatus() : emptyStatus;
+  const geminiStatus = geminiManager ? geminiManager.getStatus() : emptyStatus;
   const keyStatus = {
     configured: groqStatus.configured + geminiStatus.configured,
     available: groqStatus.available + geminiStatus.available,
@@ -517,7 +544,13 @@ router.get("/ai/resources", (_req, res) => {
   }));
 });
 
-router.post("/ai/change-proposal", async (req, res) => {
+router.post("/ai/change-proposal", async (_req, res) => {
+  res.status(403).json({
+    error: "Incomplete agent — maybe available in the future.",
+    code: "agent_disabled",
+  });
+});
+router.post("/ai/change-proposal-disabled", async (req, res) => {
   const parsed = CreateChangeProposalBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Select readable repository files and describe the change you want to preview.", code: "invalid_request" });
@@ -709,30 +742,8 @@ router.post("/ai/chat", async (req, res) => {
         res.status(400).json({ error: "Antigravity is sandboxed and cannot access workspace or GitHub context.", code: "antigravity_isolated" });
         return;
       }
-      const result = await provider.chat({ ...parsed.data, role: "manager" });
-      res.json(SendAiMessageResponse.parse(result));
-      return;
-    }
-    if (isCodingRequest(codingTask)) {
-      if (!parsed.data.repositoryContext) {
-        res.status(409).json({ error: "Coding requests must enter Agent Mode with a connected repository.", code: "agent_required" });
-        return;
-      }
-        const projectId = parsed.data.projectId?.trim() || "default";
-        const workspace = req.authUser ? await resolveWorkspaceAccess(req.authUser.id, projectId) : undefined;
-        if (req.authUser && !workspace) {
-          res.status(404).json({ error: "Workspace project not found.", code: "workspace_not_found" });
-          return;
-        }
-        const session = await runIdempotentAgentSession(provider, {
-        task: codingTask,
-        model: parsed.data.model,
-        repository: parsed.data.repositoryContext.repository,
-        paths: parsed.data.repositoryContext.paths,
-        ownerId: req.authUser?.id,
-          workspace: workspace ? { userId: workspace.ownerId, projectId: workspace.projectId } : undefined,
-      });
-      res.status(201).json({ mode: "agent", session });
+      const result = await provider.chat({ ...parsed.data, ownerId: req.authUser?.id, role: "manager" });
+      res.json(SendAiMessageResponse.parse(redactSecretsInObject(result)));
       return;
     }
       const projectId = parsed.data.projectId?.trim() || "default";
@@ -756,13 +767,13 @@ router.post("/ai/chat", async (req, res) => {
     }
     let result;
     try {
-      result = await provider.chat({ ...prepared, role: "manager" });
+      result = await provider.chat({ ...prepared, ownerId: req.authUser?.id, role: "manager" });
     } catch (error) {
       if (!(error instanceof GroqProviderError) || error.code !== "context_limit" || !parsed.data.repositoryContext) throw error;
        prepared = await withRepositoryContext(parsed.data, RETRY_CONTEXT_CHARS, localWorkspace);
-       result = await provider.chat({ ...prepared, role: "manager" });
+       result = await provider.chat({ ...prepared, ownerId: req.authUser?.id, role: "manager" });
     }
-    res.json(SendAiMessageResponse.parse({ ...result, repositoryContext: prepared.repositoryContextUsed }));
+    res.json(SendAiMessageResponse.parse(redactSecretsInObject({ ...result, repositoryContext: prepared.repositoryContextUsed })));
   } catch (error) {
     sendProviderError(res, error);
   }
@@ -805,33 +816,10 @@ router.post("/ai/chat/stream", async (req, res) => {
         res.write(`event: error\ndata: ${JSON.stringify({ error: "Antigravity is sandboxed and cannot access workspace or GitHub context.", code: "antigravity_isolated" })}\n\n`);
         return;
       }
-      const result = await provider.stream({ ...parsed.data, role: "manager" }, (token) => {
-        res.write(`data: ${JSON.stringify({ token })}\n\n`);
+      const result = await provider.stream({ ...parsed.data, ownerId: req.authUser?.id, role: "manager" }, (token) => {
+        res.write(`data: ${JSON.stringify({ token: redactSecrets(token) })}\n\n`);
       });
-      res.write(`data: ${JSON.stringify({ done: true, response: result })}\n\n`);
-      res.write("data: [DONE]\n\n");
-      return;
-    }
-    if (isCodingRequest(codingTask)) {
-      if (!parsed.data.repositoryContext) {
-        res.write(`event: error\ndata: ${JSON.stringify({ error: "Coding requests must enter Agent Mode with a connected repository.", code: "agent_required" })}\n\n`);
-        return;
-      }
-       const projectId = parsed.data.projectId?.trim() || "default";
-       const workspace = req.authUser ? await resolveWorkspaceAccess(req.authUser.id, projectId) : undefined;
-       if (req.authUser && !workspace) {
-         res.write(`event: error\ndata: ${JSON.stringify({ error: "Workspace project not found.", code: "workspace_not_found" })}\n\n`);
-         return;
-       }
-       const session = await runIdempotentAgentSession(provider, {
-        task: codingTask,
-        model: parsed.data.model,
-        repository: parsed.data.repositoryContext.repository,
-        paths: parsed.data.repositoryContext.paths,
-        ownerId: req.authUser?.id,
-        workspace: workspace ? { userId: workspace.ownerId, projectId: workspace.projectId } : undefined,
-      });
-      res.write(`data: ${JSON.stringify({ agentMode: true, session })}\n\n`);
+      res.write(`data: ${JSON.stringify(redactSecretsInObject({ done: true, response: result }))}\n\n`);
       res.write("data: [DONE]\n\n");
       return;
     }
@@ -853,14 +841,14 @@ router.post("/ai/chat/stream", async (req, res) => {
     }
     let result;
     const emitToken = (token: string) => {
-      res.write(`data: ${JSON.stringify({ token })}\n\n`);
+      res.write(`data: ${JSON.stringify({ token: redactSecrets(token) })}\n\n`);
     };
     try {
-      result = await provider.stream({ ...prepared, role: "manager" }, emitToken);
+      result = await provider.stream({ ...prepared, ownerId: req.authUser?.id, role: "manager" }, emitToken);
     } catch (error) {
       if (!(error instanceof GroqProviderError) || error.code !== "context_limit" || !parsed.data.repositoryContext) throw error;
        prepared = await withRepositoryContext(parsed.data, RETRY_CONTEXT_CHARS, localWorkspace);
-       result = await provider.stream({ ...prepared, role: "manager" }, emitToken);
+       result = await provider.stream({ ...prepared, ownerId: req.authUser?.id, role: "manager" }, emitToken);
     }
     if (result.modelEscalated) {
       res.write(`data: ${JSON.stringify({ modelNotice: { type: "model_escalated", ...result.modelEscalated } })}\n\n`);
@@ -868,11 +856,18 @@ router.post("/ai/chat/stream", async (req, res) => {
     if (result.modelFallback) {
       res.write(`data: ${JSON.stringify({ modelNotice: { type: "model_fallback", ...result.modelFallback } })}\n\n`);
     }
-    res.write(`data: ${JSON.stringify({ done: true, response: { ...result, repositoryContext: prepared.repositoryContextUsed } })}\n\n`);
+    res.write(`data: ${JSON.stringify(redactSecretsInObject({ done: true, response: { ...result, repositoryContext: prepared.repositoryContextUsed } }))}\n\n`);
     res.write("data: [DONE]\n\n");
   } catch (error) {
+    const code = error instanceof UserKeysExhaustedError
+      ? error.code
+      : error instanceof PlatformKeysDisabledError || error instanceof KeyVaultDisabledError
+        ? error.code
+        : error instanceof GroqProviderError
+          ? error.code
+          : undefined;
     res.write(
-      `event: error\ndata: ${JSON.stringify({ error: publicProviderError(error) })}\n\n`,
+      `event: error\ndata: ${JSON.stringify({ error: publicProviderError(error), ...(code ? { code } : {}) })}\n\n`,
     );
   } finally {
     res.end();
@@ -883,6 +878,14 @@ function sendProviderError(
   res: Response,
   error: unknown,
 ): void {
+  if (error instanceof UserKeysExhaustedError) {
+    res.status(429).json({ error: redactSecrets(error.message), code: error.code });
+    return;
+  }
+  if (error instanceof PlatformKeysDisabledError || error instanceof KeyVaultDisabledError) {
+    res.status(503).json({ error: redactSecrets(error.message), code: error.code });
+    return;
+  }
   const status =
     error instanceof GroqProviderError && error.code === "rate_limited"
       ? 429
@@ -951,7 +954,14 @@ function repositoryAnswer(request: PreparedAiRequest): string {
 }
 
 function publicProviderError(error: unknown): string {
-  if (error instanceof GroqProviderError) return error.message;
+  if (
+    error instanceof UserKeysExhaustedError ||
+    error instanceof PlatformKeysDisabledError ||
+    error instanceof KeyVaultDisabledError
+  ) {
+    return redactSecrets(error.message);
+  }
+  if (error instanceof GroqProviderError) return redactSecrets(error.message);
   return "The AI provider is temporarily unavailable.";
 }
 

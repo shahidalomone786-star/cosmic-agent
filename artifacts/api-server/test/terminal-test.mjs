@@ -163,9 +163,12 @@ test('FIXTURE provider + REAL shell execution: scrubbed env (only PATH/HOME/LANG
 
       const printedEnv = JSON.parse(toolCompleted.output.stdout.trim());
       assert.equal(printedEnv.GEMINI_API_KEY, undefined);
-      assert.equal(printedEnv.DATABASE_URL, undefined);
+      assert.notEqual(printedEnv.DATABASE_URL, 'postgres://user:secret@localhost/db');
+      assert.match(String(printedEnv.DATABASE_URL || ''), /^file:.*\.cosmic-data[\\/]dbs[\\/].*\.db$/);
       assert.equal(printedEnv.SESSION_SECRET, undefined);
-      assert.equal(printedEnv.CI, '1');
+      assert.equal(printedEnv.CI, 'true');
+      assert.equal(printedEnv.DEBIAN_FRONTEND, 'noninteractive');
+      assert.equal(printedEnv.NPM_CONFIG_YES, 'true');
       assert.equal(printedEnv.NODE_ENV, 'development');
       assert.ok(printedEnv.PATH);
       assert.ok(printedEnv.LANG);

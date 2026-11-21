@@ -34,8 +34,11 @@ test("Gemini 429 cools down one key and performs only one bounded fallback attem
   const keyManager = fakeKeyManager();
   const requests = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (input) => {
-    requests.push(String(input));
+  globalThis.fetch = async (input, init) => {
+    const headers = init?.headers instanceof Headers
+      ? Object.fromEntries(init.headers.entries())
+      : (init?.headers ?? {});
+    requests.push({ url: String(input), headers });
     if (requests.length === 1) return new Response(JSON.stringify({ error: { message: "rate limit exceeded" } }), { status: 429 });
     return new Response(JSON.stringify({
       responseId: "response-1",
@@ -48,9 +51,11 @@ test("Gemini 429 cools down one key and performs only one bounded fallback attem
     assert.equal(result.content, "GEMINI_OK");
     assert.equal(requests.length, 2);
     assert.deepEqual(keyManager.state.rateLimited, ["gemini-key-1"]);
-    assert.match(requests[0], /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-3\.5-flash:generateContent/);
-    assert.ok(requests[0].includes("key=server-secret-1"));
-    assert.ok(requests[1].includes("key=server-secret-2"));
+    assert.match(requests[0].url, /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-3\.5-flash:generateContent/);
+    assert.equal(requests[0].url.includes("key="), false);
+    assert.equal(requests[1].url.includes("key="), false);
+    assert.equal(requests[0].headers["x-goog-api-key"], "server-secret-1");
+    assert.equal(requests[1].headers["x-goog-api-key"], "server-secret-2");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -167,8 +172,10 @@ test("five concurrent role requests acquire separate key slots", async () => {
     markFailure: () => undefined,
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (input) => {
-    assert.match(String(input), /key=concurrent-/);
+  globalThis.fetch = async (input, init) => {
+    const headers = init?.headers ?? {};
+    assert.equal(String(input).includes("key="), false);
+    assert.match(String(headers["x-goog-api-key"] ?? ""), /^concurrent-/);
     await new Promise((resolve) => setTimeout(resolve, 2));
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "ROLE_OK" }] } }] }), { status: 200 });
   };

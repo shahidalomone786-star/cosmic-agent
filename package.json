@@ -11,6 +11,7 @@
   ],
   "scripts": {
     "icons:build": "node scripts/icons/build.mjs",
+    "db:migrate": "node scripts/db/migrate.mjs",
     "provision:pix-studio": "node scripts/provision-pix-studio.mjs",
     "dev": "NODE_ENV=development PORT=3000 tsx artifacts/api-server/src/index.ts",
     "build": "npm run typecheck && npm run build --workspaces --if-present",

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import pino from "pino";
+import { redactSecrets, redactSecretsInObject } from "./redact-secrets";
 
 function resolveRuntimeSessionSecret(): string {
   const configured = process.env.SESSION_SECRET?.trim();
@@ -38,20 +39,91 @@ if (process.env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY_1) {
 }
 
 const isProduction = process.env.NODE_ENV === "production";
+const isTestEnv =
+  Boolean(process.env.NODE_TEST_CONTEXT) ||
+  process.execArgv.some((arg) => arg.includes("--test")) ||
+  process.argv.some((arg) => arg.includes("--test") || arg.endsWith(".test.mjs"));
 
-export const logger = pino({
-  level: process.env.LOG_LEVEL ?? "info",
-  redact: [
-    "req.headers.authorization",
-    "req.headers.cookie",
-    "res.headers['set-cookie']",
-  ],
-  ...(isProduction
-    ? {}
-    : {
-        transport: {
-          target: "pino-pretty",
-          options: { colorize: true },
-        },
-      }),
-});
+function serializeRedactedError(err: unknown): Record<string, unknown> {
+  if (!err || typeof err !== "object") {
+    return { message: typeof err === "string" ? redactSecrets(err) : String(err) };
+  }
+  const typed = err as Error & { code?: unknown; status?: unknown; cause?: unknown };
+  return {
+    type: typed.name || "Error",
+    message: redactSecrets(typeof typed.message === "string" ? typed.message : String(err)),
+    code: typed.code,
+    status: typed.status,
+    stack: typeof typed.stack === "string" ? redactSecrets(typed.stack) : undefined,
+  };
+}
+
+export function createRedactedPinoOptions(destination?: pino.DestinationStream): {
+  options: pino.LoggerOptions;
+  destination?: pino.DestinationStream;
+} {
+  const options: pino.LoggerOptions = {
+    level: process.env.LOG_LEVEL ?? "info",
+    redact: {
+      paths: [
+        "req.headers.authorization",
+        "req.headers.cookie",
+        "req.headers['x-goog-api-key']",
+        "res.headers['set-cookie']",
+        "*.apiKey",
+        "*.api_key",
+        "*.secret",
+        "*.ciphertext",
+        "*.plaintext",
+        "*.rawKey",
+        "*.masterKey",
+      ],
+      censor: "[REDACTED_SECRET]",
+    },
+    serializers: {
+      err: serializeRedactedError,
+      error: serializeRedactedError,
+      req(req: { id?: unknown; method?: unknown; url?: unknown }) {
+        return {
+          id: req?.id,
+          method: req?.method,
+          url: typeof req?.url === "string" ? redactSecrets(req.url.split("?")[0] ?? req.url) : req?.url,
+        };
+      },
+      res(res: { statusCode?: unknown }) {
+        return {
+          statusCode: res?.statusCode,
+        };
+      },
+    },
+    formatters: {
+      log(obj) {
+        return redactSecretsInObject(obj);
+      },
+    },
+    hooks: {
+      logMethod(inputArgs, method) {
+        const sanitized = inputArgs.map((arg) =>
+          typeof arg === "string"
+            ? redactSecrets(arg)
+            : arg && typeof arg === "object"
+              ? redactSecretsInObject(arg)
+              : arg,
+        );
+        return method.apply(this, sanitized as Parameters<typeof method>);
+      },
+    },
+    ...(!isProduction && !isTestEnv && !destination
+      ? {
+          transport: {
+            target: "pino-pretty",
+            options: { colorize: true },
+          },
+        }
+      : {}),
+  };
+  return { options, destination };
+}
+
+const baseConfig = createRedactedPinoOptions();
+export const logger = pino(baseConfig.options);

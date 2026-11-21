@@ -3,6 +3,7 @@ import { existsSync, promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { redactIndependentAgentText } from "../independent-agent/security";
+import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 import {
   commandMatchesDenyList,
   DEFAULT_COMMAND_TIMEOUT_MS,
@@ -13,6 +14,14 @@ import {
   startProcessWithPort,
   stopProcess,
 } from "./eren-terminal";
+import { executeDownloadFile } from "./eren-web";
+import { defaultErenGeminiClient } from "./eren-gemini-client";
+import {
+  executeSummonTitan,
+  TITAN_EXECUTION_MODES,
+  TITAN_NAMES,
+  TITAN_PRIORITIES,
+} from "./eren-titans";
 import {
   canReadWorkspace,
   canWriteWorkspace,
@@ -46,6 +55,7 @@ import {
   EREN_MAX_PREVIEW_SCREENSHOTS,
   type ErenChangedFile,
   type ErenLoopConfig,
+  type ErenModelClient,
   type ErenPlanStep,
   type ErenSessionState,
   type ErenToolMediaAttachment,
@@ -55,6 +65,18 @@ import {
   fastSearchWorkspace,
   invalidateWorkspaceLanguageServiceFile,
 } from "./eren-code-intel";
+import {
+  deleteProjectEnvVar,
+  getProjectEnvKeys,
+  parseDotEnvContent,
+  setProjectEnvVar,
+  setProjectEnvVars,
+} from "./eren-env";
+import {
+  executeProjectSql,
+  inspectProjectDatabase,
+  resetProjectDatabase,
+} from "./eren-db";
 import {
   EREN_7B_FUNCTION_DECLARATIONS,
   EREN_MAX_ASK_USER_CALLS,
@@ -338,7 +360,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "run_command",
     description:
-      "Run a non-interactive shell command in the project workspace (terminal mode only). Uses a scrubbed environment (PATH, HOME=temp dir, LANG, CI=1, NODE_ENV only); timeout configurable (default 120s); kills process tree on timeout or Stop; returns exit code, duration, and head+tail of output capped at ~20 KB. A deny list (sudo, rm -rf /, curl|sh patterns) is only a speed bump; shell mode is not a sandbox and only usable on a single-user instance.",
+      "Run a headless shell command in the workspace (CI=true, auto non-interactive flags, 120s timeout, kill-protected). Returns stdout, stderr, exitCode, and structured recovery diagnostics on failure.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -497,6 +519,90 @@ export const EREN_FUNCTION_DECLARATIONS = [
     },
   },
   ...EREN_7B_FUNCTION_DECLARATIONS,
+  {
+    name: "download_file",
+    description:
+      "Download a binary/asset file from a public https:// URL into the project workspace (10MB cap, SSRF & path guarded).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        url: { type: "STRING", description: "Public https:// asset URL." },
+        path: { type: "STRING", description: "Workspace-relative destination path (e.g. assets/car.jpg)." },
+        overwrite: { type: "BOOLEAN", description: "Overwrite existing file (default true)." },
+      },
+      required: ["url", "path"],
+    },
+  },
+  {
+    name: "summon_titan",
+    description:
+      "Delegate a scoped sub-task to a Titan worker sub-agent ('Attack Titan', 'Colossal Titan', or 'Armored Titan'). Runs with strict token/time budgets and file-locking, returning a structured JSON report.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        titan_name: {
+          type: "STRING",
+          enum: [...TITAN_NAMES],
+          description: "Titan worker: 'Attack Titan', 'Colossal Titan', or 'Armored Titan'.",
+        },
+        directive: {
+          type: "STRING",
+          description: "Scoped task instructions for the Titan.",
+        },
+        context_files: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Optional workspace-relative paths to prioritize.",
+        },
+        execution_mode: {
+          type: "STRING",
+          enum: [...TITAN_EXECUTION_MODES],
+          description: "'read_only' (inspect/search only) or 'write_enabled' (can edit).",
+        },
+        priority: {
+          type: "STRING",
+          enum: [...TITAN_PRIORITIES],
+          description: "Optional priority: 'low', 'normal', or 'high'.",
+        },
+      },
+      required: ["titan_name", "directive", "execution_mode"],
+    },
+  },
+  {
+    name: "set_env",
+    description:
+      "Store, update, or delete project env vars injected into run_command/start_process (values are auto-redacted from logs).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        key: { type: "STRING", description: "Env var name (e.g. API_SECRET)." },
+        value: { type: "STRING", description: "Env var value." },
+        dotenv: { type: "STRING", description: "Optional multi-line KEY=VALUE .env block." },
+        delete: { type: "BOOLEAN", description: "Set true to delete key." },
+      },
+    },
+  },
+  {
+    name: "db_execute",
+    description:
+      "Execute SQL (DDL/DML/SELECT) against the project's ephemeral SQLite DB (exposed as DATABASE_URL), or reset it.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: { type: "STRING", description: "SQL query or migration statements." },
+        reset: { type: "BOOLEAN", description: "Drop and recreate the project DB cleanly." },
+      },
+    },
+  },
+  {
+    name: "db_inspect",
+    description:
+      "Inspect the project's ephemeral SQLite DB schema: tables, columns, types, PKs, FKs, indexes, and row counts.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
 ] as const;
 
 const SHELL_ONLY_TOOL_NAMES = new Set([
@@ -652,8 +758,13 @@ function recordChangedFileOnSession(
 
 export function buildSecretFreeCheckEnv(): NodeJS.ProcessEnv {
   const cleanEnv: NodeJS.ProcessEnv = {
-    CI: "1",
+    CI: "true",
     NODE_ENV: "development",
+    DEBIAN_FRONTEND: "noninteractive",
+    NPM_CONFIG_YES: "true",
+    PIP_NO_INPUT: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    PAGER: "cat",
   };
   for (const allowedKey of [
     "PATH",
@@ -763,18 +874,16 @@ async function runFixedProcess(
 
     child.stdout.on("data", (chunk: Buffer) => {
       if (stdout.length < MAX_CHECK_OUTPUT_CHARS) {
-        stdout += redactIndependentAgentText(chunk.toString("utf8")).slice(
-          0,
-          MAX_CHECK_OUTPUT_CHARS - stdout.length,
-        );
+        stdout += redactSecrets(
+          redactIndependentAgentText(chunk.toString("utf8")),
+        ).slice(0, MAX_CHECK_OUTPUT_CHARS - stdout.length);
       }
     });
     child.stderr.on("data", (chunk: Buffer) => {
       if (stderr.length < MAX_CHECK_OUTPUT_CHARS) {
-        stderr += redactIndependentAgentText(chunk.toString("utf8")).slice(
-          0,
-          MAX_CHECK_OUTPUT_CHARS - stderr.length,
-        );
+        stderr += redactSecrets(
+          redactIndependentAgentText(chunk.toString("utf8")),
+        ).slice(0, MAX_CHECK_OUTPUT_CHARS - stderr.length);
       }
     });
 
@@ -786,7 +895,7 @@ async function runFixedProcess(
         exitCode: 1,
         durationMs: Date.now() - startedAt,
         stdout: stdout.trim(),
-        stderr: redactIndependentAgentText(err.message),
+        stderr: redactSecrets(redactIndependentAgentText(err.message)),
         timedOut,
       });
     });
@@ -996,6 +1105,9 @@ export function isMutatingTool(toolName: string): boolean {
     toolName === "write_file" ||
     toolName === "delete_file" ||
     toolName === "rename_file" ||
+    toolName === "download_file" ||
+    toolName === "set_env" ||
+    toolName === "db_execute" ||
     isEren7bMutatingTool(toolName)
   );
 }
@@ -1557,6 +1669,7 @@ export async function executeErenToolCall(input: {
   readSet: Set<string>;
   toolName: string;
   args: Record<string, unknown>;
+  modelClient?: ErenModelClient;
   config?: ErenLoopConfig;
   signal?: AbortSignal;
   onEvent?: (
@@ -1569,8 +1682,10 @@ export async function executeErenToolCall(input: {
   result: Record<string, unknown>;
   media?: ErenToolMediaAttachment[];
 }> {
-  const { session, readSet, toolName, args, config, signal, onEvent } = input;
-  const isWrite = isMutatingTool(toolName);
+  const { session, readSet, toolName, args, modelClient, config, signal, onEvent } = input;
+  const isWrite =
+    isMutatingTool(toolName) ||
+    (toolName === "summon_titan" && args.execution_mode === "write_enabled");
 
   // Verify multi-user workspace ownership & role on every tool invocation (Wall 1)
   const access = await resolveWorkspaceAccess(session.ownerId, session.projectId);
@@ -1675,7 +1790,7 @@ export async function executeErenToolCall(input: {
         output = {
           ok: true,
           path: safePath,
-          content: redactIndependentAgentText(textOut),
+          content: redactSecrets(redactIndependentAgentText(textOut)),
           start_line: startLine,
           end_line: endLine,
           total_lines: totalLines,
@@ -2124,11 +2239,10 @@ export async function executeErenToolCall(input: {
           },
         });
         const payload = { ...result };
-        onEvent?.(
-          "check_completed",
-          `run_command completed (exit ${result.exitCode}) (${result.durationMs}ms)`,
-          payload,
-        );
+        const statusSummary = result.recovery
+          ? `run_command failed (exit ${result.exitCode}, ${result.recovery.category}) (${result.durationMs}ms)`
+          : `run_command completed (exit ${result.exitCode}) (${result.durationMs}ms)`;
+        onEvent?.("check_completed", statusSummary, payload);
         output = payload;
         break;
       }
@@ -2415,6 +2529,17 @@ export async function executeErenToolCall(input: {
         break;
       }
 
+      case "download_file": {
+        output = await executeDownloadFile({
+          session,
+          args,
+          signal,
+          recordChangedFileOnSession,
+          onEvent,
+        });
+        break;
+      }
+
       case "ask_user": {
         const used = session.askedUserCount ?? 0;
         if (used >= EREN_MAX_ASK_USER_CALLS) {
@@ -2477,11 +2602,167 @@ export async function executeErenToolCall(input: {
         break;
       }
 
+      case "set_env": {
+        const shouldDelete = args.delete === true;
+        const rawKey = typeof args.key === "string" ? args.key.trim() : "";
+        const rawDotenv = typeof args.dotenv === "string" ? args.dotenv : "";
+
+        if (shouldDelete) {
+          if (!rawKey) {
+            throw new Error("set_env with delete=true requires a 'key'.");
+          }
+          const delRes = await deleteProjectEnvVar(
+            session.workspaceOwnerId,
+            session.projectId,
+            rawKey,
+          );
+          output = {
+            ok: true,
+            operation: "delete",
+            deleted: delRes.deleted,
+            key: delRes.key,
+            activeKeys: delRes.activeKeys,
+            redacted: true,
+          };
+          break;
+        }
+
+        if (rawDotenv.trim()) {
+          const parsed = parseDotEnvContent(rawDotenv);
+          if (Object.keys(parsed).length === 0) {
+            throw new Error("set_env dotenv payload contained no valid KEY=VALUE entries.");
+          }
+          const batchRes = await setProjectEnvVars(
+            session.workspaceOwnerId,
+            session.projectId,
+            parsed,
+            { source: "dotenv" },
+          );
+          output = {
+            ok: true,
+            operation: "dotenv",
+            updatedKeys: batchRes.updatedKeys,
+            activeKeys: batchRes.activeKeys,
+            redacted: true,
+          };
+          break;
+        }
+
+        if (rawKey) {
+          if (typeof args.value !== "string") {
+            throw new Error("set_env requires a string 'value' when setting 'key'.");
+          }
+          const setRes = await setProjectEnvVar(
+            session.workspaceOwnerId,
+            session.projectId,
+            rawKey,
+            args.value,
+            { source: "set_env" },
+          );
+          output = {
+            ok: true,
+            operation: "set",
+            updatedKeys: [setRes.key],
+            activeKeys: setRes.activeKeys,
+            redacted: true,
+          };
+          break;
+        }
+
+        output = {
+          ok: true,
+          operation: "list",
+          activeKeys: getProjectEnvKeys(session.workspaceOwnerId, session.projectId),
+          redacted: true,
+        };
+        break;
+      }
+
+      case "db_execute": {
+        const shouldReset = args.reset === true;
+        const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
+        if (!shouldReset && !rawQuery) {
+          throw new Error("db_execute requires a non-empty SQL 'query' or reset=true.");
+        }
+        let resetInfo: Awaited<ReturnType<typeof resetProjectDatabase>> | undefined;
+        if (shouldReset) {
+          resetInfo = await resetProjectDatabase(
+            session.workspaceOwnerId,
+            session.projectId,
+          );
+        }
+        if (rawQuery) {
+          const sqlRes = await executeProjectSql(
+            session.workspaceOwnerId,
+            session.projectId,
+            rawQuery,
+          );
+          output = {
+            ...sqlRes,
+            ...(resetInfo ? { reset: true } : {}),
+          };
+        } else {
+          output = {
+            ok: true,
+            engine: "sqlite",
+            reset: true,
+            databaseUrl: resetInfo!.databaseUrl,
+          };
+        }
+        break;
+      }
+
+      case "db_inspect": {
+        output = (await inspectProjectDatabase(
+          session.workspaceOwnerId,
+          session.projectId,
+        )) as unknown as Record<string, unknown>;
+        break;
+      }
+
+      case "summon_titan": {
+        output = await executeSummonTitan({
+          session,
+          args,
+          modelClient: modelClient ?? defaultErenGeminiClient,
+          allDeclarations: getErenFunctionDeclarations(),
+          executeTool: (toolInput) =>
+            executeErenToolCall({
+              ...toolInput,
+              modelClient: modelClient ?? defaultErenGeminiClient,
+            }),
+          config,
+          signal,
+          onEvent,
+        });
+        break;
+      }
+
       default:
         throw new Error(
           `Unknown or disallowed tool '${toolName}'.`,
         );
     }
+
+    const auditTarget =
+      toolName === "set_env"
+        ? String(args.key ?? (args.dotenv ? "dotenv" : "list"))
+        : toolName === "db_execute"
+          ? args.reset === true
+            ? "reset"
+            : "sql"
+          : toolName === "summon_titan"
+            ? `${String(args.titan_name ?? "titan")}:${String(args.execution_mode ?? "")}`
+            : String(
+                args.path ??
+                  args.from_path ??
+                  args.check ??
+                  args.action ??
+                  args.url ??
+                  args.query ??
+                  args.section ??
+                  "",
+              );
 
     await recordGovernanceAudit({
       userId: session.ownerId,
@@ -2492,22 +2773,26 @@ export async function executeErenToolCall(input: {
       status: output.ok === false ? "failed" : "completed",
       metadata: {
         tool: toolName,
-        path: String(args.path ?? args.from_path ?? args.check ?? args.action ?? args.url ?? args.query ?? args.section ?? ""),
+        path: auditTarget.slice(0, 200),
         ok: Boolean(output.ok),
       },
     });
 
+    const safeOutput = redactSecretsInObject(output);
+
     return {
-      ok: output.ok !== false,
-      result: output,
+      ok: safeOutput.ok !== false,
+      result: safeOutput,
       ...(mediaAttachments.length > 0 ? { media: mediaAttachments } : {}),
     };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
       throw error;
     }
-    const message = redactIndependentAgentText(
-      error instanceof Error ? error.message : String(error),
+    const message = redactSecrets(
+      redactIndependentAgentText(
+        error instanceof Error ? error.message : String(error),
+      ),
     );
     const isDenied =
       /Protected path|Unsafe workspace path|escaped its boundary|Wall 3|Disallowed check|Invalid check|Unknown or disallowed tool/i.test(

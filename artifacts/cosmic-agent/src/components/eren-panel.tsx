@@ -7,6 +7,7 @@ import {
   type NarrativeItem,
   type NarrativeRunData,
 } from './narrative-run';
+import { ErenLoadingAnimation, ErenThemeLogo } from './eren-branding';
 
 export interface ErenUsageMetrics {
   inputTokens: number;
@@ -63,10 +64,13 @@ export interface ErenEvent {
     | 'session_resumed'
     | 'undo_completed'
     | 'process_output'
-    | 'terminal_output';
+    | 'terminal_output'
+    | 'usage_recorded';
   turn?: number;
   text?: string;
   message?: string;
+  keyId?: string;
+  keyLabel?: string;
   toolName?: string;
   tool?: string;
   toolCallId?: string;
@@ -106,6 +110,7 @@ export interface ErenTraceData {
   completedAt?: string;
   pausedAt?: string;
   pauseReason?: string;
+  errorCode?: string;
   pendingQuestion?: ErenPendingQuestion;
   summary?: string;
   error?: string;
@@ -115,6 +120,19 @@ export interface ErenTraceData {
   usage: ErenUsageMetrics;
   undoAvailable: boolean;
   events: ErenEvent[];
+}
+
+export function extractErenUsedKeyLabels(events: ErenEvent[]): string[] {
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const event of events) {
+    if (event.type !== 'usage_recorded') continue;
+    const label = typeof event.keyLabel === 'string' ? event.keyLabel.trim() : '';
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    labels.push(label);
+  }
+  return labels;
 }
 
 export function getErenEventSeq(event: Partial<ErenEvent>, fallback = 0): number {
@@ -135,6 +153,116 @@ export function erenEventDedupeKey(sessionId: string, event: Partial<ErenEvent>)
   return `${sid}:${event.type ?? 'event'}:${event.toolCallId ?? ''}:${event.timestamp ?? ''}`;
 }
 
+const TRUNCATED_PLACEHOLDER = '[truncated]';
+
+function isTruncatedPlaceholder(value: unknown): boolean {
+  return typeof value === 'string' && value.trim() === TRUNCATED_PLACEHOLDER;
+}
+
+function sanitizeEventRecord(
+  rec: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!rec) return undefined;
+  let hasUsableValue = false;
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (isTruncatedPlaceholder(v)) continue;
+    cleaned[k] = v;
+    hasUsableValue = true;
+  }
+  return hasUsableValue ? cleaned : undefined;
+}
+
+export function hasTruncatedErenEventFields(raw: Record<string, unknown>): boolean {
+  const checkRec = (obj: unknown): boolean => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    return Object.values(obj as Record<string, unknown>).some((v) => isTruncatedPlaceholder(v));
+  };
+  return (
+    isTruncatedPlaceholder(raw.filePath) ||
+    checkRec(raw.input) ||
+    checkRec(raw.toolArgs) ||
+    checkRec(raw.output)
+  );
+}
+
+export interface ParsedErenSseResult {
+  events: Record<string, unknown>[];
+  remainder: string;
+}
+
+/**
+ * Incrementally parses SSE text chunks into raw Eren event objects.
+ * Handles both LF and CRLF line endings, multi-line `data:` blocks,
+ * `event:` fallback types, `id:` sequence numbers, and wrapped `{ erenEvent }` payloads.
+ */
+export function parseErenSseFrames(
+  chunk: string,
+  prevBuffer = '',
+  flush = false,
+): ParsedErenSseResult {
+  const normalized = (prevBuffer + chunk).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const rawFrames = normalized.split('\n\n');
+  const remainder = flush ? '' : (rawFrames.pop() ?? '');
+  const events: Record<string, unknown>[] = [];
+
+  for (const frame of rawFrames) {
+    if (!frame.trim()) continue;
+    const lines = frame.split('\n');
+    let frameId: number | undefined;
+    let eventName: string | undefined;
+    const dataLines: string[] = [];
+
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('id:')) {
+        const parsedId = Number.parseInt(line.slice(3).trim(), 10);
+        if (Number.isFinite(parsedId)) {
+          frameId = parsedId;
+        }
+      } else if (line.startsWith('event:')) {
+        const ev = line.slice(6).trim();
+        if (ev) eventName = ev;
+      } else if (line.startsWith('data:')) {
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+      }
+    }
+
+    if (dataLines.length === 0) continue;
+    const payloadStr = dataLines.join('\n').trim();
+    if (!payloadStr || payloadStr === '[DONE]') continue;
+
+    try {
+      const parsedRaw = JSON.parse(payloadStr) as Record<string, unknown>;
+      if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) continue;
+      const unwrapped =
+        parsedRaw.erenEvent &&
+        typeof parsedRaw.erenEvent === 'object' &&
+        !Array.isArray(parsedRaw.erenEvent)
+          ? (parsedRaw.erenEvent as Record<string, unknown>)
+          : parsedRaw;
+      const candidate: Record<string, unknown> = { ...unwrapped };
+      if (typeof candidate.type !== 'string' && eventName) {
+        candidate.type = eventName;
+      }
+      if (typeof candidate.type !== 'string') continue;
+      if (
+        frameId !== undefined &&
+        candidate.seq === undefined &&
+        candidate.sequence === undefined
+      ) {
+        candidate.seq = frameId;
+      }
+      events.push(candidate);
+    } catch {
+      // ignore non-JSON or heartbeat frames
+    }
+  }
+
+  return { events, remainder };
+}
+
 export function normalizeErenEvent(raw: Record<string, unknown>, fallbackSessionId = ''): ErenEvent {
   const seqCandidate =
     typeof raw.seq === 'number' && Number.isFinite(raw.seq)
@@ -152,30 +280,40 @@ export function normalizeErenEvent(raw: Record<string, unknown>, fallbackSession
       : typeof raw.tool === 'string'
         ? raw.tool
         : undefined;
-  const toolArgs =
+  const rawToolArgs =
     raw.toolArgs && typeof raw.toolArgs === 'object' && !Array.isArray(raw.toolArgs)
       ? (raw.toolArgs as Record<string, unknown>)
       : raw.input && typeof raw.input === 'object' && !Array.isArray(raw.input)
         ? (raw.input as Record<string, unknown>)
         : undefined;
+  const toolArgs = sanitizeEventRecord(rawToolArgs);
   const text =
-    typeof raw.text === 'string'
+    typeof raw.text === 'string' && !isTruncatedPlaceholder(raw.text)
       ? raw.text
-      : typeof raw.message === 'string'
+      : typeof raw.message === 'string' && !isTruncatedPlaceholder(raw.message)
         ? raw.message
         : undefined;
-  const filePath =
-    typeof raw.filePath === 'string'
-      ? raw.filePath
-      : typeof toolArgs?.path === 'string'
-        ? toolArgs.path
-        : typeof toolArgs?.filePath === 'string'
-          ? toolArgs.filePath
-          : undefined;
-  const outputObj =
+  const rawOutputObj =
     raw.output && typeof raw.output === 'object' && !Array.isArray(raw.output)
       ? (raw.output as Record<string, unknown>)
       : undefined;
+  const outputObj = sanitizeEventRecord(rawOutputObj);
+  const filePathCandidate =
+    typeof raw.filePath === 'string' && !isTruncatedPlaceholder(raw.filePath)
+      ? raw.filePath
+      : typeof toolArgs?.path === 'string' && !isTruncatedPlaceholder(toolArgs.path)
+        ? toolArgs.path
+        : typeof toolArgs?.filePath === 'string' && !isTruncatedPlaceholder(toolArgs.filePath)
+          ? toolArgs.filePath
+          : typeof outputObj?.filePath === 'string' && !isTruncatedPlaceholder(outputObj.filePath)
+            ? outputObj.filePath
+            : undefined;
+  const operationCandidate =
+    typeof raw.operation === 'string'
+      ? (raw.operation as ErenEvent['operation'])
+      : typeof outputObj?.operation === 'string'
+        ? (outputObj.operation as ErenEvent['operation'])
+        : undefined;
   const durationMs =
     typeof raw.durationMs === 'number'
       ? raw.durationMs
@@ -183,9 +321,9 @@ export function normalizeErenEvent(raw: Record<string, unknown>, fallbackSession
         ? outputObj.durationMs
         : undefined;
   const error =
-    typeof raw.error === 'string'
+    typeof raw.error === 'string' && !isTruncatedPlaceholder(raw.error)
       ? raw.error
-      : typeof outputObj?.error === 'string'
+      : typeof outputObj?.error === 'string' && !isTruncatedPlaceholder(outputObj.error)
         ? outputObj.error
         : undefined;
 
@@ -195,9 +333,11 @@ export function normalizeErenEvent(raw: Record<string, unknown>, fallbackSession
     ...(seqCandidate !== undefined ? { seq: seqCandidate, sequence: seqCandidate } : {}),
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : fallbackSessionId,
     ...(toolName !== undefined ? { toolName } : {}),
-    ...(toolArgs !== undefined ? { toolArgs } : {}),
+    ...(toolArgs !== undefined ? { toolArgs, input: toolArgs } : { toolArgs: undefined, input: undefined }),
+    ...(outputObj !== undefined ? { output: outputObj } : rawOutputObj ? { output: undefined } : {}),
     ...(text !== undefined ? { text } : {}),
-    ...(filePath !== undefined ? { filePath } : {}),
+    ...(filePathCandidate !== undefined ? { filePath: filePathCandidate } : { filePath: undefined }),
+    ...(operationCandidate !== undefined ? { operation: operationCandidate } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(error !== undefined ? { error } : {}),
   };
@@ -330,6 +470,13 @@ export function formatErenToolLabel(
     const q = typeof toolArgs?.query === 'string' ? toolArgs.query.trim() : '';
     return q ? `Search web "${q}"` : 'Web search';
   }
+  if (name === 'download_file') {
+    return targetPath ? `Download ${targetPath}` : 'Download file';
+  }
+  if (name === 'summon_titan') {
+    const titan = typeof toolArgs?.titan_name === 'string' ? toolArgs.titan_name.trim() : '';
+    return titan ? `Deploying ${titan}` : 'Deploying Titan';
+  }
   if (name === 'ask_user') {
     const q = typeof toolArgs?.question === 'string' ? toolArgs.question.trim() : '';
     return q ? `Ask user: ${q}` : 'Ask user';
@@ -404,10 +551,12 @@ function resolveToolKindAndVerb(
     return { kind: 'command', verb: 'Run' };
   }
   if (name === 'preview_check' || name === 'preview_screenshot' || name === 'preview_interact') return { kind: 'preview', verb: 'View' };
+  if (name === 'summon_titan') return { kind: 'plan', verb: 'Deploy' };
   if (name === 'update_plan' || name === 'ask_user' || name === 'update_project_notes') return { kind: 'plan', verb: 'Update' };
   if (name === 'multi_edit') return { kind: 'edit', verb: 'Edit' };
   if (name === 'code_outline' || name === 'git_inspect' || name === 'web_fetch') return { kind: 'read', verb: 'Read' };
   if (name === 'find_references' || name === 'web_search') return { kind: 'search', verb: 'Search' };
+  if (name === 'download_file') return { kind: 'create', verb: 'Download' };
   if (name === 'get_diagnostics') return { kind: 'command', verb: 'Run' };
   if (name === 'review_changes') return { kind: 'edit', verb: 'Review' };
   return { kind: nextStatus === 'failed' ? 'error' : undefined, verb: toolName || 'Run' };
@@ -624,7 +773,13 @@ export function buildErenNarrativeRun(
           (event.toolCallId ? pendingCalls.find((call) => call.id === event.toolCallId) : undefined) ??
           [...pendingCalls]
             .reverse()
-            .find((call) => call.tool === 'run_command' || call.tool === 'start_process');
+            .find(
+              (call) =>
+                call.tool === 'run_command' ||
+                call.tool === 'run_check' ||
+                call.tool === 'start_process' ||
+                call.tool === 'get_diagnostics',
+            );
         if (targetCall) {
           const prev = liveTerminalBuffers.get(targetCall.id) ?? '';
           const combined = (prev + chunkText).slice(-8_000);
@@ -779,9 +934,14 @@ export function buildErenNarrativeRun(
               ? Math.max(0, completedTs - startedTs)
               : undefined;
 
+      const rawMsg = typeof event.message === 'string' ? event.message.trim() : '';
+      const isBoilerplateMsg =
+        !rawMsg ||
+        /^[a-z0-9_]+\s+completed\.?$/i.test(rawMsg) ||
+        /^Running\s+[a-z0-9_]+$/i.test(rawMsg);
       const resolvedSummary =
         event.summary ??
-        (typeof event.message === 'string' && event.message.trim() ? event.message.trim() : undefined);
+        (!isBoilerplateMsg ? rawMsg : undefined);
 
       if (existing) {
         existing.status = nextStatus;
@@ -900,6 +1060,7 @@ export interface ErenTranscriptViewProps {
   onSteer?: (instruction: string) => void;
   onOpenPreview?: (files: ErenChangedFile[]) => void;
   onOpenFile?: (path: string) => void;
+  onOpenApiKeys?: () => void;
 }
 
 export function ErenTranscriptView({
@@ -917,6 +1078,7 @@ export function ErenTranscriptView({
   onSteer,
   onOpenPreview,
   onOpenFile,
+  onOpenApiKeys,
 }: ErenTranscriptViewProps) {
   const runData = useMemo(
     () =>
@@ -930,9 +1092,33 @@ export function ErenTranscriptView({
 
   const isRunning = trace.status === 'running';
   const latestEvent = trace.events[trace.events.length - 1];
-  const rawToolLabel =
-    latestEvent?.type === 'tool_started' && (latestEvent.toolName ?? latestEvent.tool)
-      ? formatErenToolLabel(latestEvent.toolName ?? latestEvent.tool, latestEvent.toolArgs ?? latestEvent.input, latestEvent.filePath)
+  const activeRunningCall = useMemo(() => {
+    for (let i = runData.items.length - 1; i >= 0; i -= 1) {
+      const item = runData.items[i];
+      if (item.kind !== 'actions') continue;
+      for (let j = item.calls.length - 1; j >= 0; j -= 1) {
+        if (item.calls[j].status === 'running') {
+          return item.calls[j];
+        }
+      }
+    }
+    return undefined;
+  }, [runData.items]);
+
+  const rawToolLabel = activeRunningCall
+    ? formatErenToolLabel(
+        activeRunningCall.tool,
+        activeRunningCall.args && typeof activeRunningCall.args === 'object' && !Array.isArray(activeRunningCall.args)
+          ? (activeRunningCall.args as Record<string, unknown>)
+          : undefined,
+        activeRunningCall.target,
+      )
+    : latestEvent?.type === 'tool_started' && (latestEvent.toolName ?? latestEvent.tool)
+      ? formatErenToolLabel(
+          latestEvent.toolName ?? latestEvent.tool,
+          latestEvent.toolArgs ?? latestEvent.input,
+          latestEvent.filePath,
+        )
       : '';
   const runningLabel = rawToolLabel
     ? `${rawToolLabel
@@ -947,7 +1133,9 @@ export function ErenTranscriptView({
         .replace(/^Search\s+/i, 'Searching ')}…`
     : latestEvent?.type === 'verification' && latestEvent.summary
       ? latestEvent.summary
-      : 'Working on workspace files…';
+      : latestEvent?.type === 'narration_chunk'
+        ? 'Writing response…'
+        : 'Working on workspace files…';
 
   const durationMs =
     trace.usage.durationMs > 0
@@ -966,6 +1154,11 @@ export function ErenTranscriptView({
 
   const totalAdded = diffFiles.reduce((sum, f) => sum + (f.addedLines ?? 0), 0);
   const totalRemoved = diffFiles.reduce((sum, f) => sum + (f.removedLines ?? 0), 0);
+
+  const usedKeyLabels = useMemo(
+    () => extractErenUsedKeyLabels(trace.events),
+    [trace.events],
+  );
 
   const hasPreviewableChanges =
     trace.changedFiles.length > 0 && revertedFileCount === null;
@@ -1067,8 +1260,12 @@ export function ErenTranscriptView({
         <div className="eren-paused-banner" data-testid="status-eren-paused">
           <span className="eren-paused-label">
             <span>Paused: AI provider rate limit</span>
+            {trace.pauseReason &&
+              trace.pauseReason !== 'AI provider rate limit' && (
+                <small className="eren-paused-detail">{trace.pauseReason}</small>
+              )}
           </span>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <div className="eren-paused-actions" style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
             {onResume && (
               <button
                 type="button"
@@ -1083,6 +1280,20 @@ export function ErenTranscriptView({
                 <span>{resumePending ? 'Resuming…' : 'Resume'}</span>
               </button>
             )}
+            <a
+              href="/settings/api-keys"
+              className="eren-add-keys-link"
+              data-testid="link-eren-add-keys"
+              onClick={(e) => {
+                if (onOpenApiKeys) {
+                  e.preventDefault();
+                  onOpenApiKeys();
+                }
+              }}
+            >
+              <AppIcon name="chrome.key" size={12} />
+              <span>Add your own keys</span>
+            </a>
             {hasPreviewableChanges && onOpenPreview && (
               <button
                 type="button"
@@ -1105,17 +1316,15 @@ export function ErenTranscriptView({
             data-testid="status-eren-running"
           >
             <span className="eren-running-line">
-              <span className="eren-running-pulse" aria-hidden="true" />
-              <AnimatedIcon
-                name={
-                  latestEvent?.type === 'tool_started' && (latestEvent.toolName ?? latestEvent.tool)
-                    ? resolveToolSemanticIcon(latestEvent.toolName ?? latestEvent.tool ?? '')
-                    : 'modes.eren.running'
-                }
-                state="running"
-                mode="loop"
-                size={14}
-              />
+              <ErenThemeLogo size={18} />
+              <span
+                className="eren-running-pulse"
+                data-loader="lottie"
+                data-testid="eren-loading-animation"
+                aria-hidden="true"
+              >
+                <ErenLoadingAnimation size={18} />
+              </span>
               <span>{runningLabel}</span>
             </span>
             {onStop && (
@@ -1193,6 +1402,13 @@ export function ErenTranscriptView({
                 <span>Turns: {trace.usage.turnCount}</span>
                 <span>Tool calls: {trace.usage.toolCallCount}</span>
                 <span>Files changed: {trace.changedFiles.length}</span>
+                {usedKeyLabels.length > 0 && (
+                  <span data-testid="text-eren-used-keys">
+                    Used {usedKeyLabels.length} of your{' '}
+                    {usedKeyLabels.length === 1 ? 'key' : 'keys'} (
+                    {usedKeyLabels.join(', ')})
+                  </span>
+                )}
               </div>
             </details>
             {hasPreviewableChanges && onOpenPreview && (
@@ -1256,6 +1472,31 @@ export function ErenTranscriptView({
   return <NarrativeRun run={runData} afterTranscript={footerNode} onOpenFile={onOpenFile} />;
 }
 
+const COSMIC_SESSION_STORAGE_KEY = 'cosmic_session_token';
+
+function readStoredCosmicSessionToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const token = window.localStorage.getItem(COSMIC_SESSION_STORAGE_KEY);
+    return token && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildErenAuthHeaders(
+  authToken?: string | null,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const effectiveToken = authToken?.trim() || readStoredCosmicSessionToken() || '';
+  if (effectiveToken) {
+    headers['x-cosmic-session'] = effectiveToken;
+    headers.Authorization = `Bearer ${effectiveToken}`;
+  }
+  return headers;
+}
+
 export interface ErenPanelProps {
   sessionId: string | null;
   projectId?: string | null;
@@ -1267,6 +1508,7 @@ export interface ErenPanelProps {
   onOpenFile?: (path: string) => void;
   onStatusChange?: (status: ErenTraceData['status']) => void;
   onChangedFiles?: (files: ErenChangedFile[]) => void;
+  onOpenApiKeys?: () => void;
 }
 
 export function ErenPanel({
@@ -1280,6 +1522,7 @@ export function ErenPanel({
   onOpenFile,
   onStatusChange,
   onChangedFiles,
+  onOpenApiKeys,
 }: ErenPanelProps) {
   const [trace, setTrace] = useState<ErenTraceData | null>(null);
   const [revertedFileCount, setRevertedFileCount] = useState<number | null>(null);
@@ -1299,6 +1542,10 @@ export function ErenPanel({
   onStatusChangeRef.current = onStatusChange;
   const onChangedFilesRef = useRef(onChangedFiles);
   onChangedFilesRef.current = onChangedFiles;
+  const activeTaskRef = useRef(activeTask);
+  activeTaskRef.current = activeTask;
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
 
   useEffect(() => {
     if (trace?.changedFiles) {
@@ -1306,15 +1553,25 @@ export function ErenPanel({
     }
   }, [trace?.changedFiles]);
 
+  useEffect(() => {
+    if (trace?.status) {
+      onStatusChangeRef.current?.(trace.status);
+    }
+  }, [trace?.status]);
+
   const fetchTrace = useCallback(
     async (sid: string) => {
       const response = await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/trace`, {
-        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+        headers: buildErenAuthHeaders(authToken),
         credentials: 'include',
       });
       if (!response.ok) return null;
-      const data = (await response.json()) as ErenTraceData;
-      const rawEvents = Array.isArray(data.events) ? data.events : [];
+      const data = (await response.json()) as ErenTraceData & { trace?: ErenEvent[] };
+      const rawEvents = Array.isArray(data.events)
+        ? data.events
+        : Array.isArray(data.trace)
+          ? data.trace
+          : [];
       const fetchedDeduped = dedupeErenEvents(sid, rawEvents);
       if (fetchedDeduped.length > 0) {
         lastEventIdRef.current = Math.max(
@@ -1330,12 +1587,30 @@ export function ErenPanel({
           prev && prev.sessionId === sid && prev.events.length > 0
             ? dedupeErenEvents(sid, [...fetchedDeduped, ...prev.events])
             : fetchedDeduped;
+        const rawUsage = data.usage as Partial<ErenUsageMetrics> & { turns?: number };
+        const normalizedUsage: ErenUsageMetrics = {
+          inputTokens: rawUsage?.inputTokens ?? prev?.usage.inputTokens ?? 0,
+          cachedTokens: rawUsage?.cachedTokens ?? prev?.usage.cachedTokens ?? 0,
+          outputTokens: rawUsage?.outputTokens ?? prev?.usage.outputTokens ?? 0,
+          totalTokens: rawUsage?.totalTokens ?? prev?.usage.totalTokens ?? 0,
+          durationMs: rawUsage?.durationMs ?? prev?.usage.durationMs ?? 0,
+          turnCount:
+            rawUsage?.turnCount ??
+            rawUsage?.turns ??
+            prev?.usage.turnCount ??
+            0,
+          toolCallCount:
+            rawUsage?.toolCallCount ??
+            mergedEvents.filter((ev) => ev.type === 'tool_started').length,
+        };
         return {
           ...data,
+          narration: Array.isArray(data.narration) ? data.narration : (prev?.narration ?? []),
+          changedFiles: Array.isArray(data.changedFiles) ? data.changedFiles : (prev?.changedFiles ?? []),
+          usage: normalizedUsage,
           events: mergedEvents,
         };
       });
-      onStatusChangeRef.current?.(data.status);
       return {
         ...data,
         events: fetchedDeduped,
@@ -1345,6 +1620,7 @@ export function ErenPanel({
   );
 
   useEffect(() => {
+    setTrace((prev) => (prev && prev.sessionId === sessionId ? prev : null));
     setRevertedFileCount(null);
     setUndoPending(false);
     setStopPending(false);
@@ -1359,7 +1635,7 @@ export function ErenPanel({
         const response = await fetch(
           `${apiBase}/api/eren/terminal/mode`,
           {
-            headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+            headers: buildErenAuthHeaders(authToken),
             credentials: 'include',
           },
         );
@@ -1378,7 +1654,6 @@ export function ErenPanel({
   }, [sessionId, apiBase, authToken]);
 
   useEffect(() => {
-
     if (!sessionId) {
       setTrace(null);
       return;
@@ -1386,10 +1661,22 @@ export function ErenPanel({
 
     let cancelled = false;
     let pollTimer: number | null = null;
+    let hydrateTimer: number | null = null;
     let sseAbort: AbortController | null = null;
 
-    const mergeIncomingEvent = (rawIncoming: ErenEvent) => {
-      const incoming = normalizeErenEvent(rawIncoming as unknown as Record<string, unknown>, sessionId);
+    const scheduleTraceHydrate = () => {
+      if (cancelled || hydrateTimer !== null) return;
+      hydrateTimer = window.setTimeout(() => {
+        hydrateTimer = null;
+        if (!cancelled) {
+          void fetchTrace(sessionId);
+        }
+      }, 120);
+    };
+
+    const mergeIncomingEvent = (rawIncoming: Record<string, unknown>) => {
+      const hadTruncatedFields = hasTruncatedErenEventFields(rawIncoming);
+      const incoming = normalizeErenEvent(rawIncoming, sessionId);
       const seq = getErenEventSeq(incoming, 0);
       if (seq > lastEventIdRef.current) {
         lastEventIdRef.current = seq;
@@ -1403,8 +1690,8 @@ export function ErenPanel({
       setTrace((prev) => {
         const base: ErenTraceData = prev ?? {
           sessionId,
-          projectId: projectId ?? '',
-          task: activeTask ?? 'Working on request…',
+          projectId: projectIdRef.current ?? '',
+          task: activeTaskRef.current ?? 'Working on request…',
           status: 'running',
           createdAt: incoming.timestamp || new Date().toISOString(),
           narration: [],
@@ -1430,7 +1717,20 @@ export function ErenPanel({
         let nextStatus = base.status;
         let nextSummary = base.summary;
         let nextError = base.error;
-        let nextUsage = incoming.usage ?? base.usage;
+        let nextUsage = incoming.usage
+          ? {
+              ...base.usage,
+              ...incoming.usage,
+              turnCount:
+                incoming.usage.turnCount ??
+                (incoming.usage as Partial<ErenUsageMetrics> & { turns?: number }).turns ??
+                base.usage.turnCount ??
+                0,
+              toolCallCount:
+                incoming.usage.toolCallCount ??
+                nextEvents.filter((ev) => ev.type === 'tool_started').length,
+            }
+          : base.usage;
         let nextUndoAvailable = base.undoAvailable;
         let nextPendingQuestion = base.pendingQuestion;
         const nextChangedFiles = [...base.changedFiles];
@@ -1498,7 +1798,6 @@ export function ErenPanel({
           nextUndoAvailable = false;
         }
 
-        onStatusChangeRef.current?.(nextStatus);
         return {
           ...base,
           status: nextStatus,
@@ -1511,20 +1810,25 @@ export function ErenPanel({
           events: nextEvents,
         };
       });
+
+      if (
+        hadTruncatedFields &&
+        (incoming.type === 'tool_started' ||
+          incoming.type === 'tool_completed' ||
+          incoming.type === 'tool_failed' ||
+          incoming.type === 'file_changed')
+      ) {
+        scheduleTraceHydrate();
+      }
     };
 
     const connectSse = async () => {
       try {
         sseAbort = new AbortController();
-        const headers: Record<string, string> = {
+        const headers = buildErenAuthHeaders(authToken, {
           Accept: 'text/event-stream',
-        };
-        if (authToken) {
-          headers.Authorization = `Bearer ${authToken}`;
-        }
-        if (lastEventIdRef.current > 0) {
-          headers['Last-Event-ID'] = String(lastEventIdRef.current);
-        }
+          ...(lastEventIdRef.current > 0 ? { 'Last-Event-ID': String(lastEventIdRef.current) } : {}),
+        });
         const response = await fetch(
           `${apiBase}/api/eren/sessions/${encodeURIComponent(sessionId)}/events`,
           {
@@ -1539,29 +1843,19 @@ export function ErenPanel({
         let buffer = '';
         while (!cancelled) {
           const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() ?? '';
-          for (const frame of frames) {
-            const lines = frame.split('\n');
-            const idLine = lines.find((line) => line.startsWith('id:'));
-            const dataLine = lines.find((line) => line.startsWith('data:'));
-            if (!dataLine) continue;
-            try {
-              const parsed = JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>;
-              if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
-                if (idLine && parsed.seq === undefined && parsed.sequence === undefined) {
-                  const frameId = Number.parseInt(idLine.slice(3).trim(), 10);
-                  if (Number.isFinite(frameId)) {
-                    parsed.seq = frameId;
-                  }
-                }
-                mergeIncomingEvent(parsed as unknown as ErenEvent);
-              }
-            } catch {
-              // ignore non-JSON frames
+          if (done) {
+            const tail = decoder.decode();
+            const flushed = parseErenSseFrames(tail, buffer, true);
+            for (const ev of flushed.events) {
+              mergeIncomingEvent(ev);
             }
+            break;
+          }
+          const decoded = decoder.decode(value, { stream: true });
+          const parsedBatch = parseErenSseFrames(decoded, buffer, false);
+          buffer = parsedBatch.remainder;
+          for (const ev of parsedBatch.events) {
+            mergeIncomingEvent(ev);
           }
         }
       } catch {
@@ -1591,9 +1885,10 @@ export function ErenPanel({
     return () => {
       cancelled = true;
       if (pollTimer !== null) window.clearInterval(pollTimer);
+      if (hydrateTimer !== null) window.clearTimeout(hydrateTimer);
       sseAbort?.abort();
     };
-  }, [sessionId, streamNonce, projectId, activeTask, apiBase, authToken, fetchTrace]);
+  }, [sessionId, streamNonce, apiBase, authToken, fetchTrace]);
 
   const handleUndo = useCallback(async () => {
     if (!sessionId || undoPending) return;
@@ -1603,10 +1898,7 @@ export function ErenPanel({
         `${apiBase}/api/eren/sessions/${encodeURIComponent(sessionId)}/undo`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-          },
+          headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
           credentials: 'include',
         },
       );
@@ -1635,10 +1927,7 @@ export function ErenPanel({
     try {
       await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sessionId)}/cancel`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
+        headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
         credentials: 'include',
       });
       onStop?.();
@@ -1654,10 +1943,7 @@ export function ErenPanel({
     try {
       await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sessionId)}/resume`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
+        headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
         credentials: 'include',
       });
       await fetchTrace(sessionId);
@@ -1676,10 +1962,7 @@ export function ErenPanel({
         `${apiBase}/api/eren/sessions/${encodeURIComponent(sessionId)}/answer`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-          },
+          headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
           credentials: 'include',
           body: JSON.stringify({ answer: clean }),
         },
@@ -1737,6 +2020,7 @@ export function ErenPanel({
       onAnswerQuestion={handleAnswerQuestion}
       onOpenPreview={onOpenPreview}
       onOpenFile={onOpenFile}
+      onOpenApiKeys={onOpenApiKeys}
     />
   );
 }
@@ -1846,6 +2130,7 @@ export interface ErenMultiTurnThreadProps {
   onOpenFile?: (path: string) => void;
   onStatusChange?: (status: ErenTraceData['status']) => void;
   onChangedFiles?: (files: ErenChangedFile[]) => void;
+  onOpenApiKeys?: () => void;
 }
 
 export function ErenMultiTurnThread({
@@ -1859,6 +2144,7 @@ export function ErenMultiTurnThread({
   onOpenFile,
   onStatusChange,
   onChangedFiles,
+  onOpenApiKeys,
 }: ErenMultiTurnThreadProps) {
   const [terminalMode, setTerminalMode] = useState<'shell' | 'checks' | null>(null);
   const [turns, setTurns] = useState<ErenTraceData[]>([]);
@@ -1869,6 +2155,10 @@ export function ErenMultiTurnThread({
   const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const onChangedFilesRef = useRef(onChangedFiles);
+  onChangedFilesRef.current = onChangedFiles;
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
 
   const loadConversation = useCallback(async () => {
     if (!conversationId) return;
@@ -1876,7 +2166,7 @@ export function ErenMultiTurnThread({
       const response = await fetch(
         `${apiBase}/api/eren/conversations/${encodeURIComponent(conversationId)}${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`,
         {
-          headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+          headers: buildErenAuthHeaders(authToken),
           credentials: 'include',
         },
       );
@@ -1888,7 +2178,8 @@ export function ErenMultiTurnThread({
       const rawTurns = data.turns || data.runs || [];
       const normalizedTurns = dedupeErenStoredTurns(rawTurns);
       setTurns(normalizedTurns);
-      if (normalizedTurns.length > 0) {
+      const currentActiveSid = activeSessionIdRef.current?.trim() || '';
+      if (!currentActiveSid && normalizedTurns.length > 0) {
         const latest = normalizedTurns[normalizedTurns.length - 1];
         onStatusChangeRef.current?.(latest.status);
       }
@@ -1906,7 +2197,7 @@ export function ErenMultiTurnThread({
     void (async () => {
       try {
         const res = await fetch(`${apiBase}/api/eren/terminal/mode`, {
-          headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+          headers: buildErenAuthHeaders(authToken),
           credentials: 'include',
         });
         if (res.ok && !cancelled) {
@@ -1936,10 +2227,7 @@ export function ErenMultiTurnThread({
     try {
       const res = await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/undo`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
+        headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
         credentials: 'include',
       });
       if (res.ok) {
@@ -1959,10 +2247,7 @@ export function ErenMultiTurnThread({
     try {
       await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/cancel`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
+        headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
         credentials: 'include',
       });
       await loadConversation();
@@ -1977,10 +2262,7 @@ export function ErenMultiTurnThread({
     try {
       await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/resume`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
+        headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
         credentials: 'include',
       });
       await loadConversation();
@@ -1996,10 +2278,7 @@ export function ErenMultiTurnThread({
     try {
       const res = await fetch(`${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/answer`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
+        headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
         credentials: 'include',
         body: JSON.stringify({ answer: clean }),
       });
@@ -2022,8 +2301,8 @@ export function ErenMultiTurnThread({
   }, [turns]);
 
   useEffect(() => {
-    onChangedFiles?.(allChangedFiles);
-  }, [allChangedFiles, onChangedFiles]);
+    onChangedFilesRef.current?.(allChangedFiles);
+  }, [allChangedFiles]);
 
   const handleOpenPreviewAll = useCallback(() => {
     if (onOpenPreview) {
@@ -2077,6 +2356,7 @@ export function ErenMultiTurnThread({
               onAnswerQuestion={(ans) => handleAnswerQuestion(sid, ans)}
               onOpenPreview={handleOpenPreviewAll}
               onOpenFile={onOpenFile}
+              onOpenApiKeys={onOpenApiKeys}
             />
           </div>
         );
@@ -2096,6 +2376,7 @@ export function ErenMultiTurnThread({
             onOpenFile={onOpenFile}
             onStatusChange={onStatusChange}
             onChangedFiles={onChangedFiles}
+            onOpenApiKeys={onOpenApiKeys}
           />
         </div>
       )}

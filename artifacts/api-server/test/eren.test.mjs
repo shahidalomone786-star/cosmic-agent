@@ -523,6 +523,11 @@ test("STEP 3: Four Hard Walls (1: path traversal, symlink escape, other user's p
       "ask_user",
       "update_project_notes",
       "preview_interact",
+      "download_file",
+      "summon_titan",
+      "set_env",
+      "db_execute",
+      "db_inspect",
     ]);
     const sneakyGitCheck = await executeErenToolCall({
       session: sessionA,

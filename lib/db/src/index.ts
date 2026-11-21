@@ -63,8 +63,14 @@ function reviveDates(obj: any): any {
 }
 
 function loadMockTables(): Map<string, AnyRecord[]> {
+  if (isTestRunner) {
+    const globalHolder = globalThis as { __cosmicTestMockTables?: Map<string, AnyRecord[]> };
+    if (!globalHolder.__cosmicTestMockTables) {
+      globalHolder.__cosmicTestMockTables = new Map<string, AnyRecord[]>();
+    }
+    return globalHolder.__cosmicTestMockTables;
+  }
   const map = new Map<string, AnyRecord[]>();
-  if (isTestRunner) return map;
   const storeFile = resolveDurableStoreFile();
   try {
     if (fs.existsSync(storeFile)) {
@@ -119,12 +125,12 @@ function getColumnMap(table: any): Map<string, { jsKey: string; col: any }> {
 }
 
 function extractConditionTokens(chunk: any, out: any[] = []): any[] {
-  if (!chunk) return out;
+  if (chunk === undefined || chunk === null) return out;
   if (Array.isArray(chunk)) {
     for (const c of chunk) extractConditionTokens(c, out);
     return out;
   }
-  if (chunk.queryChunks) {
+  if (typeof chunk === "object" && chunk.queryChunks) {
     return extractConditionTokens(chunk.queryChunks, out);
   }
   out.push(chunk);
@@ -192,8 +198,11 @@ function evalWhere(
       } else if (item && typeof item === "object" && "value" in item && "encoder" in item) {
         params.push(item.value);
       } else if (item && typeof item === "object" && Array.isArray(item.value)) {
-        const str = item.value.join("");
-        if (str.includes("<=")) op = "<=";
+        const str = item.value.join("").toLowerCase();
+        if (str.includes("is not null")) op = "is_not_null";
+        else if (str.includes("is null")) op = "is_null";
+        else if (str.includes("<>") || str.includes("!=")) op = "!=";
+        else if (str.includes("<=")) op = "<=";
         else if (str.includes(">=")) op = ">=";
         else if (str.includes("<")) op = "<";
         else if (str.includes(">")) op = ">";
@@ -201,19 +210,26 @@ function evalWhere(
         else if (str.includes("=")) op = "=";
       } else if (Array.isArray(item)) {
         params.push(item);
+      } else if (item === null || typeof item === "string" || typeof item === "number" || typeof item === "boolean" || item instanceof Date) {
+        params.push(item);
       }
     }
-    if (cols.length >= 1 && params.length >= 1) {
+    if (cols.length >= 1) {
       const left = resolveVal(cols[0]);
-      const right = params[0];
-      if (op === "=") return left === right;
-      if (op === "<") return left < right;
-      if (op === "<=") return left <= right;
-      if (op === ">") return left > right;
-      if (op === ">=") return left >= right;
-      if (op === "in") {
-        const arr = Array.isArray(right) ? right : params;
-        return arr.includes(left);
+      if (op === "is_null") return left === null || left === undefined;
+      if (op === "is_not_null") return left !== null && left !== undefined;
+      if (params.length >= 1) {
+        const right = params[0];
+        if (op === "=") return left === right;
+        if (op === "!=") return left !== right;
+        if (op === "<") return left < right;
+        if (op === "<=") return left <= right;
+        if (op === ">") return left > right;
+        if (op === ">=") return left >= right;
+        if (op === "in") {
+          const arr = Array.isArray(right) ? right : params;
+          return arr.includes(left);
+        }
       }
     }
   }
@@ -236,17 +252,36 @@ function createMockDb(): NodePgDatabase<typeof schema> {
       if (row[jsKey] === undefined) {
         if (col.default !== undefined && typeof col.default !== "object") {
           row[jsKey] = col.default;
+        } else if (
+          col.default !== undefined &&
+          col.default !== null &&
+          typeof col.default === "object" &&
+          !Array.isArray(col.default) &&
+          !(col.default instanceof Date) &&
+          !("queryChunks" in col.default)
+        ) {
+          row[jsKey] = { ...col.default };
         } else if (col.hasDefault && /At$|created|updated/i.test(jsKey)) {
           row[jsKey] = now;
         } else if (col.hasDefault && jsKey === "error") {
           row[jsKey] = false;
-        } else if (col.hasDefault && (jsKey === "metadata" || jsKey === "payload")) {
+        } else if (col.hasDefault && (jsKey === "metadata" || jsKey === "payload" || jsKey === "cooldowns")) {
           row[jsKey] = {};
         } else if (col.hasDefault && jsKey === "votes") {
           row[jsKey] = [];
-        } else if (col.hasDefault && (jsKey === "attempts" || jsKey === "position" || jsKey === "retryCount" || jsKey === "successCount" || jsKey === "failureCount")) {
+        } else if (
+          col.hasDefault &&
+          (jsKey === "attempts" ||
+            jsKey === "position" ||
+            jsKey === "retryCount" ||
+            jsKey === "successCount" ||
+            jsKey === "failureCount" ||
+            jsKey === "requests" ||
+            jsKey === "tokens" ||
+            jsKey === "errors")
+        ) {
           row[jsKey] = 0;
-        } else if (col.hasDefault && jsKey === "version") {
+        } else if (col.hasDefault && (jsKey === "version" || jsKey === "keyVersion")) {
           row[jsKey] = 1;
         } else if (col.hasDefault && jsKey === "id") {
           row[jsKey] = crypto.randomUUID();
@@ -255,10 +290,75 @@ function createMockDb(): NodePgDatabase<typeof schema> {
         }
       }
     }
-    if (row.createdAt === undefined) row.createdAt = now;
-    if (row.updatedAt === undefined) row.updatedAt = now;
+    const tableName = getTableName(table);
+    if (tableName !== "user_key_daily_usage") {
+      if (row.createdAt === undefined && colMap.has("created_at")) row.createdAt = now;
+      if (row.updatedAt === undefined && colMap.has("updated_at")) row.updatedAt = now;
+    }
     return row;
   };
+
+  const resolvePatchField = (existingRow: AnyRecord, table: any, key: string, value: any): any => {
+    if (value && typeof value === "object" && Array.isArray(value.queryChunks)) {
+      const flat = extractConditionTokens(value);
+      const cols: any[] = [];
+      const nums: number[] = [];
+      for (const item of flat) {
+        if (item && typeof item === "object" && "name" in item && "table" in item) {
+          cols.push(item);
+        } else if (item && typeof item === "object" && "value" in item && "encoder" in item && typeof item.value === "number") {
+          nums.push(item.value);
+        } else if (typeof item === "number") {
+          nums.push(item);
+        }
+      }
+      if (cols.length >= 1 && nums.length >= 1) {
+        const colMap = getColumnMap(table);
+        const jsKey = colMap.get(cols[0].name)?.jsKey ?? key;
+        const base = typeof existingRow[jsKey] === "number" ? existingRow[jsKey] : 0;
+        return base + nums.reduce((sum, n) => sum + n, 0);
+      }
+    }
+    return value;
+  };
+
+  const applyPatch = (existingRow: AnyRecord, table: any, patch: AnyRecord): AnyRecord => {
+    const out: AnyRecord = { ...existingRow };
+    for (const [key, value] of Object.entries(patch)) {
+      out[key] = resolvePatchField(existingRow, table, key, value);
+    }
+    return out;
+  };
+
+  const parseOrderSpecs = (orderArgs: any[]): Array<{ colName: string; jsKey?: string; dir: "asc" | "desc" }> => {
+    const specs: Array<{ colName: string; jsKey?: string; dir: "asc" | "desc" }> = [];
+    for (const arg of orderArgs) {
+      if (!arg) continue;
+      if (typeof arg === "object" && "name" in arg && "table" in arg) {
+        const colMap = getColumnMap(arg.table);
+        specs.push({ colName: arg.name, jsKey: colMap.get(arg.name)?.jsKey, dir: "asc" });
+        continue;
+      }
+      const flat = extractConditionTokens(arg);
+      let colObj: any = null;
+      let dir: "asc" | "desc" = "asc";
+      for (const item of flat) {
+        if (item && typeof item === "object" && "name" in item && "table" in item) {
+          colObj = item;
+        } else if (item && typeof item === "object" && Array.isArray(item.value)) {
+          const text = item.value.join("").toLowerCase();
+          if (text.includes("desc")) dir = "desc";
+        }
+      }
+      if (colObj) {
+        const colMap = getColumnMap(colObj.table);
+        specs.push({ colName: colObj.name, jsKey: colMap.get(colObj.name)?.jsKey, dir });
+      }
+    }
+    return specs;
+  };
+
+  let txQueue = Promise.resolve<any>(undefined);
 
   const projectRow = (row: AnyRecord, shape?: AnyRecord, joinedRows?: Map<string, AnyRecord>): AnyRecord => {
     if (!shape) return { ...row };
@@ -297,11 +397,12 @@ function createMockDb(): NodePgDatabase<typeof schema> {
       let fromTable: any = null;
       let whereCond: any = null;
       let limitCount: number | null = null;
+      let orderArgs: any[] = [];
       const joins: Array<{ table: any; cond: any }> = [];
 
       const executeSelect = () => {
         const baseRows = getRows(fromTable);
-        const results: AnyRecord[] = [];
+        const matchedPairs: Array<{ base: AnyRecord; projected: AnyRecord }> = [];
         for (const baseRow of baseRows) {
           const joinedMap = new Map<string, AnyRecord>();
           joinedMap.set(getTableName(fromTable), baseRow);
@@ -331,9 +432,27 @@ function createMockDb(): NodePgDatabase<typeof schema> {
           const combined = { ...baseRow };
           for (const jr of joinedMap.values()) Object.assign(combined, jr);
           if (evalWhere(combined, whereCond, fromTable, joinedMap)) {
-            results.push(projectRow(baseRow, shape, joinedMap));
+            matchedPairs.push({ base: combined, projected: projectRow(baseRow, shape, joinedMap) });
           }
         }
+        const specs = parseOrderSpecs(orderArgs);
+        if (specs.length > 0) {
+          matchedPairs.sort((a, b) => {
+            for (const spec of specs) {
+              const av = (spec.jsKey ? a.base[spec.jsKey] : undefined) ?? a.base[spec.colName];
+              const bv = (spec.jsKey ? b.base[spec.jsKey] : undefined) ?? b.base[spec.colName];
+              if (av === bv) continue;
+              if (av === null || av === undefined) return spec.dir === "asc" ? -1 : 1;
+              if (bv === null || bv === undefined) return spec.dir === "asc" ? 1 : -1;
+              const aVal = av instanceof Date ? av.getTime() : av;
+              const bVal = bv instanceof Date ? bv.getTime() : bv;
+              if (aVal < bVal) return spec.dir === "asc" ? -1 : 1;
+              if (aVal > bVal) return spec.dir === "asc" ? 1 : -1;
+            }
+            return 0;
+          });
+        }
+        const results = matchedPairs.map((p) => p.projected);
         return limitCount != null ? results.slice(0, limitCount) : results;
       };
 
@@ -354,12 +473,16 @@ function createMockDb(): NodePgDatabase<typeof schema> {
         whereCond = cond;
         return chain;
       };
-      chain.orderBy = () => chain;
+      chain.orderBy = (...args: any[]) => {
+        orderArgs = args;
+        return chain;
+      };
       chain.limit = (n: number) => {
         limitCount = n;
         return chain;
       };
       chain.offset = () => chain;
+      chain.for = () => chain;
       return chain;
     },
 
@@ -396,6 +519,27 @@ function createMockDb(): NodePgDatabase<typeof schema> {
               throw err;
             }
           }
+          if (tableName === "user_api_keys") {
+            const dup = rows.find(
+              (r) =>
+                r.ownerId === item.ownerId &&
+                r.provider === item.provider &&
+                r.fingerprint === item.fingerprint,
+            );
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint user_api_keys_owner_provider_fingerprint_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+            const ownerCount = rows.filter((r) => r.ownerId === item.ownerId).length;
+            if (!dup && ownerCount >= 100) {
+              const err: any = new Error("Maximum of 100 API keys per user exceeded");
+              err.code = "P0001";
+              throw err;
+            }
+          }
           const existingIdx = rows.findIndex(
             (r) =>
               (item.id && r.id === item.id) ||
@@ -411,11 +555,22 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 r.projectId === item.projectId &&
                 r.path === item.path) ||
               (tableName === "github_credentials" && item.userId && r.userId === item.userId) ||
-              (tableName === "user_secrets" && item.userId && r.userId === item.userId && r.name === item.name),
+              (tableName === "user_secrets" && item.userId && r.userId === item.userId && r.name === item.name) ||
+              (tableName === "user_api_keys" &&
+                item.ownerId &&
+                r.ownerId === item.ownerId &&
+                r.provider === item.provider &&
+                r.fingerprint === item.fingerprint) ||
+              (tableName === "user_key_settings" && item.ownerId && r.ownerId === item.ownerId) ||
+              (tableName === "user_key_daily_usage" &&
+                item.keyId &&
+                item.day &&
+                r.keyId === item.keyId &&
+                r.day === item.day),
           );
           if (existingIdx >= 0) {
             if (conflictSet) {
-              rows[existingIdx] = { ...rows[existingIdx], ...conflictSet };
+              rows[existingIdx] = applyPatch(rows[existingIdx], table, conflictSet);
               inserted.push(projectRow(rows[existingIdx], returnShape));
             } else if (ignoreConflict) {
               inserted.push(projectRow(rows[existingIdx], returnShape));
@@ -426,6 +581,23 @@ function createMockDb(): NodePgDatabase<typeof schema> {
           } else {
             rows.push(item);
             inserted.push(projectRow(item, returnShape));
+            if (tableName === "user_key_events" && item.ownerId) {
+              const ownerIndices: number[] = [];
+              rows.forEach((r, idx) => {
+                if (r.ownerId === item.ownerId) ownerIndices.push(idx);
+              });
+              if (ownerIndices.length > 200) {
+                const sortedByNewest = ownerIndices.sort((ia, ib) => {
+                  const ta = rows[ia].createdAt instanceof Date ? rows[ia].createdAt.getTime() : 0;
+                  const tb = rows[ib].createdAt instanceof Date ? rows[ib].createdAt.getTime() : 0;
+                  return tb - ta;
+                });
+                const toRemove = new Set(sortedByNewest.slice(200));
+                for (let idx = rows.length - 1; idx >= 0; idx -= 1) {
+                  if (toRemove.has(idx)) rows.splice(idx, 1);
+                }
+              }
+            }
           }
         }
         saveMockTables(tables);
@@ -463,7 +635,7 @@ function createMockDb(): NodePgDatabase<typeof schema> {
         const updated: AnyRecord[] = [];
         for (let i = 0; i < rows.length; i++) {
           if (evalWhere(rows[i], whereCond, table)) {
-            rows[i] = { ...rows[i], ...patch };
+            rows[i] = applyPatch(rows[i], table, patch);
             updated.push(projectRow(rows[i], returnShape));
           }
         }
@@ -493,11 +665,47 @@ function createMockDb(): NodePgDatabase<typeof schema> {
 
       const executeDelete = () => {
         const rows = getRows(table);
+        const tableName = getTableName(table);
         const removed: AnyRecord[] = [];
         for (let i = rows.length - 1; i >= 0; i--) {
           if (evalWhere(rows[i], whereCond, table)) {
             const [del] = rows.splice(i, 1);
             removed.push(projectRow(del, returnShape));
+            if (tableName === "users" && del?.id) {
+              for (const childTableName of [
+                "sessions",
+                "workspace_projects",
+                "workspace_members",
+                "github_credentials",
+                "user_secrets",
+                "user_api_keys",
+                "user_key_settings",
+                "user_key_events",
+                "user_key_daily_usage",
+              ]) {
+                const childRows = tables.get(childTableName);
+                if (!childRows) continue;
+                for (let j = childRows.length - 1; j >= 0; j -= 1) {
+                  if (childRows[j]?.ownerId === del.id || childRows[j]?.userId === del.id) {
+                    childRows.splice(j, 1);
+                  }
+                }
+              }
+            }
+            if (tableName === "user_api_keys" && del?.id) {
+              const usageRows = tables.get("user_key_daily_usage");
+              if (usageRows) {
+                for (let j = usageRows.length - 1; j >= 0; j -= 1) {
+                  if (usageRows[j]?.keyId === del.id) usageRows.splice(j, 1);
+                }
+              }
+              const eventRows = tables.get("user_key_events");
+              if (eventRows) {
+                for (const ev of eventRows) {
+                  if (ev.keyId === del.id) ev.keyId = null;
+                }
+              }
+            }
           }
         }
         saveMockTables(tables);
@@ -517,7 +725,11 @@ function createMockDb(): NodePgDatabase<typeof schema> {
     },
 
     execute: async () => ({ rows: [{ "?column?": 1 }], rowCount: 1 }),
-    transaction: async (fn: (tx: any) => Promise<any>) => fn(mock),
+    transaction: async (fn: (tx: any) => Promise<any>) => {
+      const run = txQueue.catch(() => undefined).then(() => fn(mock));
+      txQueue = run;
+      return run;
+    },
     query: new Proxy(
       {},
       {
@@ -538,6 +750,7 @@ function createMockDb(): NodePgDatabase<typeof schema> {
 
 let pool: PgPoolLike;
 let db: NodePgDatabase<typeof schema>;
+let dbStorageMode: "persistent" | "temporary" = "persistent";
 
 try {
   if (!process.env.DATABASE_URL) {
@@ -548,8 +761,10 @@ try {
   const { drizzle } = req("drizzle-orm/node-postgres") as typeof import("drizzle-orm/node-postgres");
   pool = new Pool({ connectionString: process.env.DATABASE_URL });
   db = drizzle(pool as any, { schema });
+  dbStorageMode = "persistent";
 } catch {
   console.warn("[AI Studio] Database not connected — using mock");
+  dbStorageMode = "temporary";
   pool = {
     query: async () => ({ rows: [], rowCount: 0 }),
     connect: async () => ({
@@ -562,7 +777,15 @@ try {
   db = createMockDb();
 }
 
+export function getDbStorageMode(): "persistent" | "temporary" {
+  return dbStorageMode;
+}
+
+export function isTemporaryDbFallback(): boolean {
+  return dbStorageMode === "temporary";
+}
+
 export { pool, db };
 export * from "./schema/index";
 export * from "./schema/independent-agent";
-export { and, desc, eq } from "drizzle-orm";
+export { and, asc, desc, eq, isNull, ne, or, sql } from "drizzle-orm";

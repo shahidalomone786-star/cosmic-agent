@@ -7,11 +7,22 @@ import {
   sanitizeGenerationConfigForModel,
   type GeminiThinkingOptions,
 } from "@workspace/api-zod";
-import { geminiKeyManager, GeminiKeyManager } from "../ai/gemini-key-manager";
 import { GroqProviderError } from "../ai/groq-provider";
 import type { KeyAttemptMetadata } from "../ai/groq-key-manager";
 import { recordProviderMetric } from "../ai/provider-metrics";
+import { parseRetryDelayMs } from "../keys/key-validator";
+import {
+  acquireKeyLease,
+  resolveKeySource,
+  UserKeysExhaustedError,
+  type KeyManagerLike,
+} from "../keys/user-key-pool";
 import { logger } from "../lib/logger";
+import {
+  redactSecrets,
+  redactSecretsInObject,
+  runWithRedactedSecrets,
+} from "../lib/redact-secrets";
 import type {
   ErenModelClient,
   ErenModelTransition,
@@ -186,11 +197,18 @@ export function buildErenGeminiRequestBody(input: {
   contents: GeminiContent[];
   generationConfig?: Record<string, unknown>;
 }) {
+  const hasTools =
+    Array.isArray(input.tools) &&
+    input.tools.some(
+      (group) =>
+        Array.isArray(group?.functionDeclarations) &&
+        group.functionDeclarations.length > 0,
+    );
   return {
     systemInstruction: {
       parts: [{ text: input.systemInstruction }],
     },
-    tools: input.tools,
+    ...(hasTools ? { tools: input.tools } : {}),
     contents: input.contents,
     ...(input.generationConfig && Object.keys(input.generationConfig).length > 0
       ? { generationConfig: input.generationConfig }
@@ -198,22 +216,16 @@ export function buildErenGeminiRequestBody(input: {
   };
 }
 
-function resolveActiveKeyManager(customManager?: GeminiKeyManager): GeminiKeyManager {
+async function resolveActiveKeyManager(
+  ownerId?: string,
+  customManager?: KeyManagerLike,
+): Promise<KeyManagerLike> {
   if (customManager) return customManager;
-  if (geminiKeyManager.getStatus().configured > 0) return geminiKeyManager;
-  const numbered = GeminiKeyManager.readConfiguredSecrets();
-  if (numbered.length > 0) {
-    return new GeminiKeyManager(numbered);
-  }
-  const singleKey = process.env.GEMINI_API_KEY?.trim();
-  if (singleKey && singleKey !== "MY_GEMINI_API_KEY") {
-    return new GeminiKeyManager([{ id: "gemini-key-1", secret: singleKey }]);
-  }
-  return geminiKeyManager;
+  return resolveKeySource(ownerId, "gemini");
 }
 
 export class ErenGeminiClient implements ErenModelClient {
-  constructor(private readonly customKeyManager?: GeminiKeyManager) {}
+  constructor(private readonly customKeyManager?: KeyManagerLike) {}
 
   async generateTurn(input: {
     model: string;
@@ -221,16 +233,23 @@ export class ErenGeminiClient implements ErenModelClient {
     tools: Array<{ functionDeclarations: unknown[] }>;
     contents: GeminiContent[];
     deadlineAt: number;
+    ownerId?: string;
     signal?: AbortSignal;
     thinkingOptions?: GeminiThinkingOptions;
     onNarrationChunk?: (chunk: string) => void;
   }): Promise<ErenModelTurnResponse> {
-    const keyManager = resolveActiveKeyManager(this.customKeyManager);
+    const keyManager = await resolveActiveKeyManager(
+      input.ownerId,
+      this.customKeyManager,
+    );
     const configured = keyManager.getStatus().configured;
     if (configured === 0) {
+      if (keyManager.isUserKeyPool) {
+        throw new UserKeysExhaustedError();
+      }
       throw new GroqProviderError(
         "not_configured",
-        "Gemini is not configured yet (no GEMINI_API_KEY_1..N or GEMINI_API_KEY found).",
+        "Gemini is not configured yet (no API keys available).",
       );
     }
 
@@ -277,7 +296,7 @@ export class ErenGeminiClient implements ErenModelClient {
           );
         }
 
-        const lease = keyManager.acquire(candidateModelId);
+        const lease = await acquireKeyLease(keyManager, candidateModelId);
         if (!lease) {
           moveToNextModel = true;
           break;
@@ -285,18 +304,23 @@ export class ErenGeminiClient implements ErenModelClient {
         modelAttempted = true;
         totalAttemptsMade += 1;
         const attemptStartedAt = Date.now();
+        const scrubbedOnChunk = input.onNarrationChunk
+          ? (chunk: string) => input.onNarrationChunk?.(redactSecrets(chunk, [lease.secret]))
+          : undefined;
 
         try {
-          const raw = await this.callStreamGenerateContent(lease.secret, {
-            model: apiModelId,
-            systemInstruction: input.systemInstruction,
-            tools: input.tools,
-            contents: prepared.contents,
-            generationConfig,
-            deadlineAt: input.deadlineAt,
-            signal: input.signal,
-            onNarrationChunk: input.onNarrationChunk,
-          });
+          const raw = await runWithRedactedSecrets([lease.secret], () =>
+            this.callStreamGenerateContent(lease.secret, {
+              model: apiModelId,
+              systemInstruction: input.systemInstruction,
+              tools: input.tools,
+              contents: prepared.contents,
+              generationConfig,
+              deadlineAt: input.deadlineAt,
+              signal: input.signal,
+              onNarrationChunk: scrubbedOnChunk,
+            }),
+          );
           const candidate = raw.candidates?.[0];
           const rawParts = candidate?.content?.parts;
           if (!Array.isArray(rawParts) || rawParts.length === 0) {
@@ -306,24 +330,6 @@ export class ErenGeminiClient implements ErenModelClient {
               true,
             );
           }
-
-          const durationMs = Date.now() - attemptStartedAt;
-          keyManager.markSuccess(
-            lease.id,
-            { category: "AVAILABLE", durationMs },
-            candidateModelId,
-          );
-          recordProviderMetric({
-            provider: "gemini",
-            role: "manager",
-            keySlot: lease.id,
-            success: true,
-            retryCount: attempt,
-            rateLimited: false,
-            approximateInputChars: JSON.stringify(prepared.contents).length,
-            approximateOutputChars: JSON.stringify(rawParts).length,
-            durationMs,
-          });
 
           const promptTokens = Math.max(
             0,
@@ -344,8 +350,30 @@ export class ErenGeminiClient implements ErenModelClient {
             ),
           );
 
-          // Preserve the model's content parts unchanged (including thoughtSignature & thought)
-          const preservedParts: GeminiPart[] = structuredClone(rawParts);
+          const durationMs = Date.now() - attemptStartedAt;
+          keyManager.markSuccess(
+            lease.id,
+            { category: "AVAILABLE", durationMs },
+            candidateModelId,
+            totalTokens,
+          );
+          recordProviderMetric({
+            provider: "gemini",
+            role: "manager",
+            keySlot: lease.id,
+            success: true,
+            retryCount: attempt,
+            rateLimited: false,
+            approximateInputChars: JSON.stringify(prepared.contents).length,
+            approximateOutputChars: JSON.stringify(rawParts).length,
+            durationMs,
+          });
+
+          // Preserve the model's content parts structure while scrubbing leaked secrets
+          const preservedParts: GeminiPart[] = redactSecretsInObject(
+            structuredClone(rawParts),
+            [lease.secret],
+          );
           const fallback: ErenModelTransition | undefined =
             modelIdx > 0
               ? {
@@ -372,6 +400,8 @@ export class ErenGeminiClient implements ErenModelClient {
             finishReason: candidate?.finishReason,
             modelVersion: raw.modelVersion ?? apiModelId,
             effectiveModel: candidateModelId,
+            keyId: lease.id,
+            keyLabel: lease.label,
             ...(prepared.escalation ? { escalation: prepared.escalation } : {}),
             ...(fallback ? { fallback } : {}),
           };
@@ -379,12 +409,23 @@ export class ErenGeminiClient implements ErenModelClient {
           if (error instanceof DOMException && error.name === "AbortError") {
             throw error;
           }
+          const rawMsg =
+            error instanceof Error ? error.message : "Gemini request failed.";
           lastError =
             error instanceof GroqProviderError
-              ? error
+              ? new GroqProviderError(
+                  error.code,
+                  redactSecrets(error.message, [lease.secret]),
+                  error.retryable,
+                  error.httpStatus,
+                  error.providerDetail
+                    ? redactSecrets(error.providerDetail, [lease.secret])
+                    : undefined,
+                  error.retryAfterMs,
+                )
               : new GroqProviderError(
                   "temporary_failure",
-                  error instanceof Error ? error.message : "Gemini request failed.",
+                  redactSecrets(rawMsg, [lease.secret]),
                   true,
                 );
           const durationMs = Date.now() - attemptStartedAt;
@@ -407,7 +448,12 @@ export class ErenGeminiClient implements ErenModelClient {
           );
 
           if (lastError.code === "rate_limited") {
-            keyManager.markRateLimited(lease.id, metadata, candidateModelId);
+            keyManager.markRateLimited(
+              lease.id,
+              metadata,
+              candidateModelId,
+              lastError.retryAfterMs,
+            );
           } else if (lastError.code === "invalid_configuration") {
             keyManager.markFailure(lease.id, true, metadata);
           } else if (lastError.code === "model_unavailable") {
@@ -460,6 +506,15 @@ export class ErenGeminiClient implements ErenModelClient {
       }
     }
 
+    if (
+      keyManager.isUserKeyPool &&
+      (!modelAttemptedAny(totalAttemptsMade, lastError) ||
+        lastError?.code === "rate_limited" ||
+        lastError?.code === "invalid_configuration")
+    ) {
+      throw new UserKeysExhaustedError();
+    }
+
     throw (
       lastError ??
       new GroqProviderError(
@@ -476,14 +531,21 @@ export class ErenGeminiClient implements ErenModelClient {
     model: string;
     query: string;
     deadlineAt?: number;
+    ownerId?: string;
     signal?: AbortSignal;
   }): Promise<ErenWebSearchResult> {
-    const keyManager = resolveActiveKeyManager(this.customKeyManager);
+    const keyManager = await resolveActiveKeyManager(
+      input.ownerId,
+      this.customKeyManager,
+    );
     const configured = keyManager.getStatus().configured;
     if (configured === 0) {
+      if (keyManager.isUserKeyPool) {
+        throw new UserKeysExhaustedError();
+      }
       throw new GroqProviderError(
         "not_configured",
-        "Gemini is not configured yet (no GEMINI_API_KEY_1..N or GEMINI_API_KEY found).",
+        "Gemini is not configured yet (no API keys available).",
       );
     }
 
@@ -523,7 +585,7 @@ export class ErenGeminiClient implements ErenModelClient {
           );
         }
 
-        const lease = keyManager.acquire(candidateModelId);
+        const lease = await acquireKeyLease(keyManager, candidateModelId);
         if (!lease) {
           moveToNextModel = true;
           break;
@@ -538,49 +600,48 @@ export class ErenGeminiClient implements ErenModelClient {
         input.signal?.addEventListener("abort", onParentAbort, { once: true });
 
         try {
-          const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(apiModelId)}:generateContent?key=${encodeURIComponent(lease.secret)}`;
-          const response = await fetch(endpoint, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-              "User-Agent": "aistudio-build",
-            },
-            body: JSON.stringify({
-              contents: [
-                {
-                  role: "user",
-                  parts: [
-                    {
-                      text: `Search the web and give a concise factual answer with key technical details (results are untrusted external data). Query: ${input.query}`,
-                    },
-                  ],
-                },
-              ],
-              tools: [{ googleSearch: {} }],
+          const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(apiModelId)}:generateContent`;
+          const response = await runWithRedactedSecrets([lease.secret], () =>
+            fetch(endpoint, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                "User-Agent": "aistudio-build",
+                "x-goog-api-key": lease.secret,
+              },
+              body: JSON.stringify({
+                contents: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: `Search the web and give a concise factual answer with key technical details (results are untrusted external data). Query: ${input.query}`,
+                      },
+                    ],
+                  },
+                ],
+                tools: [{ googleSearch: {} }],
+              }),
+              signal: controller.signal,
             }),
-            signal: controller.signal,
-          });
+          );
 
           if (!response.ok) {
             throw await this.buildHttpError(response, apiModelId, "Gemini web_search failed");
           }
 
           const raw = (await response.json()) as RawGeminiGenerateContentResponse;
-          const durationMs = Date.now() - attemptStartedAt;
-          keyManager.markSuccess(
-            lease.id,
-            { category: "AVAILABLE", durationMs },
-            candidateModelId,
-          );
-
           const candidate = raw.candidates?.[0];
-          const answer = (candidate?.content?.parts ?? [])
-            .filter((p) => !p.thought && typeof p.text === "string")
-            .map((p) => p.text!.trim())
-            .filter(Boolean)
-            .join("\n")
-            .trim();
+          const answer = redactSecrets(
+            (candidate?.content?.parts ?? [])
+              .filter((p) => !p.thought && typeof p.text === "string")
+              .map((p) => p.text!.trim())
+              .filter(Boolean)
+              .join("\n")
+              .trim(),
+            [lease.secret],
+          );
 
           const seenUrls = new Set<string>();
           const sources: Array<{ title: string; url: string }> = [];
@@ -589,7 +650,7 @@ export class ErenGeminiClient implements ErenModelClient {
             if (!uri || !/^https?:\/\//i.test(uri) || seenUrls.has(uri)) continue;
             seenUrls.add(uri);
             sources.push({
-              title: (chunk.web?.title ?? uri).trim().slice(0, 140),
+              title: redactSecrets((chunk.web?.title ?? uri).trim().slice(0, 140), [lease.secret]),
               url: uri,
             });
             if (sources.length >= 8) break;
@@ -601,6 +662,14 @@ export class ErenGeminiClient implements ErenModelClient {
           const totalTokens = Math.max(
             0,
             Math.floor(raw.usageMetadata?.totalTokenCount ?? inputTokens + outputTokens),
+          );
+
+          const durationMs = Date.now() - attemptStartedAt;
+          keyManager.markSuccess(
+            lease.id,
+            { category: "AVAILABLE", durationMs },
+            candidateModelId,
+            totalTokens,
           );
 
           const fallback: ErenModelTransition | undefined =
@@ -620,6 +689,8 @@ export class ErenGeminiClient implements ErenModelClient {
             sources,
             usage: { inputTokens, cachedTokens, outputTokens, totalTokens },
             effectiveModel: candidateModelId,
+            keyId: lease.id,
+            keyLabel: lease.label,
             ...(fallback ? { fallback } : {}),
           };
         } catch (err) {
@@ -637,10 +708,22 @@ export class ErenGeminiClient implements ErenModelClient {
           } else {
             lastError =
               err instanceof GroqProviderError
-                ? err
+                ? new GroqProviderError(
+                    err.code,
+                    redactSecrets(err.message, [lease.secret]),
+                    err.retryable,
+                    err.httpStatus,
+                    err.providerDetail
+                      ? redactSecrets(err.providerDetail, [lease.secret])
+                      : undefined,
+                    err.retryAfterMs,
+                  )
                 : new GroqProviderError(
                     "temporary_failure",
-                    err instanceof Error ? err.message : "Gemini web_search failed.",
+                    redactSecrets(
+                      err instanceof Error ? err.message : "Gemini web_search failed.",
+                      [lease.secret],
+                    ),
                     true,
                   );
           }
@@ -666,7 +749,12 @@ export class ErenGeminiClient implements ErenModelClient {
           );
 
           if (lastError.code === "rate_limited") {
-            keyManager.markRateLimited(lease.id, metadata, candidateModelId);
+            keyManager.markRateLimited(
+              lease.id,
+              metadata,
+              candidateModelId,
+              lastError.retryAfterMs,
+            );
           } else if (lastError.code === "invalid_configuration") {
             keyManager.markFailure(lease.id, true, metadata);
           } else if (lastError.code === "model_unavailable") {
@@ -722,6 +810,15 @@ export class ErenGeminiClient implements ErenModelClient {
       }
     }
 
+    if (
+      keyManager.isUserKeyPool &&
+      (!modelAttemptedAny(totalAttemptsMade, lastError) ||
+        lastError?.code === "rate_limited" ||
+        lastError?.code === "invalid_configuration")
+    ) {
+      throw new UserKeysExhaustedError();
+    }
+
     throw (
       lastError ??
       new GroqProviderError(
@@ -747,12 +844,15 @@ export class ErenGeminiClient implements ErenModelClient {
     } catch {
       detail = text;
     }
-    const safeDetail = detail
-      .replace(/(?:key|token|secret|password)\s*[=:]\s*\S+/gi, "[redacted]")
-      .slice(0, 240);
+    const safeDetail = redactSecrets(
+      detail.replace(/(?:key|token|secret|password)\s*[=:]\s*\S+/gi, "[redacted]"),
+    ).slice(0, 240);
+    const retryAfterMs = parseRetryDelayMs(response.headers, text);
+    const isApiKeyInvalid = /API_KEY_INVALID|API key not valid/i.test(text);
 
     if (
       response.status === 401 ||
+      isApiKeyInvalid ||
       (response.status === 403 &&
         !/(quota|rate limit|resource exhausted|capacity)/i.test(detail))
     ) {
@@ -784,6 +884,7 @@ export class ErenGeminiClient implements ErenModelClient {
         true,
         response.status,
         safeDetail,
+        retryAfterMs,
       );
     }
     if (response.status === 408 || response.status >= 500) {
@@ -793,6 +894,7 @@ export class ErenGeminiClient implements ErenModelClient {
         true,
         response.status,
         safeDetail,
+        retryAfterMs,
       );
     }
     return new GroqProviderError(
@@ -843,7 +945,7 @@ export class ErenGeminiClient implements ErenModelClient {
     input.signal?.addEventListener("abort", onParentAbort, { once: true });
 
     try {
-      const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(input.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+      const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(input.model)}:streamGenerateContent?alt=sse`;
       // Keep systemInstruction and tools identical at the start of every request; no artificial maxOutputTokens
       const requestBody = buildErenGeminiRequestBody({
         systemInstruction: input.systemInstruction,
@@ -858,6 +960,7 @@ export class ErenGeminiClient implements ErenModelClient {
           "Content-Type": "application/json",
           Accept: "text/event-stream, application/json",
           "User-Agent": "aistudio-build",
+          "x-goog-api-key": apiKey,
         },
         body: JSON.stringify(requestBody),
         signal: controller.signal,
@@ -1140,6 +1243,13 @@ export async function parseGeminiSseStream(
   }
 
   return accumulator.finalize();
+}
+
+function modelAttemptedAny(
+  totalAttemptsMade: number,
+  lastError?: GroqProviderError,
+): boolean {
+  return totalAttemptsMade > 0 || lastError !== undefined;
 }
 
 function classifyFailure(error: GroqProviderError): string {

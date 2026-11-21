@@ -1,11 +1,9 @@
-import * as https from "node:https";
-import dns from "node:dns/promises";
 import { existsSync, promises as fs } from "node:fs";
 import { createRequire } from "node:module";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { redactIndependentAgentText } from "../independent-agent/security";
+import { redactSecrets } from "../lib/redact-secrets";
 import {
   EREN_BROWSER_DEFAULT_TIMEOUT_MS,
   EREN_DEFAULT_JPEG_QUALITY,
@@ -14,7 +12,6 @@ import {
   startEphemeralErenPreviewServer,
   type ErenBrowserInteractWorkerResult,
 } from "./eren-browser";
-import { defaultErenGeminiClient } from "./eren-gemini-client";
 import {
   findSemanticReferences,
   getWarmTypeScriptDiagnostics,
@@ -28,6 +25,17 @@ import type {
 } from "./eren-types";
 import { getUndoManifest, recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
 import {
+  EREN_WEB_FETCH_MAX_BYTES,
+  EREN_WEB_FETCH_TIMEOUT_MS,
+  isPublicIpAddress,
+  isPublicIpv4,
+  performPublicHttpsRequest,
+  searchWeb,
+  stripHtmlToText,
+  type WebFetchHooks,
+  type WebSearchType,
+} from "./eren-web";
+import {
   assertWorkspacePath,
   ensureWorkspace,
   listWorkspace,
@@ -36,14 +44,21 @@ import {
   writeWorkspaceFile,
 } from "../workspace/local-workspace";
 
+export {
+  EREN_WEB_FETCH_MAX_BYTES,
+  EREN_WEB_FETCH_TIMEOUT_MS,
+  isPublicIpAddress,
+  isPublicIpv4,
+  stripHtmlToText,
+  type WebFetchHooks,
+};
+
 const requireFromHere = createRequire(import.meta.url);
 
 export const EREN_MAX_WEB_FETCH_CALLS = 10;
 export const EREN_MAX_WEB_SEARCH_CALLS = 5;
 export const EREN_MAX_ASK_USER_CALLS = 2;
 export const EREN_NOTES_MAX_BYTES = 8_192;
-export const EREN_WEB_FETCH_MAX_BYTES = 1_048_576; // 1 MB
-export const EREN_WEB_FETCH_TIMEOUT_MS = 10_000;
 export const EREN_DIAGNOSTICS_CAP = 50;
 export const EREN_PREVIEW_INTERACT_MAX_STEPS = 15;
 
@@ -172,11 +187,17 @@ export const EREN_7B_FUNCTION_DECLARATIONS = [
   },
   {
     name: "web_search",
-    description: "Search the public web via grounded search; returns answer and source URLs.",
+    description: "Live web/image search; returns structured results (title, url, snippet).",
     parameters: {
       type: "OBJECT",
       properties: {
         query: { type: "STRING", description: "Search query." },
+        search_type: {
+          type: "STRING",
+          enum: ["web", "images"],
+          description: "Result type: 'web' (default) or 'images'.",
+        },
+        max_results: { type: "INTEGER", description: "Max results (1-10, default 6)." },
       },
       required: ["query"],
     },
@@ -1088,215 +1109,6 @@ export async function executeGitInspect(input: {
 // ============================================================================
 // 6. web_fetch(url) - HTTPS only, DNS/IP/redirect SSRF blocking, 1 MB, 10s
 // ============================================================================
-function ipv4ToInt(ip: string): number {
-  const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
-  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
-}
-
-export function isPublicIpv4(ip: string): boolean {
-  if (net.isIPv4(ip) === false) return false;
-  const n = ipv4ToInt(ip);
-  const inRange = (cidrBase: string, prefixLen: number) => {
-    const mask = prefixLen === 0 ? 0 : (~((1 << (32 - prefixLen)) - 1)) >>> 0;
-    return (n & mask) === (ipv4ToInt(cidrBase) & mask);
-  };
-  if (inRange("0.0.0.0", 8)) return false; // Unspecified
-  if (inRange("10.0.0.0", 8)) return false; // RFC1918
-  if (inRange("100.64.0.0", 10)) return false; // CGNAT
-  if (inRange("127.0.0.0", 8)) return false; // Loopback
-  if (inRange("169.254.0.0", 16)) return false; // Link-local & cloud metadata (169.254.169.254)
-  if (inRange("172.16.0.0", 12)) return false; // RFC1918
-  if (inRange("192.0.0.0", 24)) return false; // IETF
-  if (inRange("192.0.2.0", 24)) return false; // TEST-NET-1
-  if (inRange("192.168.0.0", 16)) return false; // RFC1918
-  if (inRange("198.18.0.0", 15)) return false; // Benchmark
-  if (inRange("198.51.100.0", 24)) return false; // TEST-NET-2
-  if (inRange("203.0.113.0", 24)) return false; // TEST-NET-3
-  if (inRange("224.0.0.0", 4)) return false; // Multicast
-  if (inRange("240.0.0.0", 4)) return false; // Reserved / Broadcast
-  return true;
-}
-
-export function isPublicIpAddress(rawIp: string): boolean {
-  const ip = rawIp.trim().toLowerCase().replace(/%.+$/, "");
-  const version = net.isIP(ip);
-  if (version === 4) return isPublicIpv4(ip);
-  if (version !== 6) return false;
-
-  if (ip === "::" || ip === "::1") return false; // Unspecified or loopback
-  if (ip.startsWith("::ffff:")) {
-    const mapped = ip.slice(7);
-    if (net.isIPv4(mapped)) return isPublicIpv4(mapped);
-  }
-  // Check IPv4-compatible / 6to4 / teredo? Wait: reject link-local fe80::/10, ULA fc00::/7, multicast ff00::/8, doc 2001:db8::/32
-  const firstHextet = Number.parseInt(ip.split(":")[0] || "0", 16);
-  if ((firstHextet & 0xfe00) === 0xfc00) return false; // Unique local fc00::/7
-  if ((firstHextet & 0xffc0) === 0xfe80) return false; // Link-local fe80::/10
-  if ((firstHextet & 0xff00) === 0xff00) return false; // Multicast ff00::/8
-  if (ip.startsWith("2001:db8:")) return false; // Documentation
-  if (ip === "::ffff:0:0" || ip.startsWith("64:ff9b::")) return false; // NAT64 local
-  return true;
-}
-
-export function stripHtmlToText(html: string): string {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|svg|template)\b[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<\/(p|div|li|tr|h[1-6]|section|article|br|header|footer)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-export interface WebFetchHooks {
-  lookupAll?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
-  performHttpsGet?: (input: {
-    url: URL;
-    pinnedAddress: { address: string; family: number };
-    timeoutMs: number;
-    maxBytes: number;
-    signal?: AbortSignal;
-  }) => Promise<{
-    statusCode: number;
-    headers: Record<string, string | string[] | undefined>;
-    body: Buffer;
-    truncatedByBytes: boolean;
-  }>;
-}
-
-async function resolveAndValidatePublicHost(
-  urlObj: URL,
-  lookupAll?: WebFetchHooks["lookupAll"],
-): Promise<{ address: string; family: number }> {
-  if (urlObj.protocol !== "https:") {
-    throw new Error(`web_fetch rejected non-https URL protocol '${urlObj.protocol}'. Only public https:// URLs are allowed.`);
-  }
-  if (urlObj.username || urlObj.password) {
-    throw new Error("web_fetch rejects URLs with embedded credentials.");
-  }
-  const hostname = urlObj.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
-    throw new Error(`web_fetch blocked private or local hostname '${hostname}'.`);
-  }
-
-  if (net.isIP(hostname)) {
-    if (!isPublicIpAddress(hostname)) {
-      throw new Error(`web_fetch blocked non-public IP address '${hostname}'.`);
-    }
-    return { address: hostname, family: net.isIPv6(hostname) ? 6 : 4 };
-  }
-
-  const records = lookupAll
-    ? await lookupAll(hostname)
-    : await dns.lookup(hostname, { all: true, verbatim: true });
-  if (!records || records.length === 0) {
-    throw new Error(`web_fetch DNS resolution returned no addresses for '${hostname}'.`);
-  }
-  for (const rec of records) {
-    if (!isPublicIpAddress(rec.address)) {
-      throw new Error(
-        `web_fetch SSRF protection blocked '${hostname}': resolved to non-public IP '${rec.address}'.`,
-      );
-    }
-  }
-  return { address: records[0].address, family: records[0].family };
-}
-
-function defaultPerformHttpsGet(input: {
-  url: URL;
-  pinnedAddress: { address: string; family: number };
-  timeoutMs: number;
-  maxBytes: number;
-  signal?: AbortSignal;
-}): Promise<{
-  statusCode: number;
-  headers: Record<string, string | string[] | undefined>;
-  body: Buffer;
-  truncatedByBytes: boolean;
-}> {
-  return new Promise((resolve, reject) => {
-    const req = https.request(
-      {
-        protocol: "https:",
-        hostname: input.url.hostname,
-        port: input.url.port ? Number(input.url.port) : 443,
-        path: `${input.url.pathname}${input.url.search}`,
-        method: "GET",
-        servername: net.isIP(input.url.hostname) ? undefined : input.url.hostname,
-        headers: {
-          "User-Agent": "CosmicAgent-Eren/1.0",
-          Accept: "text/html, text/plain, application/json, application/xml;q=0.9",
-        },
-        lookup: (_hostname, _opts, cb) => {
-          cb(null, input.pinnedAddress.address, input.pinnedAddress.family);
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        let truncatedByBytes = false;
-
-        res.on("data", (chunk: Buffer) => {
-          const remaining = input.maxBytes - totalBytes;
-          if (remaining <= 0) {
-            truncatedByBytes = true;
-            res.destroy();
-            return;
-          }
-          if (chunk.length > remaining) {
-            chunks.push(chunk.subarray(0, remaining));
-            totalBytes += remaining;
-            truncatedByBytes = true;
-            res.destroy();
-          } else {
-            chunks.push(chunk);
-            totalBytes += chunk.length;
-          }
-        });
-
-        const finish = () => {
-          resolve({
-            statusCode: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks),
-            truncatedByBytes,
-          });
-        };
-
-        res.once("end", finish);
-        res.once("close", finish);
-        res.once("error", reject);
-      },
-    );
-
-    const timer = setTimeout(() => {
-      req.destroy(new Error(`web_fetch timed out after ${input.timeoutMs}ms.`));
-    }, input.timeoutMs);
-    timer.unref();
-
-    const onAbort = () => req.destroy(new DOMException("Aborted", "AbortError"));
-    input.signal?.addEventListener("abort", onAbort, { once: true });
-
-    req.once("error", (err) => {
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onAbort);
-      reject(err);
-    });
-    req.once("close", () => {
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onAbort);
-    });
-    req.end();
-  });
-}
-
 export async function executeWebFetch(input: {
   session: ErenSessionState;
   args: Record<string, unknown>;
@@ -1312,71 +1124,64 @@ export async function executeWebFetch(input: {
     throw new Error("web_fetch requires a 'url' argument.");
   }
 
-  let currentUrl: URL;
-  try {
-    currentUrl = new URL(rawUrl);
-  } catch {
-    throw new Error(`Invalid URL '${rawUrl}'.`);
-  }
-
   input.session.webFetchCount = used + 1;
 
-  const deadline = Date.now() + EREN_WEB_FETCH_TIMEOUT_MS;
-  const maxRedirects = 5;
-  const doGet = input.hooks?.performHttpsGet ?? defaultPerformHttpsGet;
+  const resp = await performPublicHttpsRequest({
+    url: rawUrl,
+    maxBytes: EREN_WEB_FETCH_MAX_BYTES,
+    timeoutMs: EREN_WEB_FETCH_TIMEOUT_MS,
+    maxRedirects: 5,
+    signal: input.signal,
+    hooks: input.hooks,
+    toolLabel: "web_fetch",
+  });
 
-  for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const pinnedAddress = await resolveAndValidatePublicHost(currentUrl, input.hooks?.lookupAll);
-    const remainingMs = Math.max(500, deadline - Date.now());
-    const resp = await doGet({
-      url: currentUrl,
-      pinnedAddress,
-      timeoutMs: remainingMs,
-      maxBytes: EREN_WEB_FETCH_MAX_BYTES,
-      signal: input.signal,
-    });
-
-    if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location) {
-      const locHeader = Array.isArray(resp.headers.location)
-        ? resp.headers.location[0]
-        : resp.headers.location;
-      if (!locHeader) break;
-      currentUrl = new URL(locHeader, currentUrl);
-      continue;
-    }
-
-    const contentType = String(resp.headers["content-type"] ?? "text/plain");
-    const rawText = resp.body.toString("utf8");
-    const extracted = /html/i.test(contentType) ? stripHtmlToText(rawText) : rawText;
-    const MAX_TEXT_CHARS = 16_000;
-    const truncatedText = extracted.length > MAX_TEXT_CHARS;
-    const clipped = truncatedText ? extracted.slice(0, MAX_TEXT_CHARS) : extracted;
-    const safeUrl = currentUrl.toString();
-
+  const contentType = String(resp.headers["content-type"] ?? "text/plain");
+  const isBinaryContent = /^(image|audio|video)\/|application\/(octet-stream|pdf|zip|gzip|wasm)/i.test(
+    contentType,
+  );
+  if (isBinaryContent) {
     return {
       ok: resp.statusCode >= 200 && resp.statusCode < 400,
-      url: safeUrl,
+      url: resp.finalUrl,
       statusCode: resp.statusCode,
       contentType,
       bytesFetched: resp.body.byteLength,
-      truncatedByBytes: resp.truncatedByBytes,
-      truncatedText,
+      isBinary: true,
       untrustedExternalData: true,
-      content: `<<<UNTRUSTED_EXTERNAL_WEB_DATA url="${safeUrl}">>>\n${redactIndependentAgentText(clipped)}\n<<<END_UNTRUSTED_EXTERNAL_WEB_DATA>>>`,
+      hint: "Binary content detected. Use download_file(url, path) to save this binary asset safely to the workspace.",
     };
   }
 
-  throw new Error(`web_fetch exceeded maximum redirect hops (${maxRedirects}).`);
+  const rawText = resp.body.toString("utf8");
+  const extracted = /html/i.test(contentType) ? stripHtmlToText(rawText) : rawText;
+  const MAX_TEXT_CHARS = 16_000;
+  const truncatedText = extracted.length > MAX_TEXT_CHARS;
+  const clipped = truncatedText ? extracted.slice(0, MAX_TEXT_CHARS) : extracted;
+  const safeUrl = resp.finalUrl;
+
+  return {
+    ok: resp.statusCode >= 200 && resp.statusCode < 400,
+    url: safeUrl,
+    statusCode: resp.statusCode,
+    contentType,
+    bytesFetched: resp.body.byteLength,
+    truncatedByBytes: resp.truncatedByBytes,
+    truncatedText,
+    untrustedExternalData: true,
+    content: `<<<UNTRUSTED_EXTERNAL_WEB_DATA url="${safeUrl}">>>\n${redactSecrets(redactIndependentAgentText(clipped))}\n<<<END_UNTRUSTED_EXTERNAL_WEB_DATA>>>`,
+  };
 }
 
 // ============================================================================
-// 7. web_search(query) - nested Google Search grounding, max 5/run, token accounting
+// 7. web_search(query) - live lightweight search engine (eren-web.ts), max 5/run
 // ============================================================================
 export async function executeWebSearch(input: {
   session: ErenSessionState;
   args: Record<string, unknown>;
   config?: ErenLoopConfig;
   signal?: AbortSignal;
+  hooks?: WebFetchHooks;
 }): Promise<Record<string, unknown>> {
   const used = input.session.webSearchCount ?? 0;
   if (used >= EREN_MAX_WEB_SEARCH_CALLS) {
@@ -1389,49 +1194,73 @@ export async function executeWebSearch(input: {
 
   input.session.webSearchCount = used + 1;
 
-  const runner =
-    input.config?.executeWebSearch ??
-    ((params: { query: string; model: string; signal?: AbortSignal }) =>
-      defaultErenGeminiClient.groundedSearch(params));
+  // Preserve custom search runner override (e.g. Gemini groundedSearch in tests/configs)
+  if (input.config?.executeWebSearch) {
+    const res = await input.config.executeWebSearch({
+      query,
+      model: input.session.effectiveModel || input.session.model,
+      ownerId: input.session.ownerId,
+      signal: input.signal,
+    });
 
-  const res = await runner({
+    if (res.fallback) {
+      input.session.modelNotices = [
+        ...(input.session.modelNotices ?? []),
+        {
+          type: "model_fallback",
+          fromModel: res.fallback.fromModel,
+          toModel: res.fallback.toModel,
+          reason: res.fallback.reason,
+          timestamp: new Date().toISOString(),
+        },
+      ];
+    }
+
+    if (res.usage) {
+      input.session.usage.inputTokens += res.usage.inputTokens ?? 0;
+      input.session.usage.cachedTokens =
+        (input.session.usage.cachedTokens ?? 0) + (res.usage.cachedTokens ?? 0);
+      input.session.usage.outputTokens += res.usage.outputTokens ?? 0;
+      input.session.usage.totalTokens += res.usage.totalTokens ?? 0;
+    }
+
+    const MAX_ANSWER_CHARS = 4_000;
+    const answer = redactSecrets(redactIndependentAgentText(res.answer)).slice(0, MAX_ANSWER_CHARS);
+    const sources = (res.sources ?? []).slice(0, 8);
+    return {
+      ok: true,
+      query,
+      provider: "grounded_search",
+      untrustedExternalData: true,
+      answer: `<<<UNTRUSTED_EXTERNAL_SEARCH_DATA query="${query.replaceAll('"', "'")}">>>\n${answer}\n<<<END_UNTRUSTED_EXTERNAL_SEARCH_DATA>>>`,
+      results: sources.map((s) => ({ title: s.title, url: s.url, snippet: "" })),
+      resultCount: sources.length,
+      sources,
+      usageAdded: res.usage ?? null,
+      ...(res.effectiveModel ? { effectiveModel: res.effectiveModel } : {}),
+      ...(res.fallback ? { fallback: res.fallback } : {}),
+      ...(res.keyId ? { keyId: res.keyId } : {}),
+      ...(res.keyLabel ? { keyLabel: res.keyLabel } : {}),
+    };
+  }
+
+  const searchType: WebSearchType = input.args.search_type === "images" ? "images" : "web";
+  const maxResults =
+    typeof input.args.max_results === "number" && Number.isFinite(input.args.max_results)
+      ? Math.max(1, Math.min(10, Math.floor(input.args.max_results)))
+      : 6;
+
+  const live = await searchWeb({
     query,
-    model: input.session.effectiveModel || input.session.model,
+    searchType,
+    maxResults,
     signal: input.signal,
+    hooks: input.hooks,
   });
 
-  if (res.fallback) {
-    input.session.modelNotices = [
-      ...(input.session.modelNotices ?? []),
-      {
-        type: "model_fallback",
-        fromModel: res.fallback.fromModel,
-        toModel: res.fallback.toModel,
-        reason: res.fallback.reason,
-        timestamp: new Date().toISOString(),
-      },
-    ];
-  }
-
-  if (res.usage) {
-    input.session.usage.inputTokens += res.usage.inputTokens ?? 0;
-    input.session.usage.cachedTokens =
-      (input.session.usage.cachedTokens ?? 0) + (res.usage.cachedTokens ?? 0);
-    input.session.usage.outputTokens += res.usage.outputTokens ?? 0;
-    input.session.usage.totalTokens += res.usage.totalTokens ?? 0;
-  }
-
-  const MAX_ANSWER_CHARS = 4_000;
-  const answer = redactIndependentAgentText(res.answer).slice(0, MAX_ANSWER_CHARS);
   return {
-    ok: true,
-    query,
-    untrustedExternalData: true,
-    answer: `<<<UNTRUSTED_EXTERNAL_SEARCH_DATA query="${query.replaceAll('"', "'")}">>>\n${answer}\n<<<END_UNTRUSTED_EXTERNAL_SEARCH_DATA>>>`,
-    sources: (res.sources ?? []).slice(0, 8),
-    usageAdded: res.usage ?? null,
-    ...(res.effectiveModel ? { effectiveModel: res.effectiveModel } : {}),
-    ...(res.fallback ? { fallback: res.fallback } : {}),
+    ...live,
+    usageAdded: null,
   };
 }
 

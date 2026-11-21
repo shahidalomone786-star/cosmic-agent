@@ -17,6 +17,20 @@ import {
 } from "../workspace/local-workspace";
 import { redactIndependentAgentText, redactIndependentAgentValue } from "../independent-agent/security";
 import { logger } from "../lib/logger";
+import { redactSecrets } from "../lib/redact-secrets";
+import {
+  createSecretRedactionTransform,
+  getProjectEnvRecord,
+  getProjectSecretValues,
+  redactSecretsInText,
+  redactSecretsInValue,
+} from "./eren-env";
+import {
+  closeAllProjectDatabases,
+  closeProjectDatabasesByProjectId,
+  ensureProjectDatabase,
+  reapIdleProjectDatabases,
+} from "./eren-db";
 
 export type ErenTerminalMode = "checks" | "shell";
 
@@ -63,10 +77,18 @@ let shellHomeDir: string | null = null;
 
 export function buildShellEnv(): NodeJS.ProcessEnv {
   const cleanEnv: NodeJS.ProcessEnv = {
-    CI: "1",
+    CI: "true",
     NODE_ENV: "development",
     PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
     LANG: process.env.LANG || "C.UTF-8",
+    DEBIAN_FRONTEND: "noninteractive",
+    NPM_CONFIG_YES: "true",
+    npm_config_yes: "true",
+    PIP_NO_INPUT: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    PAGER: "cat",
+    NO_COLOR: "1",
+    FORCE_COLOR: "0",
   };
   let home = shellHomeDir;
   if (!home) {
@@ -75,6 +97,549 @@ export function buildShellEnv(): NodeJS.ProcessEnv {
   }
   cleanEnv.HOME = home;
   return cleanEnv;
+}
+
+export type TerminalErrorCategory =
+  | "command_not_found"
+  | "missing_node_module"
+  | "missing_python_module"
+  | "missing_npm_script"
+  | "file_not_found"
+  | "permission_denied"
+  | "port_in_use"
+  | "timeout"
+  | "interactive_prompt_hang"
+  | "syntax_or_type_error"
+  | "test_failure"
+  | "network_error"
+  | "out_of_memory"
+  | "unknown";
+
+export interface TerminalRecoveryDiagnostic {
+  category: TerminalErrorCategory;
+  exitCode: number;
+  exitCodeMeaning: string;
+  signal: string | null;
+  summary: string;
+  missingEntity?: string;
+  suggestedFixes: string[];
+  retryable: boolean;
+}
+
+const NODE_CLI_TO_PACKAGE: Record<string, string> = {
+  tsc: "typescript",
+  tsserver: "typescript",
+  tsx: "tsx",
+  vite: "vite",
+  vitest: "vitest",
+  jest: "jest",
+  eslint: "eslint",
+  prettier: "prettier",
+  esbuild: "esbuild",
+  tailwindcss: "tailwindcss",
+  next: "next",
+  nodemon: "nodemon",
+  playwright: "playwright",
+};
+
+function splitShellSegments(command: string): Array<{ text: string; separator: string }> {
+  const segments: Array<{ text: string; separator: string }> = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    const two = command.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      segments.push({ text: current, separator: two });
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|") {
+      segments.push({ text: current, separator: ch });
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  segments.push({ text: current, separator: "" });
+  return segments;
+}
+
+function normalizeSegmentForHeadless(segment: string): { text: string; applied: string[] } {
+  const leadingWsMatch = /^(\s*)/.exec(segment);
+  const leadingWs = leadingWsMatch ? leadingWsMatch[1] : "";
+  const trailingWsMatch = /(\s*)$/.exec(segment);
+  const trailingWs = trailingWsMatch ? trailingWsMatch[1] : "";
+  const body = segment.trim();
+  if (!body) return { text: segment, applied: [] };
+
+  // Preserve leading inline env assignments (e.g. NODE_ENV=test npx ...)
+  const envPrefixMatch = /^((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+)/.exec(body);
+  const envPrefix = envPrefixMatch ? envPrefixMatch[1] : "";
+  const rest = body.slice(envPrefix.length);
+  const applied: string[] = [];
+  let updated = rest;
+
+  // 1. npx <cmd> -> npx --yes <cmd> (unless --yes / -y / --no already passed)
+  if (/^npx\b/.test(updated) && !/^npx\s+(?:[^\s"']+\s+)*(?:-y|--yes|--no)\b/.test(updated)) {
+    updated = updated.replace(/^npx\b/, "npx --yes");
+    applied.push("npx --yes");
+  }
+  // 2. npm init / npm create -> add -y unless already present
+  else if (
+    /^npm\s+(?:init|create)\b/.test(updated) &&
+    !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)
+  ) {
+    updated = updated.replace(/^(npm\s+(?:init|create))\b/, "$1 -y");
+    applied.push("npm -y");
+  }
+  // 3. yarn init -> add -y
+  else if (/^yarn\s+init\b/.test(updated) && !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)) {
+    updated = updated.replace(/^(yarn\s+init)\b/, "$1 -y");
+    applied.push("yarn init -y");
+  }
+  // 4. apt / apt-get mutating subcommands -> add -y
+  else if (
+    /^(?:apt-get|apt)\s+(?:[^\s"']+\s+)*(?:install|upgrade|dist-upgrade|full-upgrade|remove|purge|autoremove)\b/.test(
+      updated,
+    ) &&
+    !/(?:\s|^)(?:-y|--yes|--assume-yes)(?:\s|$)/.test(updated)
+  ) {
+    updated = updated.replace(/^(apt-get|apt)\b/, "$1 -y");
+    applied.push("apt -y");
+  }
+  // 5. pip / pip3 uninstall -> add -y
+  else if (
+    /^pip3?\s+uninstall\b/.test(updated) &&
+    !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)
+  ) {
+    updated = updated.replace(/^(pip3?\s+uninstall)\b/, "$1 -y");
+    applied.push("pip uninstall -y");
+  }
+  // 6. conda install/remove/create -> add -y
+  else if (
+    /^conda\s+(?:install|remove|create)\b/.test(updated) &&
+    !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)
+  ) {
+    updated = updated.replace(/^(conda\s+(?:install|remove|create))\b/, "$1 -y");
+    applied.push("conda -y");
+  }
+
+  return {
+    text: `${leadingWs}${envPrefix}${updated}${trailingWs}`,
+    applied,
+  };
+}
+
+/**
+ * Automatically injects non-interactive flags for common package managers
+ * so headless shell runs never hang waiting on [y/N] confirmation prompts.
+ */
+export function applyHeadlessCommandFlags(command: string): {
+  command: string;
+  appliedFlags: string[];
+} {
+  const segments = splitShellSegments(command);
+  const appliedFlags: string[] = [];
+  let rebuilt = "";
+  for (const seg of segments) {
+    const norm = normalizeSegmentForHeadless(seg.text);
+    rebuilt += norm.text + seg.separator;
+    appliedFlags.push(...norm.applied);
+  }
+  return {
+    command: rebuilt,
+    appliedFlags,
+  };
+}
+
+export function describeExitCode(
+  exitCode: number,
+  signal: string | null = null,
+  timedOut = false,
+): string {
+  if (timedOut || exitCode === 124) {
+    return "Command timed out and the process tree was terminated.";
+  }
+  if (signal) {
+    return `Process terminated by signal ${signal} (exit code ${exitCode}).`;
+  }
+  switch (exitCode) {
+    case 0:
+      return "Command succeeded.";
+    case 1:
+      return "General command failure (exit code 1).";
+    case 2:
+      return "Shell syntax error or invalid CLI flag/argument (exit code 2).";
+    case 126:
+      return "Command found but cannot be executed (permission denied or not executable).";
+    case 127:
+      return "Command not found in PATH.";
+    case 130:
+      return "Terminated by SIGINT (interrupted).";
+    case 137:
+      return "Terminated by SIGKILL (killed or out-of-memory).";
+    case 139:
+      return "Segmentation fault (SIGSEGV).";
+    case 143:
+      return "Terminated by SIGTERM.";
+    default:
+      return `Exited with non-zero status code ${exitCode}.`;
+  }
+}
+
+function normalizeNodePackageName(specifier: string): string {
+  const clean = specifier.trim().replace(/^node:/, "");
+  if (clean.startsWith("@")) {
+    const parts = clean.split("/");
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : clean;
+  }
+  return clean.split("/")[0] || clean;
+}
+
+export function analyzeTerminalFailure(input: {
+  command: string;
+  exitCode: number;
+  signal?: string | null;
+  timedOut: boolean;
+  aborted?: boolean;
+  stdout: string;
+  stderr: string;
+}): TerminalRecoveryDiagnostic {
+  const signal = input.signal ?? null;
+  const exitCodeMeaning = describeExitCode(input.exitCode, signal, input.timedOut);
+  const combined = `${input.stderr}\n${input.stdout}`.trim();
+
+  // 1. Timeout or interactive prompt hang
+  if (input.timedOut || input.exitCode === 124) {
+    const looksInteractive =
+      /(\[y\/n\]|\(y\/n\)|ok to proceed|proceed\?|continue\?|press any key|enter (?:your |a )?(?:password|passphrase|name|value)|select an option|use arrow keys)/i.test(
+        combined,
+      );
+    if (looksInteractive) {
+      return {
+        category: "interactive_prompt_hang",
+        exitCode: input.exitCode,
+        exitCodeMeaning,
+        signal,
+        summary:
+          "Command timed out while waiting for interactive user input (stdin is disabled in headless mode).",
+        suggestedFixes: [
+          "Re-run with explicit non-interactive flags (e.g. -y, --yes, --non-interactive, --no-input).",
+          "Provide all required arguments directly on the command line or via environment variables instead of relying on prompts.",
+        ],
+        retryable: true,
+      };
+    }
+    return {
+      category: "timeout",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Command exceeded its timeout and the process tree was terminated.",
+      suggestedFixes: [
+        "If starting a dev server or watcher, use start_process instead of run_command.",
+        "If the command is legitimately slow (e.g. large install/build), retry with a higher timeout_ms or narrower scope.",
+        "Check if the command hung on a prompt or network call and add non-interactive/timeout flags.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 2. Out of memory
+  if (
+    input.exitCode === 137 ||
+    /JavaScript heap out of memory|FATAL ERROR:.*heap limit|Allocation failed/i.test(combined)
+  ) {
+    return {
+      category: "out_of_memory",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Process was killed due to memory exhaustion (SIGKILL / heap limit).",
+      suggestedFixes: [
+        "Retry with NODE_OPTIONS='--max-old-space-size=2048' or narrow the build/test target.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 3. Command not found (exit 127 or shell message)
+  const cmdNotFoundMatch =
+    /(?:\/bin\/(?:sh|bash):\s*(?:\d+:\s*)?|(?:sh|bash|zsh):\s*(?:line\s+\d+:\s*)?)([A-Za-z0-9_./@-]+):\s*(?:command\s+)?not found/i.exec(
+      combined,
+    ) ?? /'([^']+)' is not recognized as an internal or external command/i.exec(combined);
+
+  if (input.exitCode === 127 || cmdNotFoundMatch) {
+    const missingBin = (
+      cmdNotFoundMatch?.[1] ||
+      input.command.trim().split(/\s+/)[0] ||
+      "command"
+    ).trim();
+    const mappedPkg = NODE_CLI_TO_PACKAGE[missingBin];
+    const fixes: string[] = [];
+    if (mappedPkg) {
+      fixes.push(`Run via npx: npx --yes ${missingBin} ...`);
+      fixes.push(`Install the package locally: npm install -D ${mappedPkg}`);
+    } else {
+      fixes.push(
+        `Check if '${missingBin}' is available via npx (npx --yes ${missingBin}) or install it with npm install ${missingBin}.`,
+      );
+      fixes.push("Verify available binaries with 'which node npm python3' or check package.json scripts.");
+    }
+    return {
+      category: "command_not_found",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: `Executable '${missingBin}' was not found in PATH.`,
+      missingEntity: missingBin,
+      suggestedFixes: fixes,
+      retryable: true,
+    };
+  }
+
+  // 4. Missing Node / JS / Vite / TS module
+  const nodeModMatch =
+    /Cannot find (?:module|package) ['"]([^'"]+)['"]/i.exec(combined) ??
+    /ERR_MODULE_NOT_FOUND[\s\S]{0,160}['"]([^'"]+)['"]/i.exec(combined) ??
+    /Failed to resolve import ['"]([^'"]+)['"]/i.exec(combined) ??
+    /Module not found:.*Can't resolve ['"]([^'"]+)['"]/i.exec(combined);
+
+  if (nodeModMatch) {
+    const specifier = nodeModMatch[1]!.trim();
+    const isRelative = specifier.startsWith(".") || specifier.startsWith("/");
+    if (isRelative) {
+      return {
+        category: "file_not_found",
+        exitCode: input.exitCode,
+        exitCodeMeaning,
+        signal,
+        summary: `Relative module import '${specifier}' could not be resolved.`,
+        missingEntity: specifier,
+        suggestedFixes: [
+          `Verify that '${specifier}' exists in the workspace using list_files or search_files, and fix the import path or file extension.`,
+        ],
+        retryable: true,
+      };
+    }
+    const pkgName = normalizeNodePackageName(specifier);
+    return {
+      category: "missing_node_module",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: `Node.js package '${pkgName}' (imported as '${specifier}') is not installed.`,
+      missingEntity: pkgName,
+      suggestedFixes: [
+        `Install the missing dependency: npm install ${pkgName}`,
+        "If node_modules is missing altogether, run 'npm install' first.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 5. Missing Python module
+  const pyModMatch =
+    /(?:ModuleNotFoundError|ImportError):\s*No module named ['"]?([A-Za-z0-9_.-]+)['"]?/i.exec(
+      combined,
+    );
+  if (pyModMatch) {
+    const pyPkg = pyModMatch[1]!.split(".")[0]!;
+    return {
+      category: "missing_python_module",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: `Python module '${pyPkg}' is not installed.`,
+      missingEntity: pyPkg,
+      suggestedFixes: [
+        `Install the Python dependency: python3 -m pip install ${pyPkg}`,
+      ],
+      retryable: true,
+    };
+  }
+
+  // 6. Missing npm script
+  const npmScriptMatch = /Missing script:\s*["']?([^"'\r\n]+)["']?/i.exec(combined);
+  if (npmScriptMatch) {
+    const scriptName = npmScriptMatch[1]!.trim();
+    return {
+      category: "missing_npm_script",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: `package.json does not define an npm script named '${scriptName}'.`,
+      missingEntity: scriptName,
+      suggestedFixes: [
+        "Read package.json with read_file to inspect available scripts.",
+        "Run the underlying CLI tool directly (e.g. npx --yes tsc --noEmit) or add the script to package.json.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 7. Port already in use
+  if (/EADDRINUSE|address already in use/i.test(combined)) {
+    const portMatch = /(?:EADDRINUSE[^0-9]*|port\s+|:)(\d{2,5})/i.exec(combined);
+    const port = portMatch?.[1];
+    return {
+      category: "port_in_use",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: port
+        ? `Port ${port} is already in use.`
+        : "Requested network port is already in use.",
+      ...(port ? { missingEntity: port } : {}),
+      suggestedFixes: [
+        "Use start_process (which automatically allocates a free PORT env var) or bind the server to port 0 / a different port.",
+        "If an earlier process you started is still bound, stop it with stop_process.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 8. Permission denied
+  if (input.exitCode === 126 || /EACCES|EPERM|Permission denied/i.test(combined)) {
+    return {
+      category: "permission_denied",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Command failed due to insufficient filesystem or execution permissions.",
+      suggestedFixes: [
+        "Keep file writes strictly inside the project workspace directory.",
+        "If executing a local workspace script, run it via 'sh <script>' or 'node <script>' or add executable permissions with chmod +x.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 9. File or directory not found
+  const enoentMatch =
+    /ENOENT:\s*no such file or directory,\s*(?:open|stat|scandir|lstat|chdir)\s+['"]([^'"]+)['"]/i.exec(
+      combined,
+    ) ?? /([^:\r\n]+):\s*No such file or directory/i.exec(combined);
+  if (enoentMatch) {
+    const missingPath = enoentMatch[1]!.trim();
+    return {
+      category: "file_not_found",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: `File or directory not found: '${missingPath}'.`,
+      missingEntity: missingPath,
+      suggestedFixes: [
+        "Verify the working directory (cwd) and inspect workspace paths with list_files.",
+        "If package.json is missing, initialize it or run the command in the subdirectory where package.json resides.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 10. Network errors
+  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|ETIMEDOUT|fetch failed/i.test(combined)) {
+    return {
+      category: "network_error",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Command encountered a network or DNS connectivity error.",
+      suggestedFixes: [
+        "Verify the target hostname/port is reachable (if localhost, ensure the service is started with start_process).",
+        "Retry the command if this was a transient network hiccup.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 11. TypeScript / syntax / build errors
+  if (
+    /error TS\d+:|SyntaxError:|ReferenceError:|TypeError:|Build failed|Transform failed/i.test(
+      combined,
+    )
+  ) {
+    const firstErrorLine =
+      combined
+        .split(/\r?\n/)
+        .find((line) =>
+          /error TS\d+:|SyntaxError:|ReferenceError:|TypeError:|Build failed|Transform failed/i.test(
+            line,
+          ),
+        )
+        ?.trim()
+        .slice(0, 240) || "Compilation or runtime syntax/type error detected.";
+    return {
+      category: "syntax_or_type_error",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: firstErrorLine,
+      suggestedFixes: [
+        "Read the file and line referenced in stderr, fix the syntax/type error with edit_file, and re-run the command.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // 12. Test failure
+  if (/\b(?:FAIL|AssertionError|not ok \d+|tests?\s+failed)\b/i.test(combined)) {
+    return {
+      category: "test_failure",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "One or more test assertions failed.",
+      suggestedFixes: [
+        "Inspect the failing test output in stdout/stderr, fix the implementation or test, and re-run.",
+      ],
+      retryable: true,
+    };
+  }
+
+  // Fallback
+  const lastMeaningfulLine =
+    combined
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-1)[0]
+      ?.slice(0, 220) || exitCodeMeaning;
+  return {
+    category: "unknown",
+    exitCode: input.exitCode,
+    exitCodeMeaning,
+    signal,
+    summary: lastMeaningfulLine,
+    suggestedFixes: [
+      "Inspect stderr and stdout above to diagnose the root cause before retrying.",
+    ],
+    retryable: true,
+  };
 }
 
 export function cleanupShellHome(): void {
@@ -438,7 +1003,8 @@ function pickFreePort(): Promise<number> {
 }
 
 function logProcess(proc: TerminalProcess, line: string): void {
-  const clippedLine = line.length > 4_000 ? `${line.slice(0, 4_000)}... [line truncated]` : line;
+  const scrubbed = redactSecrets(line);
+  const clippedLine = scrubbed.length > 4_000 ? `${scrubbed.slice(0, 4_000)}... [line truncated]` : scrubbed;
   const entry = `[${new Date().toISOString()}] ${clippedLine}`;
   proc.logs.push(entry);
   if (proc.logs.length > 1000) {
@@ -491,6 +1057,9 @@ async function auditTerminal(
   metadata: Record<string, unknown>,
 ): Promise<void> {
   const workspace = await resolveWorkspaceAccess(ownerId, projectId);
+  const projectSecrets = workspace
+    ? getProjectSecretValues(workspace.ownerId, workspace.projectId)
+    : getProjectSecretValues(ownerId, projectId);
   await recordGovernanceAudit({
     userId: ownerId,
     workspaceId: workspace?.workspaceId,
@@ -498,7 +1067,7 @@ async function auditTerminal(
     resourceType: "eren_terminal",
     resourceId: projectId,
     status,
-    metadata: sanitizeAuditMetadata(metadata),
+    metadata: sanitizeAuditMetadata(metadata, projectSecrets),
   }).catch((err) => {
     logger.warn({ err, projectId, action }, "terminal audit write failed");
   });
@@ -506,12 +1075,15 @@ async function auditTerminal(
 
 function sanitizeAuditMetadata(
   metadata: Record<string, unknown>,
+  projectSecrets: string[] = [],
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(metadata)) {
-    out[
-      redactIndependentAgentText(String(key)).slice(0, 128)
-    ] = redactIndependentAgentValue(value);
+    const cleanKey = redactSecretsInText(
+      redactIndependentAgentText(String(key)),
+      projectSecrets,
+    ).slice(0, 128);
+    out[cleanKey] = redactSecretsInValue(redactIndependentAgentValue(value), projectSecrets);
   }
   return out;
 }
@@ -539,6 +1111,8 @@ export interface RunCommandInput {
 export interface RunCommandResult {
   ok: boolean;
   exitCode: number;
+  exitCodeMeaning: string;
+  signal: string | null;
   durationMs: number;
   timedOut: boolean;
   truncated: boolean;
@@ -547,7 +1121,10 @@ export interface RunCommandResult {
   stderr: string;
   output: string;
   command: string;
+  executedCommand: string;
+  appliedHeadlessFlags: string[];
   cwd: string;
+  recovery?: TerminalRecoveryDiagnostic;
 }
 
 export async function runCommand(input: RunCommandInput): Promise<RunCommandResult> {
@@ -568,7 +1145,10 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
     throw new Error("command is required.");
   }
 
-  if (commandMatchesDenyList(trimmed)) {
+  const headless = applyHeadlessCommandFlags(trimmed);
+  const executedCommand = headless.command;
+
+  if (commandMatchesDenyList(trimmed) || commandMatchesDenyList(executedCommand)) {
     await auditTerminal(userId, projectId, "run_command", "denied", {
       reason: "deny_list",
       command: trimmed,
@@ -589,6 +1169,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
 
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
   const absoluteCwd = await resolveWorkspaceCwd(root, input.cwd);
+  await ensureProjectDatabase(workspace.ownerId, workspace.projectId);
 
   const startedAt = Date.now();
   let timedOut = false;
@@ -605,10 +1186,15 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
     ? createLiveStreamLimiter(onOutput, liveStreamOptions)
     : undefined;
 
-  const env = buildShellEnv();
+  const env: NodeJS.ProcessEnv = {
+    ...buildShellEnv(),
+    ...getProjectEnvRecord(workspace.ownerId, workspace.projectId),
+  };
+
+  const getSecrets = () => getProjectSecretValues(workspace.ownerId, workspace.projectId);
 
   return new Promise((resolve) => {
-    const child = spawn("/bin/sh", ["-c", trimmed], {
+    const child = spawn("/bin/sh", ["-c", executedCommand], {
       cwd: absoluteCwd,
       env,
       shell: false,
@@ -654,28 +1240,54 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       return `${next.slice(0, half)}\n[... stream output truncated ...]\n${next.slice(-half)}`;
     };
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBytes += chunk.byteLength;
-      const redacted = redactIndependentAgentText(chunk.toString("utf8"));
+    const stdoutRedactor = createSecretRedactionTransform(getSecrets, redactIndependentAgentText);
+    const stderrRedactor = createSecretRedactionTransform(getSecrets, redactIndependentAgentText);
+
+    const stdoutDone = new Promise<void>((res) => {
+      stdoutRedactor.once("end", res);
+      stdoutRedactor.once("error", () => res());
+    });
+    const stderrDone = new Promise<void>((res) => {
+      stderrRedactor.once("end", res);
+      stderrRedactor.once("error", () => res());
+    });
+
+    stdoutRedactor.on("data", (chunk: string | Buffer) => {
+      const redacted = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stdoutBytes += Buffer.byteLength(redacted, "utf8");
       stdout = appendStream(stdout, redacted);
       liveLimiter?.push("stdout", redacted);
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrBytes += chunk.byteLength;
-      const redacted = redactIndependentAgentText(chunk.toString("utf8"));
+    stderrRedactor.on("data", (chunk: string | Buffer) => {
+      const redacted = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderrBytes += Buffer.byteLength(redacted, "utf8");
       stderr = appendStream(stderr, redacted);
       liveLimiter?.push("stderr", redacted);
     });
+
+    child.stdout.pipe(stdoutRedactor);
+    child.stderr.pipe(stderrRedactor);
 
     child.once("error", (err: Error) => {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
       const durationMs = Date.now() - startedAt;
-      const safeErr = redactIndependentAgentText(err.message);
+      const safeErr = redactSecretsInText(redactIndependentAgentText(err.message), getSecrets());
       liveLimiter?.push("stderr", safeErr);
+      const recovery = analyzeTerminalFailure({
+        command: trimmed,
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        aborted,
+        stdout: "",
+        stderr: safeErr,
+      });
       const result: RunCommandResult = {
         ok: false,
         exitCode: 1,
+        exitCodeMeaning: recovery.exitCodeMeaning,
+        signal: null,
         durationMs,
         timedOut: false,
         truncated: false,
@@ -684,52 +1296,76 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         stderr: safeErr,
         output: safeErr,
         command: trimmed,
+        executedCommand,
+        appliedHeadlessFlags: headless.appliedFlags,
         cwd: absoluteCwd,
+        recovery,
       };
       void auditTerminal(userId, projectId, "run_command", "failed", {
         command: trimmed,
         cwd: absoluteCwd,
         exitCode: 1,
-        error: err.message,
+        error: safeErr,
         durationMs,
       });
       resolve(result);
     });
 
-    child.once("close", (code: number | null) => {
+    child.once("close", (code: number | null, closeSignal: NodeJS.Signals | null) => {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
-      exitCode = timedOut ? 124 : (code ?? 1);
-      const durationMs = Date.now() - startedAt;
-      const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
-      const capped = capCommandOutput(combined);
-      const stdoutCapped = capCommandOutput(stdout.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
-      const stderrCapped = capCommandOutput(stderr.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
-      const result: RunCommandResult = {
-        ok: !timedOut && !aborted && exitCode === 0,
-        exitCode,
-        durationMs,
-        timedOut,
-        truncated: streamTruncated || capped.truncated || stdoutCapped.truncated || stderrCapped.truncated,
-        liveStreamTruncated: liveLimiter?.wasTruncated() ?? false,
-        stdout: stdoutCapped.output,
-        stderr: stderrCapped.output,
-        output: capped.output,
-        command: trimmed,
-        cwd: absoluteCwd,
-      };
-      void auditTerminal(userId, projectId, "run_command", "completed", {
-        command: trimmed,
-        cwd: absoluteCwd,
-        exitCode,
-        durationMs,
-        timedOut,
-        aborted,
-        truncated: result.truncated,
-        stdoutBytes,
-        stderrBytes,
+      void Promise.all([stdoutDone, stderrDone]).then(() => {
+        exitCode = timedOut ? 124 : (code ?? 1);
+        const durationMs = Date.now() - startedAt;
+        const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+        const capped = capCommandOutput(combined);
+        const stdoutCapped = capCommandOutput(stdout.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
+        const stderrCapped = capCommandOutput(stderr.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
+        const ok = !timedOut && !aborted && exitCode === 0;
+        const recovery = ok
+          ? undefined
+          : analyzeTerminalFailure({
+              command: trimmed,
+              exitCode,
+              signal: closeSignal,
+              timedOut,
+              aborted,
+              stdout: stdoutCapped.output,
+              stderr: stderrCapped.output,
+            });
+        const result: RunCommandResult = {
+          ok,
+          exitCode,
+          exitCodeMeaning: describeExitCode(exitCode, closeSignal, timedOut),
+          signal: closeSignal,
+          durationMs,
+          timedOut,
+          truncated: streamTruncated || capped.truncated || stdoutCapped.truncated || stderrCapped.truncated,
+          liveStreamTruncated: liveLimiter?.wasTruncated() ?? false,
+          stdout: stdoutCapped.output,
+          stderr: stderrCapped.output,
+          output: capped.output,
+          command: trimmed,
+          executedCommand,
+          appliedHeadlessFlags: headless.appliedFlags,
+          cwd: absoluteCwd,
+          ...(recovery ? { recovery } : {}),
+        };
+        void auditTerminal(userId, projectId, "run_command", "completed", {
+          command: trimmed,
+          cwd: absoluteCwd,
+          exitCode,
+          signal: closeSignal,
+          durationMs,
+          timedOut,
+          aborted,
+          truncated: result.truncated,
+          stdoutBytes,
+          stderrBytes,
+          ...(recovery ? { recoveryCategory: recovery.category } : {}),
+        });
+        resolve(result);
       });
-      resolve(result);
     });
   });
 }
@@ -789,11 +1425,15 @@ export async function startProcessWithPort(
   const key = processSlotKey(workspace.ownerId, workspace.projectId, trimmedName);
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
   const absoluteCwd = await resolveWorkspaceCwd(root, cwd);
+  await ensureProjectDatabase(workspace.ownerId, workspace.projectId);
 
   const port = await pickFreePort();
 
-  const env = buildShellEnv();
-  env.PORT = String(port);
+  const env: NodeJS.ProcessEnv = {
+    ...buildShellEnv(),
+    ...getProjectEnvRecord(workspace.ownerId, workspace.projectId),
+    PORT: String(port),
+  };
 
   const child = spawn("/bin/sh", ["-c", trimmed], {
     cwd: absoluteCwd,
@@ -847,8 +1487,11 @@ export async function startProcessWithPort(
   let logLinesInWindow = 0;
   let logThrottleNoticeSent = false;
 
-  const appendOutputChunk = (streamLabel: "stdout" | "stderr", chunk: Buffer) => {
-    const text = redactIndependentAgentText(chunk.toString("utf8"));
+  const getProcessSecrets = () =>
+    getProjectSecretValues(workspace.ownerId, workspace.projectId);
+
+  const appendOutputText = (streamLabel: "stdout" | "stderr", text: string) => {
+    if (!text) return;
     liveLimiter?.push(streamLabel, text);
     const ts = Date.now();
     if (ts - logWindowStart >= LIVE_STREAM_RATE_WINDOW_MS) {
@@ -870,8 +1513,27 @@ export async function startProcessWithPort(
       logProcess(processEntry, `[${streamLabel}] ${trimmedLine}`);
     }
   };
-  child.stdout?.on("data", (chunk: Buffer) => appendOutputChunk("stdout", chunk));
-  child.stderr?.on("data", (chunk: Buffer) => appendOutputChunk("stderr", chunk));
+
+  if (child.stdout) {
+    const stdoutRedactor = createSecretRedactionTransform(
+      getProcessSecrets,
+      redactIndependentAgentText,
+    );
+    stdoutRedactor.on("data", (chunk: string | Buffer) => {
+      appendOutputText("stdout", typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+    });
+    child.stdout.pipe(stdoutRedactor);
+  }
+  if (child.stderr) {
+    const stderrRedactor = createSecretRedactionTransform(
+      getProcessSecrets,
+      redactIndependentAgentText,
+    );
+    stderrRedactor.on("data", (chunk: string | Buffer) => {
+      appendOutputText("stderr", typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+    });
+    child.stderr.pipe(stderrRedactor);
+  }
 
   const onExit = (code: number | null) => {
     logProcess(processEntry, `exited with code ${code ?? "unknown"}`);
@@ -934,7 +1596,7 @@ export function readProcessLogs(input: ReadProcessLogsInput): {
   if (!entry) return undefined;
   entry.lastActivityAt = Date.now();
   const tail = input.tail && Number.isFinite(input.tail) && input.tail > 0 ? input.tail : 50;
-  const logs = entry.logs.slice(-tail);
+  const logs = entry.logs.slice(-tail).map((line) => redactSecrets(line));
   return {
     name: entry.name,
     projectId: entry.projectId,
@@ -998,6 +1660,7 @@ export function stopProcessesForProject(projectId: string, ownerId?: string): vo
       reason: "project_cleanup",
     });
   }
+  closeProjectDatabasesByProjectId(projectId, ownerId);
 }
 
 export function stopAllRunningProcesses(): void {
@@ -1013,6 +1676,7 @@ export function stopAllRunningProcesses(): void {
       name: entry.name,
     });
   }
+  closeAllProjectDatabases();
 }
 
 export interface ReapedProcessInfo {
@@ -1065,6 +1729,7 @@ export function reapIdleProcesses(options?: {
     }
   }
 
+  reapIdleProjectDatabases({ nowMs: now, ttlMs });
   return reaped;
 }
 

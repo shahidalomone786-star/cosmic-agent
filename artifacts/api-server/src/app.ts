@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { redactSecrets } from "./lib/redact-secrets";
 import express, {
   type Express,
   type NextFunction,
@@ -221,15 +222,21 @@ app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
       .json({ error: "Invalid JSON request body.", code: "invalid_json" });
     return;
   }
-  req.log?.error({ err: error }, "Unhandled server error");
+  req.log?.error({ err: error }, redactSecrets(error instanceof Error ? error.message : "Unhandled server error"));
   if (!res.headersSent) {
     const status = typeof typedError.status === "number" && typedError.status >= 400 && typedError.status < 500
       ? typedError.status
       : 500;
+    const rawMsg =
+      status >= 500
+        ? "Internal server error."
+        : error instanceof Error && error.message
+          ? redactSecrets(error.message)
+          : "Request could not be processed.";
     res
       .status(status)
       .json({
-        error: status >= 500 ? "Internal server error." : "Request could not be processed.",
+        error: rawMsg,
         code: status >= 500 ? "internal_error" : "bad_request",
       });
   }

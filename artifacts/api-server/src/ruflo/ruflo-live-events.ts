@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { redactSecrets, REDACTED_SECRET_REPLACEMENT } from "../lib/redact-secrets";
 
 export const RUFLO_LIVE_EVENT_TYPES = [
   "session_started",
@@ -190,7 +191,7 @@ export function sanitizeRufloEventPayload(value: unknown, depth = 0): Record<str
   if (!value || typeof value !== "object" || Array.isArray(value)) return { value: sanitizeValue(value, depth) };
   const result: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value as Record<string, unknown>).slice(0, 32)) {
-    if (/(api[_-]?key|token|secret|password|cookie|authorization|private[_-]?key|credential|session[_-]?cookie)/i.test(key)) {
+    if (/(api[_-]?key|token|secret|password|cookie|authorization|private[_-]?key|credential|session[_-]?cookie|ciphertext|plaintext|raw[_-]?key)/i.test(key)) {
       result[key] = "[redacted]";
     } else {
       result[key] = sanitizeValue(item, depth + 1);
@@ -201,7 +202,11 @@ export function sanitizeRufloEventPayload(value: unknown, depth = 0): Record<str
 
 function sanitizeValue(value: unknown, depth: number): unknown {
   if (depth > 4) return "[truncated]";
-  if (typeof value === "string") return value.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]").replace(/(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+/gi, (match) => `${match.split(/[:=]/)[0]}=[redacted]`).slice(0, 1_000);
+  if (typeof value === "string") {
+    return redactSecrets(
+      value.replace(/\b(token|secret|password|key)\s*[:=]\s*\S+/gi, "$1=[redacted]"),
+    ).slice(0, 1_000);
+  }
   if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
   if (Array.isArray(value)) return value.slice(0, 24).map((item) => sanitizeValue(item, depth + 1));
   return sanitizeRufloEventPayload(value, depth + 1);

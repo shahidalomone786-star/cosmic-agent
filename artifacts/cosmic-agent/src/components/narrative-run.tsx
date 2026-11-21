@@ -1,7 +1,8 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { AnimatedIcon, AppIcon, type SemanticIconName } from '../icons';
 import {
   ApprovalCard,
+  extractTitanNameFromCall,
   groupConsecutiveToolCalls,
   RunSummary,
   ToolCallView,
@@ -242,22 +243,55 @@ function formatRunningPeek(call: ToolCallGroup): string {
     if (kind === 'delete') return `Deleting ${call.target}`;
     if (kind === 'rename') return `Renaming ${call.target}`;
   }
+  const titan = extractTitanNameFromCall(call);
+  if (titan) return `Deploying ${titan}`;
   return raw;
 }
 
-function ActionGroup({ item, onOpenFile }: { item: NarrativeActions; onOpenFile?: (path: string) => void }) {
+function ActionGroup({
+  item,
+  onOpenFile,
+  isLiveRun,
+  isLatestActions,
+}: {
+  item: NarrativeActions;
+  onOpenFile?: (path: string) => void;
+  isLiveRun?: boolean;
+  isLatestActions?: boolean;
+}) {
   const count = item.calls.length;
   const groupedCalls = groupConsecutiveToolCalls(item.calls);
   const running = latestRunningCall(groupedCalls);
   const peek = running ? formatRunningPeek(running) : null;
+  const defaultOpen = Boolean(running) || Boolean(isLiveRun && isLatestActions);
+  const [userOverride, setUserOverride] = useState<boolean | null>(null);
+  const effectiveOpen = userOverride !== null ? userOverride : defaultOpen;
+  const expectedOpenRef = useRef(effectiveOpen);
+  expectedOpenRef.current = effectiveOpen;
+
   return (
-    <details className="narrative-actions" data-testid={`details-narrative-actions-${item.id}`}>
+    <details
+      className="narrative-actions"
+      data-testid={`details-narrative-actions-${item.id}`}
+      open={effectiveOpen}
+      onToggle={(event) => {
+        const nextOpen = (event.currentTarget as HTMLDetailsElement).open;
+        if (nextOpen === expectedOpenRef.current) return;
+        setUserOverride(nextOpen);
+      }}
+    >
       <summary aria-label={`Show ${count} ${count === 1 ? 'action' : 'actions'}`} className="narrative-action-summary">
         <span className="narrative-action-icons" aria-hidden="true">{groupedCalls.slice(0, 6).map((call) => (
-          <ToolIcon key={call.id} kind={iconKindForTool(call.tool) ?? 'time'} tool={call.tool} status={call.status} size={13} strokeWidth={1.5} aria-hidden="true" />
+          <ToolIcon key={call.id} kind={iconKindForTool(call.tool) ?? 'time'} tool={call.tool} titanName={extractTitanNameFromCall(call)} status={call.status} size={13} strokeWidth={1.5} aria-hidden="true" />
         ))}</span>
         <span className="narrative-action-count">{count} {count === 1 ? 'action' : 'actions'}</span>
-        {running && peek && <span className="narrative-action-peek" data-testid="narrative-action-peek">{peek}</span>}
+        {running && peek && (
+          <>
+            <span className="narrative-action-sep" aria-hidden="true">·</span>
+            <span className="narrative-action-peek" data-testid="narrative-action-peek">{peek}</span>
+          </>
+        )}
+        <AppIcon name="chrome.chevronRight" size={12} className="narrative-action-chevron" aria-hidden="true" />
       </summary>
       <div className="narrative-action-list">
         {groupedCalls.map((call) => <ToolCallView key={call.id} call={call} onOpenFile={onOpenFile} />)}
@@ -353,7 +387,8 @@ export function NarrativeRun({ run, handoff, afterTranscript, onOpenFile }: {
   const isErenLive = !isPreview && fixture.mode === 'Eren';
   const approvalIsCurrent = isPreview && Boolean(fixture.approval);
   const state = approvalIsCurrent ? (approvalState === 'pending' ? 'waiting' : approvalState === 'approved' ? 'completed' : 'cancelled') : fixture.status;
-   const latestNarrativeId = [...fixture.items].reverse().find((item) => item.kind === 'beat' || item.kind === 'custom')?.id;
+  const latestNarrativeId = [...fixture.items].reverse().find((item) => item.kind === 'beat' || item.kind === 'custom')?.id;
+  const latestActionsId = [...fixture.items].reverse().find((item) => item.kind === 'actions')?.id;
   const changeScenario = (id: string) => {
     setSelectedId(id);
     setApprovalState('pending');
@@ -381,7 +416,7 @@ export function NarrativeRun({ run, handoff, afterTranscript, onOpenFile }: {
             {item.kind === 'user' ? <div className="narrative-user-bubble"><p>{item.text}</p>{item.timestamp && <time>{new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>}</div>
                : item.kind === 'beat' ? <><p className="narrative-beat">{renderInlineProse(item.text)}</p>{item.artifact && <CopyArtifact value={item.artifact} />}{item.code && <CodeArtifact artifact={item.code} />}</>
               : item.kind === 'reasoning' ? <NarrativeReasoningView item={item} />
-                  : item.kind === 'actions' ? <ActionGroup item={item} onOpenFile={onOpenFile} />
+                  : item.kind === 'actions' ? <ActionGroup item={item} onOpenFile={onOpenFile} isLiveRun={state === 'running'} isLatestActions={item.id === latestActionsId} />
                     : item.kind === 'edit' ? <NarrativeEditTool item={item} />
                       : item.kind === 'subagents' ? <NarrativeSubagentsView item={item} /> : item.content}
           </div>

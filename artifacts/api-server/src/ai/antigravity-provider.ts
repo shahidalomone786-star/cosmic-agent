@@ -7,9 +7,21 @@ import type {
   ProviderHealth,
 } from "./ai-provider";
 import { GroqProviderError } from "./groq-provider";
-import { geminiKeyManager, type GeminiKeyManager } from "./gemini-key-manager";
+import { geminiKeyManager } from "./gemini-key-manager";
 import { ANTIGRAVITY_AGENT_ID } from "./model-registry";
 import { logger } from "../lib/logger";
+import { parseRetryDelayMs } from "../keys/key-validator";
+import {
+  acquireKeyLease,
+  resolveKeySource,
+  UserKeysExhaustedError,
+  type KeyManagerLike,
+} from "../keys/user-key-pool";
+import {
+  redactSecrets,
+  redactSecretsInObject,
+  runWithRedactedSecrets,
+} from "../lib/redact-secrets";
 
 const INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -160,6 +172,7 @@ export type AntigravityInteractionResult = {
 
 export type AntigravityInteractionInput = {
   input: string;
+  ownerId?: string;
   workspace?: {
     userId: string;
     projectId: string;
@@ -195,7 +208,7 @@ export class AntigravityProvider implements AiProvider {
 
   constructor(
     private readonly models: AiModel[],
-    private readonly keyManager: GeminiKeyManager = geminiKeyManager,
+    private readonly keyManager: KeyManagerLike = geminiKeyManager,
   ) {}
 
   getModels(): AiModel[] {
@@ -216,8 +229,15 @@ export class AntigravityProvider implements AiProvider {
   }
 
   async runInteraction(input: AntigravityInteractionInput): Promise<AntigravityInteractionResult> {
-    const configured = this.keyManager.getStatus().configured;
+    const activeKeyManager =
+      this.keyManager === geminiKeyManager
+        ? await resolveKeySource(input.ownerId, "gemini")
+        : this.keyManager;
+    const configured = activeKeyManager.getStatus().configured;
     if (configured === 0) {
+      if (activeKeyManager.isUserKeyPool) {
+        throw new UserKeysExhaustedError();
+      }
       throw new GroqProviderError("not_configured", "Antigravity is not configured yet.");
     }
 
@@ -227,14 +247,21 @@ export class AntigravityProvider implements AiProvider {
       if (Date.now() >= deadline) {
         throw new GroqProviderError("timeout", "Antigravity reached its maximum runtime across provider retries.", false);
       }
-      const lease = this.keyManager.acquire();
+      const lease = await acquireKeyLease(activeKeyManager, ANTIGRAVITY_AGENT_ID);
       if (!lease) break;
       let activeInteractionId: string | undefined;
       try {
-        const result = await this.runWithKey(lease.secret, input, deadline, (interactionId) => {
-          activeInteractionId = interactionId;
-        });
-        this.keyManager.markSuccess(lease.id, { category: "AVAILABLE", durationMs: 0 });
+        const result = await runWithRedactedSecrets([lease.secret], () =>
+          this.runWithKey(lease.secret, input, deadline, (interactionId) => {
+            activeInteractionId = interactionId;
+          }),
+        );
+        activeKeyManager.markSuccess(
+          lease.id,
+          { category: "AVAILABLE", durationMs: 0 },
+          ANTIGRAVITY_AGENT_ID,
+          result.usage?.totalTokens,
+        );
         return result;
       } catch (error) {
         lastError = error instanceof GroqProviderError
@@ -248,31 +275,50 @@ export class AntigravityProvider implements AiProvider {
             false,
             lastError.httpStatus,
             lastError.providerDetail,
+            lastError.retryAfterMs,
           );
         }
         if (lastError.code === "rate_limited") {
-          this.keyManager.markRateLimited(lease.id, { category: "RATE_LIMITED_429", httpStatus: lastError.httpStatus });
+          activeKeyManager.markRateLimited(
+            lease.id,
+            { category: "RATE_LIMITED_429", httpStatus: lastError.httpStatus },
+            ANTIGRAVITY_AGENT_ID,
+            lastError.retryAfterMs,
+          );
         } else if (lastError.code === "invalid_configuration") {
-          this.keyManager.markFailure(lease.id, true, { category: "INVALID_CREDENTIAL", httpStatus: lastError.httpStatus });
+          activeKeyManager.markFailure(lease.id, true, { category: "INVALID_CREDENTIAL", httpStatus: lastError.httpStatus });
         } else if (lastError.retryable) {
-          this.keyManager.markFailure(lease.id, false, { category: "OTHER", httpStatus: lastError.httpStatus });
+          activeKeyManager.markFailure(lease.id, false, { category: "OTHER", httpStatus: lastError.httpStatus });
         }
-        if (!lastError.retryable) throw lastError;
+        const keySpecific =
+          lastError.code === "invalid_configuration" ||
+          lastError.code === "rate_limited" ||
+          lastError.retryable;
+        if (!keySpecific) throw lastError;
       }
     }
     if (Date.now() >= deadline) {
       throw new GroqProviderError("timeout", "Antigravity reached its maximum runtime across provider retries.", false);
     }
+    if (
+      activeKeyManager.isUserKeyPool &&
+      (!lastError ||
+        lastError.code === "rate_limited" ||
+        lastError.code === "invalid_configuration" ||
+        activeKeyManager.getStatus().available === 0)
+    ) {
+      throw new UserKeysExhaustedError();
+    }
     throw lastError ?? new GroqProviderError("temporary_failure", "All configured Antigravity keys failed safely.", true);
   }
 
   async chat(request: AiChatRequest): Promise<AiChatResponse> {
-    const result = await this.runInteraction({ input: toInput(request) });
+    const result = await this.runInteraction({ input: toInput(request), ownerId: request.ownerId });
     return toChatResponse(result, request.model);
   }
 
   async stream(request: AiChatRequest, onToken: (token: string) => void): Promise<AiChatResponse> {
-    const result = await this.runInteraction({ input: toInput(request) });
+    const result = await this.runInteraction({ input: toInput(request), ownerId: request.ownerId });
     if (result.output) onToken(result.output);
     return toChatResponse(result, request.model);
   }
@@ -499,7 +545,7 @@ export class AntigravityProvider implements AiProvider {
     if (status === "failed" || status === "cancelled") {
       throw new GroqProviderError(
         "temporary_failure",
-        `Antigravity interaction ${status}: ${extractError(current) ?? "Google did not provide an error detail."}`,
+        redactSecrets(`Antigravity interaction ${status}: ${extractError(current) ?? "Google did not provide an error detail."}`),
         false,
       );
     }
@@ -508,7 +554,7 @@ export class AntigravityProvider implements AiProvider {
       agent: current.agent ?? ANTIGRAVITY_AGENT_ID,
       model: current.model,
       status,
-      output: extractOutput(current),
+      output: redactSecrets(extractOutput(current)),
       steps,
       statusTransitions,
       ...(current.usage ? { usage: toUsage(current.usage), rawUsage: current.usage } : {}),
@@ -583,9 +629,9 @@ function normalizeTraceStep(interactionId: string, sequence: number, step: Recor
     type,
     rawType,
     timestamp: typeof step.timestamp === "string" ? step.timestamp : new Date().toISOString(),
-    summary: summarizeStep(type, step),
-    rawContent: step.content ?? step,
-    rawStep: step,
+    summary: redactSecrets(summarizeStep(type, step)),
+    rawContent: redactSecretsInObject(step.content ?? step),
+    rawStep: redactSecretsInObject(step),
   };
 }
 
@@ -766,7 +812,7 @@ function toChatResponse(result: AntigravityInteractionResult, requestedModel: st
 }
 
 async function toProviderError(response: Response): Promise<GroqProviderError> {
-  const body = await response.text();
+  const body = await response.text().catch(() => "");
   let detail = "";
   try {
     const parsed = JSON.parse(body) as { error?: { message?: string } };
@@ -774,9 +820,18 @@ async function toProviderError(response: Response): Promise<GroqProviderError> {
   } catch {
     detail = body;
   }
-  const safeDetail = detail.replace(/(?:key|token|secret|password)\s*[=:]\s*\S+/gi, "[redacted]").slice(0, 240);
-  if (response.status === 401 || response.status === 403) return new GroqProviderError("invalid_configuration", "Antigravity provider configuration is invalid.", false, response.status, safeDetail);
-  if (response.status === 429) return new GroqProviderError("rate_limited", "Antigravity is rate limited.", true, response.status, safeDetail);
+  const safeDetail = redactSecrets(detail).slice(0, 240);
+  const retryAfterMs = parseRetryDelayMs(response.headers, body);
+  if (
+    response.status === 401 ||
+    (response.status === 403 && !/(quota|rate limit|resource exhausted|capacity)/i.test(detail)) ||
+    /API_KEY_INVALID|INVALID_API_KEY/i.test(body)
+  ) {
+    return new GroqProviderError("invalid_configuration", "Antigravity provider configuration is invalid.", false, response.status, safeDetail);
+  }
+  if (response.status === 429 || (response.status === 403 && /(quota|rate limit|resource exhausted|capacity)/i.test(detail))) {
+    return new GroqProviderError("rate_limited", "Antigravity is rate limited.", true, response.status, safeDetail, retryAfterMs);
+  }
   if (response.status === 408 || response.status >= 500) return new GroqProviderError("temporary_failure", "Antigravity is temporarily unavailable.", true, response.status, safeDetail);
   return new GroqProviderError("provider_error", "Antigravity rejected the request.", false, response.status, safeDetail);
 }

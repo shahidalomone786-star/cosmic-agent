@@ -33,6 +33,11 @@ interface LottieTransform {
   o?: LottieProp;
 }
 
+interface LottieGradientColor {
+  p?: number;
+  k?: LottieProp;
+}
+
 interface LottieShapeItem {
   ty?: string;
   it?: LottieShapeItem[];
@@ -47,6 +52,8 @@ interface LottieShapeItem {
   e?: LottieProp;
   p?: LottieProp;
   a?: LottieProp;
+  g?: LottieGradientColor;
+  t?: number;
 }
 
 interface LottieMask {
@@ -277,22 +284,58 @@ interface TrimState {
   o: number;
 }
 
+function buildGradientDef(
+  gs: LottieShapeItem,
+  frame: number,
+  coordScale: number,
+  gradId: string,
+): string | null {
+  const stopCount = Math.max(0, Number(gs.g?.p ?? 0));
+  const rawArr = evalScalarOrArray(gs.g?.k, frame, null);
+  if (!Array.isArray(rawArr) || stopCount <= 0 || rawArr.length < stopCount * 4) {
+    return null;
+  }
+  const s = evalVec(gs.s, frame, [0, 0]);
+  const e = evalVec(gs.e, frame, [100, 0]);
+  const stops: string[] = [];
+  for (let idx = 0; idx < stopCount; idx += 1) {
+    const base = idx * 4;
+    const offset = Math.max(0, Math.min(1, Number(rawArr[base] ?? 0)));
+    const r = Math.max(0, Math.min(255, Math.round((Number(rawArr[base + 1]) || 0) * 255)));
+    const g = Math.max(0, Math.min(255, Math.round((Number(rawArr[base + 2]) || 0) * 255)));
+    const b = Math.max(0, Math.min(255, Math.round((Number(rawArr[base + 3]) || 0) * 255)));
+    const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+    stops.push(`<stop offset="${fmt(offset * 100)}%" stop-color="${hex}"/>`);
+  }
+  if (gs.t === 2) {
+    const dx = (e[0] - s[0]) * coordScale;
+    const dy = (e[1] - s[1]) * coordScale;
+    const radius = Math.max(0.01, Math.hypot(dx, dy));
+    return `<radialGradient id="${gradId}" gradientUnits="userSpaceOnUse" cx="${fmt(s[0] * coordScale)}" cy="${fmt(s[1] * coordScale)}" r="${fmt(radius)}">${stops.join('')}</radialGradient>`;
+  }
+  return `<linearGradient id="${gradId}" gradientUnits="userSpaceOnUse" x1="${fmt(s[0] * coordScale)}" y1="${fmt(s[1] * coordScale)}" x2="${fmt(e[0] * coordScale)}" y2="${fmt(e[1] * coordScale)}">${stops.join('')}</linearGradient>`;
+}
+
 function renderGroup(
   items: LottieShapeItem[],
   frame: number,
   allowMulticolor: boolean,
   trimOverride: TrimState | null,
   coordScale: number,
+  defs: string[],
+  idPrefix: string,
+  gradCounter: { value: number },
+  minStrokeWidth: number,
 ): string {
   const paths: string[] = [];
-  let stroke: LottieShapeItem | null = null;
+  const strokes: LottieShapeItem[] = [];
   let fill: LottieShapeItem | null = null;
   let tr: LottieTransform | undefined;
   let localTrim = trimOverride;
 
   for (const item of items) {
     if (item.ty === 'tr') tr = item;
-    else if (item.ty === 'st') stroke = item;
+    else if (item.ty === 'st' || item.ty === 'gs') strokes.push(item);
     else if (item.ty === 'fl') fill = item;
     else if (item.ty === 'tm') {
       localTrim = {
@@ -309,33 +352,76 @@ function renderGroup(
       const d = shapeToSvgD(evalShapeData(item.ks, frame), coordScale);
       if (d) paths.push(d);
     } else if (item.ty === 'gr' && Array.isArray(item.it)) {
-      const sub = renderGroup(item.it, frame, allowMulticolor, localTrim, coordScale);
+      const sub = renderGroup(
+        item.it,
+        frame,
+        allowMulticolor,
+        localTrim,
+        coordScale,
+        defs,
+        idPrefix,
+        gradCounter,
+        minStrokeWidth,
+      );
       if (sub) innerElements.push(sub);
     }
   }
 
   const drawMarkup: string[] = [];
   for (const d of paths) {
-    const attrs = [`d="${d}"`];
-    let visible = false;
+    // Render fill if present
     if (fill) {
       const fo = evalNum(fill.o, frame, 100) / 100;
       if (fo > 0.01) {
         const fc = rgbToHexOrCurrent(evalScalarOrArray(fill.c, frame, [0, 0, 0]), allowMulticolor);
-        attrs.push(`fill="${fc}"`);
-        if (fo < 0.999) attrs.push(`fill-opacity="${fmt(fo)}"`);
-        if (fill.r === 2) attrs.push('fill-rule="evenodd"');
-        visible = true;
-      } else {
-        attrs.push('fill="none"');
+        const fillAttrs = [`d="${d}"`, `fill="${fc}"`];
+        if (fo < 0.999) fillAttrs.push(`fill-opacity="${fmt(fo)}"`);
+        if (fill.r === 2) fillAttrs.push('fill-rule="evenodd"');
+        // Combine with single solid stroke when there is exactly one non-gradient stroke
+        if (strokes.length === 1 && strokes[0].ty === 'st') {
+          const stroke = strokes[0];
+          const so = evalNum(stroke.o, frame, 100) / 100;
+          const rawSw = evalNum(stroke.w, frame, 2) * coordScale;
+          const sw = minStrokeWidth > 0 ? Math.max(minStrokeWidth, rawSw) : rawSw;
+          let trimmedOut = false;
+          if (localTrim) {
+            const start = Math.min(localTrim.s, localTrim.e);
+            const end = Math.max(localTrim.s, localTrim.e);
+            const span = Math.max(0, Math.min(100, end - start));
+            if (span <= 0.05) {
+              trimmedOut = true;
+            } else if (span < 99.95) {
+              const offsetNorm = (((start + localTrim.o / 3.6) % 100) + 100) % 100;
+              fillAttrs.push('pathLength="100"');
+              fillAttrs.push(`stroke-dasharray="${fmt(span)} ${fmt(100 - span + 0.01)}"`);
+              if (Math.abs(offsetNorm) > 0.01) {
+                fillAttrs.push(`stroke-dashoffset="${fmt(-offsetNorm)}"`);
+              }
+            }
+          }
+          if (!trimmedOut && so > 0.01 && sw > 0) {
+            const sc = rgbToHexOrCurrent(evalScalarOrArray(stroke.c, frame, [0, 0, 0]), allowMulticolor);
+            fillAttrs.push(`stroke="${sc}"`);
+            fillAttrs.push(`stroke-width="${fmt(sw)}"`);
+            fillAttrs.push(`stroke-linecap="${stroke.lc === 1 ? 'butt' : stroke.lc === 3 ? 'square' : 'round'}"`);
+            fillAttrs.push(`stroke-linejoin="${stroke.lj === 1 ? 'miter' : stroke.lj === 3 ? 'bevel' : 'round'}"`);
+            if (so < 0.999) fillAttrs.push(`stroke-opacity="${fmt(so)}"`);
+          }
+          drawMarkup.push(`<path ${fillAttrs.join(' ')}/>`);
+          continue;
+        }
+        drawMarkup.push(`<path ${fillAttrs.join(' ')}/>`);
       }
-    } else {
-      attrs.push('fill="none"');
     }
 
-    if (stroke) {
+    // Render each stroke (solid `st` or gradient `gs`)
+    for (const stroke of strokes) {
       const so = evalNum(stroke.o, frame, 100) / 100;
-      const sw = evalNum(stroke.w, frame, 2) * coordScale;
+      const rawSw = evalNum(stroke.w, frame, 2) * coordScale;
+      const sw = minStrokeWidth > 0 ? Math.max(minStrokeWidth, rawSw) : rawSw;
+      if (so <= 0.01 || sw <= 0) continue;
+
+      const attrs = [`d="${d}"`, 'fill="none"'];
       if (localTrim) {
         const start = Math.min(localTrim.s, localTrim.e);
         const end = Math.max(localTrim.s, localTrim.e);
@@ -350,17 +436,21 @@ function renderGroup(
           }
         }
       }
-      if (so > 0.01 && sw > 0) {
+
+      if (stroke.ty === 'gs') {
+        const gradId = `${idPrefix}-g${gradCounter.value++}`;
+        const gradDef = buildGradientDef(stroke, frame, coordScale, gradId);
+        if (!gradDef) continue;
+        defs.push(gradDef);
+        attrs.push(`stroke="url(#${gradId})"`);
+      } else {
         const sc = rgbToHexOrCurrent(evalScalarOrArray(stroke.c, frame, [0, 0, 0]), allowMulticolor);
         attrs.push(`stroke="${sc}"`);
-        attrs.push(`stroke-width="${fmt(sw)}"`);
-        attrs.push(`stroke-linecap="${stroke.lc === 1 ? 'butt' : stroke.lc === 3 ? 'square' : 'round'}"`);
-        attrs.push(`stroke-linejoin="${stroke.lj === 1 ? 'miter' : stroke.lj === 3 ? 'bevel' : 'round'}"`);
-        if (so < 0.999) attrs.push(`stroke-opacity="${fmt(so)}"`);
-        visible = true;
       }
-    }
-    if (visible) {
+      attrs.push(`stroke-width="${fmt(sw)}"`);
+      attrs.push(`stroke-linecap="${stroke.lc === 1 ? 'butt' : stroke.lc === 3 ? 'square' : 'round'}"`);
+      attrs.push(`stroke-linejoin="${stroke.lj === 1 ? 'miter' : stroke.lj === 3 ? 'bevel' : 'round'}"`);
+      if (so < 0.999) attrs.push(`stroke-opacity="${fmt(so)}"`);
       drawMarkup.push(`<path ${attrs.join(' ')}/>`);
     }
   }
@@ -382,6 +472,7 @@ export function renderLottieFrameMarkup(
   frame: number,
   idPrefix: string,
   allowMulticolor = true,
+  minStrokeWidth = 0,
 ): string {
   const layersByInd = new Map<number, LottieLayer>();
   for (const l of lottie.layers ?? []) {
@@ -392,6 +483,7 @@ export function renderLottieFrameMarkup(
   const scale = 24 / (lottie.w || 32);
   const orderedLayers = [...(lottie.layers ?? [])].reverse();
   let maskIdx = 0;
+  const gradCounter = { value: 0 };
 
   for (const layer of orderedLayers) {
     if (layer.ty !== 4) continue;
@@ -402,10 +494,32 @@ export function renderLottieFrameMarkup(
     const layerOpacity = evalNum(layer.ks?.o, frame, 100) / 100;
     if (layerOpacity < 0.01) continue;
 
+    // Support layer-level Trim Paths (`ty: 'tm'`) that apply to sibling shape groups
+    let layerTrim: TrimState | null = null;
+    for (const shape of layer.shapes ?? []) {
+      if (shape.ty === 'tm') {
+        layerTrim = {
+          s: evalNum(shape.s, frame, 0),
+          e: evalNum(shape.e, frame, 100),
+          o: evalNum(shape.o, frame, 0),
+        };
+      }
+    }
+
     const layerContentParts: string[] = [];
     for (const shape of layer.shapes ?? []) {
       if (shape.ty === 'gr' && Array.isArray(shape.it)) {
-        const res = renderGroup(shape.it, frame, allowMulticolor, null, scale);
+        const res = renderGroup(
+          shape.it,
+          frame,
+          allowMulticolor,
+          layerTrim,
+          scale,
+          defs,
+          idPrefix,
+          gradCounter,
+          minStrokeWidth,
+        );
         if (res) layerContentParts.push(res);
       }
     }
@@ -445,16 +559,25 @@ export interface LottiePlayerProps {
   size: number;
   mode: 'once' | 'loop';
   paused?: boolean;
+  /** When true, loop runs continuously without hitting the 8s icon-budget cap. */
+  continuous?: boolean;
+  /** Optional initial/static frame used on first render or when paused. */
+  initialFrame?: number;
+  /** Minimum stroke width in 24x24 viewBox units (helps thin 400px+ designs stay visible at small sizes). */
+  minStrokeWidth?: number;
   className?: string;
   label?: string;
   onComplete?: () => void;
 }
 
-export default function LottiePlayer({
+export function LottiePlayer({
   animationData,
   size,
   mode,
   paused = false,
+  continuous = false,
+  initialFrame,
+  minStrokeWidth = 0,
   className = '',
   label,
   onComplete,
@@ -465,20 +588,27 @@ export default function LottiePlayer({
   const fr = Number(animationData.fr ?? 30) || 30;
   const totalFrames = Math.max(1, op - ip);
   const durationMs = (totalFrames / fr) * 1000;
+  const resolvedInitialFrame =
+    typeof initialFrame === 'number' && Number.isFinite(initialFrame)
+      ? Math.max(ip, Math.min(op, initialFrame))
+      : ip;
 
-  const [frame, setFrame] = useState<number>(ip);
+  const [frame, setFrame] = useState<number>(resolvedInitialFrame);
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
 
   useEffect(() => {
-    if (paused) return;
+    if (paused) {
+      setFrame(resolvedInitialFrame);
+      return;
+    }
     let rafId = 0;
-    let startTime = performance.now();
+    const startTime = performance.now();
 
     const tick = (now: number) => {
       const elapsed = now - startTime;
       if (mode === 'loop') {
-        if (elapsed >= MAX_LOOP_DURATION_MS) {
+        if (!continuous && elapsed >= MAX_LOOP_DURATION_MS) {
           // Enforce <= 8 s continuous loop cap cleanly on a visible frame
           const finalFrame = ip + (((MAX_LOOP_DURATION_MS % durationMs) / durationMs) * totalFrames);
           setFrame(finalFrame);
@@ -503,11 +633,11 @@ export default function LottiePlayer({
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [animationData, ip, op, fr, totalFrames, durationMs, mode, paused]);
+  }, [animationData, ip, op, fr, totalFrames, durationMs, mode, paused, continuous, resolvedInitialFrame]);
 
   const innerMarkup = useMemo(
-    () => renderLottieFrameMarkup(animationData, frame, uid, true),
-    [animationData, frame, uid],
+    () => renderLottieFrameMarkup(animationData, frame, uid, true, minStrokeWidth),
+    [animationData, frame, uid, minStrokeWidth],
   );
 
   return (
@@ -525,3 +655,5 @@ export default function LottiePlayer({
     />
   );
 }
+
+export default LottiePlayer;

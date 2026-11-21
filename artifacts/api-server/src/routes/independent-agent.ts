@@ -22,7 +22,13 @@ import {
 
 const router: IRouter = Router();
 
-router.use((req, res, next) => requireAuthenticatedUser(req, res) ? next() : undefined);
+router.use("/independent-agent", (req, res, next) => requireAuthenticatedUser(req, res) ? next() : undefined);
+router.use("/independent-agent", (_req, res) => {
+  res.status(403).json({
+    error: "Incomplete agent — maybe available in the future.",
+    code: "agent_disabled",
+  });
+});
 
 function parameter(value: string | string[] | undefined): string {
   return Array.isArray(value) ? value[0] ?? "" : value ?? "";

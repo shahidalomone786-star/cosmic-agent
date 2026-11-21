@@ -50,8 +50,8 @@ test('icons.manifest.json, licenses, and pack files pass integrity and security 
   assert.ok(fs.existsSync(licensePath), 'licenses/USER_VERIFIED_MIT.txt missing');
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  assert.equal(manifest.totalAssets, 66);
-  assert.equal(manifest.assets.length, 66);
+  assert.equal(manifest.totalAssets, 68);
+  assert.equal(manifest.assets.length, 68);
   assert.ok(manifest.totalOutputBytes <= 10 * 1024 * 1024, 'Pack exceeds 10 MB cap');
 
   for (const asset of manifest.assets) {

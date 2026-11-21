@@ -13,14 +13,16 @@ import chatRouter from "./chat";
 import independentAgentRouter from "./independent-agent";
 import erenRouter, { erenPreviewPublicRouter } from "./eren";
 import libraryRouter from "./library";
+import keysRouter from "./keys";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
 router.use(erenPreviewPublicRouter);
+router.use(authRouter);
+router.use(keysRouter);
 router.use(aiRouter);
 router.use(repositoryRouter);
-router.use(authRouter);
 router.use(settingsRouter);
 router.use(workspaceRouter);
 router.use(pixStudioRouter);

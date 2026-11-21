@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "generatedBy": "scripts/icons/build.mjs",
-  "totalAssets": 66,
-  "totalOutputBytes": 258402,
+  "totalAssets": 68,
+  "totalOutputBytes": 301761,
   "maxAssetBytes": 61440,
   "maxTotalBytes": 10485760,
   "packs": [
@@ -11,8 +11,8 @@
       "name": "Feather-Style Animated Lottie Icons",
       "license": "MIT (user-verified open-source)",
       "licenseFile": "licenses/USER_VERIFIED_MIT.txt",
-      "assetCount": 66,
-      "totalBytes": 258402
+      "assetCount": 68,
+      "totalBytes": 301761
     },
     {
       "id": "lucide-react",
@@ -38,6 +38,14 @@
     },
     {
       "filename": "IMG_fcc5c4ca-3324-40d5-82b0-3670ec4cc3bc_acbcde5e.png",
+      "reason": "Non-Lottie raster/binary file skipped for UI icon registry"
+    },
+    {
+      "filename": "Screenshot_2026-11-20-19-52-01-478_com.google.android.googlequicksearchbox_7e3652cf.jpg",
+      "reason": "Non-Lottie raster/binary file skipped for UI icon registry"
+    },
+    {
+      "filename": "Screenshot_2026-11-20-19-52-13-982_com.google.android.googlequicksearchbox_d6a8d09c.jpg",
       "reason": "Non-Lottie raster/binary file skipped for UI icon registry"
     },
     {
@@ -792,6 +800,26 @@
       ]
     },
     {
+      "id": "loading-1",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/loading-1.svg",
+      "animatedPath": "packs/lottie-mit/loading-1.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 500 500",
+      "colorMode": "multicolor",
+      "size": 5590,
+      "staticSvgSize": 1226,
+      "fps": 30,
+      "durationSec": 2.2,
+      "loop": false,
+      "tags": [
+        "loading",
+        "1"
+      ]
+    },
+    {
       "id": "lock",
       "pack": "lottie-mit",
       "license": "MIT (user-verified open-source)",
@@ -1126,6 +1154,25 @@
       "loop": false,
       "tags": [
         "settings"
+      ]
+    },
+    {
+      "id": "shahid",
+      "pack": "lottie-mit",
+      "license": "MIT (user-verified open-source)",
+      "kind": "animated",
+      "staticFallbackPath": "packs/lottie-mit/shahid.svg",
+      "animatedPath": "packs/lottie-mit/shahid.json",
+      "viewBox": "0 0 24 24",
+      "lottieViewBox": "0 0 400 400",
+      "colorMode": "multicolor",
+      "size": 31682,
+      "staticSvgSize": 4861,
+      "fps": 30,
+      "durationSec": 5,
+      "loop": false,
+      "tags": [
+        "shahid"
       ]
     },
     {

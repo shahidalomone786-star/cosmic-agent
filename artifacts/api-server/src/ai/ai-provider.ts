@@ -91,6 +91,10 @@ export interface AiChatRequest {
    * Runtime-owned cancellation. Providers must not serialize this value.
    */
   signal?: AbortSignal;
+  /**
+   * Authenticated owner ID for resolving per-user API Key Vault pools.
+   */
+  ownerId?: string;
 }
 
 export type AiUsage = {
@@ -125,6 +129,8 @@ export interface AiChatResponse {
   toolCalls?: AiToolCall[];
   usage?: AiUsage;
   termination?: AiTermination;
+  keyId?: string;
+  keyLabel?: string;
 }
 
 export interface ProviderHealth {

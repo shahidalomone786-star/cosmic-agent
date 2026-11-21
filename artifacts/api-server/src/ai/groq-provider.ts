@@ -5,7 +5,15 @@ import type {
   AiProvider,
   ProviderHealth,
 } from "./ai-provider";
-import { groqKeyManager, type GroqKeyManager } from "./groq-key-manager";
+import { groqKeyManager } from "./groq-key-manager";
+import { parseRetryDelayMs } from "../keys/key-validator";
+import {
+  acquireKeyLease,
+  resolveKeySource,
+  UserKeysExhaustedError,
+  type KeyManagerLike,
+} from "../keys/user-key-pool";
+import { redactSecrets, runWithRedactedSecrets } from "../lib/redact-secrets";
 
 const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -24,13 +32,15 @@ type GroqResponse = {
     completion_tokens?: number;
     total_tokens?: number;
   };
+  _keyId?: string;
+  _keyLabel?: string;
 };
 
 export class GroqProvider implements AiProvider {
   readonly id = "groq" as const;
   constructor(
     private readonly models: AiModel[],
-    private readonly keyManager: GroqKeyManager = groqKeyManager,
+    private readonly keyManager: KeyManagerLike = groqKeyManager,
   ) {}
 
   getModels(): AiModel[] {
@@ -72,8 +82,15 @@ export class GroqProvider implements AiProvider {
     stream: boolean,
     onToken?: (token: string) => void,
   ): Promise<GroqResponse> {
-    const configured = this.keyManager.getStatus().configured;
+    const activeKeyManager =
+      this.keyManager === groqKeyManager
+        ? await resolveKeySource(request.ownerId, "groq")
+        : this.keyManager;
+    const configured = activeKeyManager.getStatus().configured;
     if (configured === 0) {
+      if (activeKeyManager.isUserKeyPool) {
+        throw new UserKeysExhaustedError();
+      }
       throw new GroqProviderError(
         "not_configured",
         "The AI provider is not configured yet.",
@@ -82,9 +99,9 @@ export class GroqProvider implements AiProvider {
 
     const attempts = Math.min(
       configured,
-      5,
+      12,
       request.providerAttemptLimit == null
-        ? 5
+        ? 12
         : Math.max(1, Math.floor(request.providerAttemptLimit)),
     );
     let lastError: GroqProviderError | undefined;
@@ -92,13 +109,15 @@ export class GroqProvider implements AiProvider {
 
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (request.signal?.aborted) throw new DOMException("Groq request was cancelled.", "AbortError");
-      const lease = this.keyManager.acquire();
+      const lease = await acquireKeyLease(activeKeyManager, request.model);
       if (!lease) break;
       try {
-        const result = await this.request(lease.secret, request, stream, (token) => {
-          emitted = true;
-          onToken?.(token);
-        });
+        const result = await runWithRedactedSecrets([lease.secret], () =>
+          this.request(lease.secret, request, stream, (token) => {
+            emitted = true;
+            onToken?.(redactSecrets(token, [lease.secret]));
+          }),
+        );
         const content = result.choices?.[0]?.message?.content ?? "";
         if (!content.trim()) {
           throw new GroqProviderError(
@@ -107,8 +126,17 @@ export class GroqProvider implements AiProvider {
             true,
           );
         }
-        this.keyManager.markSuccess(lease.id);
-        return result;
+        activeKeyManager.markSuccess(
+          lease.id,
+          { category: "AVAILABLE" },
+          request.model,
+          result.usage?.total_tokens,
+        );
+        return {
+          ...result,
+          _keyId: lease.id,
+          ...(lease.label ? { _keyLabel: lease.label } : {}),
+        };
       } catch (error) {
         if (request.signal?.aborted) throw new DOMException("Groq request was cancelled.", "AbortError");
         lastError =
@@ -116,13 +144,42 @@ export class GroqProvider implements AiProvider {
             ? error
             : new GroqProviderError("temporary_failure", "Provider request failed.");
 
-        if (lastError.code === "rate_limited") this.keyManager.markRateLimited(lease.id);
-        else if (lastError.code === "invalid_configuration") this.keyManager.markFailure(lease.id, true);
-        else if (lastError.retryable) this.keyManager.markFailure(lease.id);
-        if (!lastError.retryable || (stream && emitted)) {
+        if (lastError.code === "rate_limited") {
+          activeKeyManager.markRateLimited(
+            lease.id,
+            { category: "RATE_LIMITED_429", httpStatus: lastError.httpStatus },
+            request.model,
+            lastError.retryAfterMs,
+          );
+        } else if (lastError.code === "invalid_configuration") {
+          activeKeyManager.markFailure(lease.id, true, {
+            category: "INVALID_CREDENTIAL",
+            httpStatus: lastError.httpStatus,
+          });
+        } else if (lastError.retryable) {
+          activeKeyManager.markFailure(lease.id, false, {
+            category: "OTHER",
+            httpStatus: lastError.httpStatus,
+          });
+        }
+        const keySpecific =
+          lastError.code === "invalid_configuration" ||
+          lastError.code === "rate_limited" ||
+          lastError.retryable;
+        if (!keySpecific || (stream && emitted)) {
           throw lastError;
         }
       }
+    }
+
+    if (
+      activeKeyManager.isUserKeyPool &&
+      (!lastError ||
+        lastError.code === "rate_limited" ||
+        lastError.code === "invalid_configuration" ||
+        activeKeyManager.getStatus().available === 0)
+    ) {
+      throw new UserKeysExhaustedError();
     }
 
     throw (
@@ -225,22 +282,48 @@ export class GroqProvider implements AiProvider {
   }
 
   private async toProviderError(response: Response): Promise<GroqProviderError> {
+    const rawText = await response.text().catch(() => "");
     let detail = "";
     try {
-      const body = (await response.json()) as { error?: { message?: string } };
+      const body = JSON.parse(rawText) as { error?: { message?: string } };
       detail = body.error?.message ?? "";
     } catch {
-      detail = "";
+      detail = rawText;
     }
+    const safeDetail = redactSecrets(detail).slice(0, 240);
+    const retryAfterMs = parseRetryDelayMs(response.headers, rawText);
 
-    if (response.status === 401 || response.status === 403) {
-      return new GroqProviderError("invalid_configuration", "The AI provider configuration is invalid.");
+    if (
+      response.status === 401 ||
+      response.status === 403 ||
+      /API_KEY_INVALID|invalid_api_key/i.test(rawText)
+    ) {
+      return new GroqProviderError(
+        "invalid_configuration",
+        "The AI provider configuration is invalid.",
+        false,
+        response.status,
+        safeDetail,
+      );
     }
     if (response.status === 404) {
-      return new GroqProviderError("model_unavailable", "The selected model is unavailable.");
+      return new GroqProviderError(
+        "model_unavailable",
+        "The selected model is unavailable.",
+        false,
+        response.status,
+        safeDetail,
+      );
     }
     if (response.status === 429) {
-      return new GroqProviderError("rate_limited", "The AI provider is rate limited.", true);
+      return new GroqProviderError(
+        "rate_limited",
+        "The AI provider is rate limited.",
+        true,
+        response.status,
+        safeDetail,
+        retryAfterMs,
+      );
     }
     if (
       response.status === 400 &&
@@ -250,14 +333,25 @@ export class GroqProvider implements AiProvider {
         "context_limit",
         "The request exceeded the model context limit.",
         true,
+        response.status,
+        safeDetail,
       );
     }
     if (response.status >= 500) {
-      return new GroqProviderError("temporary_failure", "The AI provider is temporarily unavailable.", true);
+      return new GroqProviderError(
+        "temporary_failure",
+        "The AI provider is temporarily unavailable.",
+        true,
+        response.status,
+        safeDetail,
+      );
     }
     return new GroqProviderError(
       "provider_error",
-      detail ? `The AI provider rejected the request: ${detail}` : "The AI provider rejected the request.",
+      safeDetail ? `The AI provider rejected the request: ${safeDetail}` : "The AI provider rejected the request.",
+      false,
+      response.status,
+      safeDetail,
     );
   }
 
@@ -265,9 +359,11 @@ export class GroqProvider implements AiProvider {
     return {
       id: result.id ?? `groq-${Date.now()}`,
       model: result.model ?? "unknown",
-      content: result.choices?.[0]?.message?.content ?? "",
+      content: redactSecrets(result.choices?.[0]?.message?.content ?? ""),
       provider: "groq",
       usage: result.usage && toUsage(result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens),
+      ...(result._keyId ? { keyId: result._keyId } : {}),
+      ...(result._keyLabel ? { keyLabel: result._keyLabel } : {}),
     };
   }
 }
@@ -302,6 +398,7 @@ export class GroqProviderError extends Error {
     readonly retryable = false,
     readonly httpStatus?: number,
     readonly providerDetail?: string,
+    readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "GroqProviderError";

@@ -6,14 +6,14 @@ Generated automatically by `scripts/icons/build.mjs` (idempotent).
 
 | Pack | Count | License | Total Size | Notes |
 |---|---:|---|---:|---|
-| `lottie-mit` | 66 | MIT (user-verified open-source) | 252.3 KB | Lottie animations + extracted 24x24 normalized static SVGs; expressions stripped |
+| `lottie-mit` | 68 | MIT (user-verified open-source) | 294.7 KB | Lottie animations + extracted 24x24 normalized static SVGs; expressions stripped |
 | `lucide-react` | Fallback UI chrome | ISC | npm package | Primary static 24x24 stroke icons for unmapped semantic slots |
 
 ## Sanitization Summary
 
-- Skipped non-icon / duplicate source files from `public/assets/aistudio/`: 21
+- Skipped non-icon / duplicate source files from `public/assets/aistudio/`: 23
 - Expressions stripped: error (Stripped 1 expression(s): .layers[0].ks.p.x)
-- Multicolor assets preserved: notification-v3
+- Multicolor assets preserved: loading-1, notification-v3, shahid
 
 ## Assets
 
@@ -54,6 +54,7 @@ Generated automatically by `scripts/icons/build.mjs` (idempotent).
 | `loading-v3` | animated | monochrome | 24 | 2s | yes | 3328 | 359 |
 | `loading-v4` | animated | monochrome | 25 | 2.88s | yes | 7425 | 1941 |
 | `loading` | animated | monochrome | 30 | 5s | yes | 4349 | 525 |
+| `loading-1` | animated | multicolor | 30 | 2.2s | once | 5590 | 1226 |
 | `lock` | animated | monochrome | 30 | 0.333s | once | 1668 | 796 |
 | `minus-circle` | animated | monochrome | 30 | 1.133s | once | 2123 | 557 |
 | `more-horizontal` | animated | monochrome | 30 | 1.333s | once | 2937 | 971 |
@@ -71,6 +72,7 @@ Generated automatically by `scripts/icons/build.mjs` (idempotent).
 | `search-to-x` | animated | monochrome | 30 | 1s | once | 3185 | 688 |
 | `settings-v2` | animated | monochrome | 30 | 0.333s | once | 5640 | 1802 |
 | `settings` | animated | monochrome | 30 | 1.667s | once | 3534 | 2180 |
+| `shahid` | animated | multicolor | 30 | 5s | once | 31682 | 4861 |
 | `share` | animated | monochrome | 30 | 2.5s | once | 7209 | 1657 |
 | `shield` | animated | monochrome | 30 | 1.133s | once | 1153 | 341 |
 | `terminal` | animated | monochrome | 30 | 1.333s | once | 1769 | 468 |

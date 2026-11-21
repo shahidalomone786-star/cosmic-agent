@@ -49,12 +49,14 @@ type PanelView = 'overview' | string;
 export function ControlCenter({
   onClose,
   onOpenFiles,
+  onOpenApiKeys,
   notify,
   integrationDetail,
   projectId = 'default',
 }: {
   onClose: () => void;
   onOpenFiles?: () => void;
+  onOpenApiKeys?: () => void;
   notify: (message: string) => void;
   integrationDetail?: (onBack: () => void) => ReactNode;
   projectId?: string;
@@ -123,11 +125,12 @@ export function ControlCenter({
                 ? <div className="control-nav-item disabled" aria-disabled="true" key={module.id} data-testid={`status-control-module-${module.id}`}>
                     <AppIcon name={iconName} size={14} /><span>{module.label}</span><AppIcon name="states.cancelled" size={12} />
                   </div>
-                : <div className={`control-nav-item-wrap ${module.id === 'files' ? 'has-external' : ''}`} key={module.id}>
+                : <div className={`control-nav-item-wrap ${module.id === 'files' || module.id === 'integrations' ? 'has-external' : ''}`} key={module.id}>
                     <button className={`control-nav-item ${view === module.id ? 'active' : ''}`} onClick={() => selectView(module.id)} data-testid={`button-control-module-${module.id}`}>
                       <AppIcon name={iconName} size={14} /><span>{module.label}</span><AppIcon name="chrome.chevronRight" size={12} />
                     </button>
                     {module.id === 'files' && onOpenFiles && <button type="button" className="control-nav-external" onClick={onOpenFiles} aria-label="Open dedicated File Explorer" data-testid="button-open-file-explorer"><AppIcon name="chrome.external" size={12} /></button>}
+                    {module.id === 'integrations' && onOpenApiKeys && <button type="button" className="control-nav-external" onClick={onOpenApiKeys} aria-label="Open AI keys vault" data-testid="button-open-api-keys-nav"><AppIcon name="chrome.key" size={12} /></button>}
                   </div>;
             })}
           </div>
@@ -141,7 +144,7 @@ export function ControlCenter({
           <AppIcon name="states.warning" size={17} />
           <div><strong>Control Center unavailable</strong><p>The server did not return a capability snapshot.</p><button onClick={() => void refetch()} data-testid="button-retry-control-center"><AppIcon name="chrome.refresh" size={13} /> Retry</button></div>
         </div>}
-        {!isLoading && !isError && data && (activeModule ? <ModuleDetail module={activeModule} projectId={projectId} integrationDetail={activeModule.id === 'integrations' ? integrationDetail?.(() => setView('integrations')) : undefined} onBack={() => setView('overview')} notify={notify} /> : <Overview data={data} modules={modules} restrictedCount={restrictedCount} verifiedCount={verifiedCount} isFetching={isFetching} onRefresh={() => void refetch()} onSelect={selectView} notify={notify} />)}
+        {!isLoading && !isError && data && (activeModule ? <ModuleDetail module={activeModule} projectId={projectId} integrationDetail={activeModule.id === 'integrations' ? integrationDetail?.(() => setView('integrations')) : undefined} onOpenApiKeys={onOpenApiKeys} onBack={() => setView('overview')} notify={notify} /> : <Overview data={data} modules={modules} restrictedCount={restrictedCount} verifiedCount={verifiedCount} isFetching={isFetching} onRefresh={() => void refetch()} onSelect={selectView} notify={notify} />)}
       </main>
     </div>
   </aside>;
@@ -234,7 +237,7 @@ function ModuleSummary({ module, onSelect }: { module: ControlCenterModule; onSe
   </article>;
 }
 
-function ModuleDetail({ module, projectId, onBack, integrationDetail, notify }: { module: ControlCenterModule; projectId: string; onBack: () => void; integrationDetail?: ReactNode; notify: (message: string) => void }) {
+function ModuleDetail({ module, projectId, onBack, integrationDetail, onOpenApiKeys, notify }: { module: ControlCenterModule; projectId: string; onBack: () => void; integrationDetail?: ReactNode; onOpenApiKeys?: () => void; notify: (message: string) => void }) {
   const iconName = MODULE_ICONS[module.id] ?? 'chrome.settings2';
   const disabled = isDisabled(module);
   return <div className="control-module-detail" data-testid={`panel-control-module-${module.id}`}>
@@ -253,6 +256,27 @@ function ModuleDetail({ module, projectId, onBack, integrationDetail, notify }: 
       <DetailSection title="Configuration" icon={<AppIcon name="chrome.settings2" size={14} />}><ValueList items={module.configuration} empty="No configuration is exposed." /></DetailSection>
       <DetailSection title="Diagnostics" icon={<AppIcon name="chrome.server" size={14} />}><ValueList items={module.diagnostics} empty="No diagnostics are reported." /></DetailSection>
     </div>
+    {!disabled && module.id === 'integrations' && <section className="control-integration-detail control-ai-keys-card" data-testid="panel-control-center-ai-keys">
+      <div className="control-block-heading"><div><span className="control-section-kicker"><AppIcon name="chrome.key" size={12} /> PROVIDER VAULT</span><h2>AI provider keys</h2></div><span className="control-count">AES-256-GCM vault</span></div>
+      <div className="control-ai-keys-body">
+        <p>Manage personal Gemini and Groq API keys with encrypted storage, per-key health status, rotation strategy, and activity audit.</p>
+        <a
+          href="/settings/api-keys"
+          className="control-ai-keys-link"
+          data-testid="button-open-api-keys-from-integrations"
+          onClick={(event) => {
+            if (onOpenApiKeys) {
+              event.preventDefault();
+              onOpenApiKeys();
+            }
+          }}
+        >
+          <AppIcon name="chrome.key" size={14} />
+          <span>Manage AI keys</span>
+          <AppIcon name="chrome.external" size={13} />
+        </a>
+      </div>
+    </section>}
     {!disabled && module.id === 'integrations' && integrationDetail && <section className="control-integration-detail" data-testid="panel-control-center-integrations-detail">
       <div className="control-block-heading"><div><span className="control-section-kicker"><AppIcon name="chrome.github" size={12} /> CONNECTED DETAIL</span><h2>GitHub credentials</h2></div><span className="control-count">sanitized status</span></div>
       {integrationDetail}

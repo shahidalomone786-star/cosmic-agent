@@ -54,6 +54,7 @@ export type ErenEventType =
   | "session_paused"
   | "session_resumed"
   | "context_compacted"
+  | "usage_recorded"
   | "undo_completed";
 
 export interface ErenModelNotice {
@@ -85,6 +86,14 @@ export interface ErenEvent {
   fromModel?: string;
   toModel?: string;
   reason?: string;
+  keyId?: string;
+  keyLabel?: string;
+  usage?: {
+    inputTokens?: number;
+    cachedTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+  };
 }
 
 export interface ErenPlanStep {
@@ -211,6 +220,8 @@ export interface ErenModelTurnResponse {
   effectiveModel?: string;
   fallback?: ErenModelTransition;
   escalation?: ErenModelTransition;
+  keyId?: string;
+  keyLabel?: string;
 }
 
 export interface ErenPendingQuestion {
@@ -225,6 +236,8 @@ export interface ErenWebSearchResult {
   sources: Array<{ title: string; url: string }>;
   effectiveModel?: string;
   fallback?: ErenModelTransition;
+  keyId?: string;
+  keyLabel?: string;
   usage?: {
     inputTokens: number;
     cachedTokens?: number;
@@ -240,6 +253,7 @@ export interface ErenModelClient {
     tools: Array<{ functionDeclarations: unknown[] }>;
     contents: GeminiContent[];
     deadlineAt: number;
+    ownerId?: string;
     signal?: AbortSignal;
     onNarrationChunk?: (chunk: string) => void;
   }): Promise<ErenModelTurnResponse>;
@@ -247,6 +261,7 @@ export interface ErenModelClient {
     model: string;
     query: string;
     deadlineAt?: number;
+    ownerId?: string;
     signal?: AbortSignal;
   }): Promise<ErenWebSearchResult>;
 }
@@ -262,9 +277,13 @@ export interface ErenLoopConfig {
   compactionTokenThreshold?: number;
   compactionModel?: string;
   enableSmartCompaction?: boolean;
+  titanMaxTurns?: number;
+  titanMaxTokens?: number;
+  titanTimeoutMs?: number;
   executeWebSearch?: (input: {
     query: string;
     model: string;
+    ownerId?: string;
     signal?: AbortSignal;
   }) => Promise<ErenWebSearchResult>;
   previewCheckRunner?: (input: {
@@ -347,7 +366,9 @@ export interface ErenSessionState {
   askedUserCount?: number;
   webFetchCount?: number;
   webSearchCount?: number;
+  downloadFileCount?: number;
   previewScreenshotCount?: number;
+  titanSummonCount?: number;
   canUndo: boolean;
   summary?: string;
   error?: string;

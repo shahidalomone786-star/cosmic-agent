@@ -1,7 +1,9 @@
 import { recoverInterruptedErenSessionsOnStartup } from "./eren/eren-service";
 import { handleErenPreviewWebSocketUpgrade } from "./eren/eren-preview";
 import { stopAllRunningProcesses } from "./eren/eren-terminal";
+import { closeAllProjectDatabases } from "./eren/eren-db";
 import { disposeAllLanguageServices } from "./eren/eren-code-intel";
+import { getKeyVaultStatus, verifyKeyVaultTables } from "./keys";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type net from "node:net";
@@ -19,6 +21,30 @@ const port = Number(rawPort);
 
 if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
+}
+
+// Fail loudly on startup when persistent Postgres is configured and key vault migrations have not been applied.
+try {
+  await verifyKeyVaultTables();
+} catch (err) {
+  logger.fatal(
+    { err },
+    "Startup aborted: required API Key Vault database tables are missing or unreachable. Run `npm run db:migrate` and retry.",
+  );
+  process.exit(1);
+}
+
+const startupVaultStatus = getKeyVaultStatus();
+if (startupVaultStatus.devKey) {
+  logger.warn(
+    { storage: startupVaultStatus.storage },
+    "API Key Vault is using an auto-generated DEV master key (not for production). Set KEY_VAULT_MASTER_KEY for production deployments.",
+  );
+} else if (!startupVaultStatus.enabled) {
+  logger.warn(
+    { storage: startupVaultStatus.storage, reason: startupVaultStatus.reason },
+    "API Key Vault is disabled (fail-closed).",
+  );
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -190,6 +216,7 @@ server.on("upgrade", (req, socket, head) => {
 
 const shutdown = async () => {
   stopAllRunningProcesses();
+  closeAllProjectDatabases();
   disposeAllLanguageServices();
   await stopAllCodeServerInstances().catch(() => undefined);
   server.close(() => {

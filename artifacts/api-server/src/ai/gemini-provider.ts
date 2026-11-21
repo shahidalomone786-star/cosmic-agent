@@ -16,11 +16,19 @@ import type {
   AiRequestRole,
 } from "./ai-provider";
 import { GroqProviderError } from "./groq-provider";
-import { geminiKeyManager, type GeminiKeyManager } from "./gemini-key-manager";
+import { geminiKeyManager } from "./gemini-key-manager";
 import { GEMINI_MODEL_ID } from "./model-registry";
 import { logger } from "../lib/logger";
 import { recordProviderMetric } from "./provider-metrics";
 import type { KeyAttemptMetadata } from "./groq-key-manager";
+import { parseRetryDelayMs } from "../keys/key-validator";
+import {
+  acquireKeyLease,
+  resolveKeySource,
+  UserKeysExhaustedError,
+  type KeyManagerLike,
+} from "../keys/user-key-pool";
+import { redactSecrets, runWithRedactedSecrets } from "../lib/redact-secrets";
 
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -139,7 +147,7 @@ export class GeminiProvider implements AiProvider {
 
   constructor(
     private readonly models: AiModel[],
-    private readonly keyManager: GeminiKeyManager = geminiKeyManager,
+    private readonly keyManager: KeyManagerLike = geminiKeyManager,
   ) {}
 
   getModels(): AiModel[] {
@@ -179,9 +187,18 @@ export class GeminiProvider implements AiProvider {
     effectiveModel: string;
     modelEscalated?: ModelTransition;
     modelFallback?: ModelTransition;
+    keyId?: string;
+    keyLabel?: string;
   }> {
-    const configured = this.keyManager.getStatus().configured;
+    const activeKeyManager =
+      this.keyManager === geminiKeyManager
+        ? await resolveKeySource(request.ownerId, "gemini")
+        : this.keyManager;
+    const configured = activeKeyManager.getStatus().configured;
     if (configured === 0) {
+      if (activeKeyManager.isUserKeyPool) {
+        throw new UserKeysExhaustedError();
+      }
       throw new GroqProviderError("not_configured", "Gemini is not configured yet.");
     }
 
@@ -212,7 +229,7 @@ export class GeminiProvider implements AiProvider {
 
       for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
         if (request.signal?.aborted) throw new DOMException("Gemini request was cancelled.", "AbortError");
-        const lease = this.keyManager.acquire(candidateModelId);
+        const lease = await acquireKeyLease(activeKeyManager, candidateModelId);
         if (!lease) {
           moveToNextModel = true;
           break;
@@ -221,22 +238,29 @@ export class GeminiProvider implements AiProvider {
         attemptsMade += 1;
         const attemptStartedAt = Date.now();
         try {
-          const result = await this.request(
-            lease.secret,
-            { ...request, model: apiModelId, messages: prepared.messages },
-            candidateModelId,
-            stream,
-            (token) => {
-              emitted = true;
-              onToken?.(token);
-            },
+          const result = await runWithRedactedSecrets([lease.secret], () =>
+            this.request(
+              lease.secret,
+              { ...request, model: apiModelId, messages: prepared.messages },
+              candidateModelId,
+              stream,
+              (token) => {
+                emitted = true;
+                onToken?.(redactSecrets(token, [lease.secret]));
+              },
+            ),
           );
           const content = extractText(result);
           if (!content.trim()) {
             throw new GroqProviderError("incomplete_response", "Gemini returned an incomplete response.", true);
           }
           const durationMs = Date.now() - attemptStartedAt;
-          this.keyManager.markSuccess(lease.id, { category: "AVAILABLE", durationMs }, candidateModelId);
+          activeKeyManager.markSuccess(
+            lease.id,
+            { category: "AVAILABLE", durationMs },
+            candidateModelId,
+            result.usageMetadata?.totalTokenCount,
+          );
           logger.info({
             provider: "gemini",
             keySlot: lease.id,
@@ -272,6 +296,8 @@ export class GeminiProvider implements AiProvider {
             result,
             requestedModel: prepared.requestedModel,
             effectiveModel: candidateModelId,
+            keyId: lease.id,
+            ...(lease.label ? { keyLabel: lease.label } : {}),
             ...(prepared.modelEscalated ? { modelEscalated: prepared.modelEscalated } : {}),
             ...(modelFallback ? { modelFallback } : {}),
           };
@@ -297,17 +323,22 @@ export class GeminiProvider implements AiProvider {
           }, "Gemini key attempt failed");
           if (lastError.code === "rate_limited") {
             rateLimited = true;
-            this.keyManager.markRateLimited(lease.id, metadata, candidateModelId);
+            activeKeyManager.markRateLimited(
+              lease.id,
+              metadata,
+              candidateModelId,
+              lastError.retryAfterMs,
+            );
           } else if (lastError.code === "invalid_configuration") {
-            this.keyManager.markFailure(lease.id, true, metadata);
+            activeKeyManager.markFailure(lease.id, true, metadata);
           } else if (lastError.code === "model_unavailable") {
-            this.keyManager.recordAttempt?.(lease.id, metadata);
+            activeKeyManager.recordAttempt?.(lease.id, metadata);
             moveToNextModel = true;
             break;
           } else if (lastError.retryable) {
-            this.keyManager.markFailure(lease.id, false, metadata);
+            activeKeyManager.markFailure(lease.id, false, metadata);
           } else {
-            this.keyManager.recordAttempt?.(lease.id, metadata);
+            activeKeyManager.recordAttempt?.(lease.id, metadata);
           }
           recordProviderMetric({
             provider: "gemini",
@@ -344,8 +375,18 @@ export class GeminiProvider implements AiProvider {
       }
     }
 
+    if (
+      activeKeyManager.isUserKeyPool &&
+      (!lastError ||
+        lastError.code === "rate_limited" ||
+        lastError.code === "invalid_configuration" ||
+        activeKeyManager.getStatus().available === 0)
+    ) {
+      throw new UserKeysExhaustedError();
+    }
+
     const categories = [...new Set(
-      this.keyManager.getStatus().keys
+      activeKeyManager.getStatus().keys
         .filter((key) => key.lastFailureCategory)
         .map((key) => key.lastFailureCategory),
     )];
@@ -379,12 +420,16 @@ export class GeminiProvider implements AiProvider {
     const abortHandler = () => controller.abort();
     request.signal?.addEventListener("abort", abortHandler, { once: true });
     try {
-      const action = stream ? "streamGenerateContent?alt=sse&key" : "generateContent?key";
+      const action = stream ? "streamGenerateContent?alt=sse" : "generateContent";
       const modelId = request.model || GEMINI_MODEL_ID;
-      const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(modelId)}:${action}=${encodeURIComponent(key)}`;
+      const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(modelId)}:${action}`;
       const response = await fetch(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "x-goog-api-key": key,
+        },
         body: JSON.stringify(toGeminiBody(request, logicalModelId)),
         signal: controller.signal,
       });
@@ -459,16 +504,24 @@ export class GeminiProvider implements AiProvider {
   }
 
   private async toProviderError(response: Response): Promise<GroqProviderError> {
-    const body = parseJson(await response.text()) as { error?: { message?: string } } | null;
-    const detail = body?.error?.message ?? "";
-    const safeDetail = detail.replace(/(?:key|token|secret|password)\s*[=:]\s*\S+/gi, "[redacted]").slice(0, 240);
-    if (response.status === 401 || (response.status === 403 && !/(quota|rate limit|resource exhausted|capacity)/i.test(detail))) {
+    const rawText = await response.text().catch(() => "");
+    const body = parseJson(rawText) as { error?: { message?: string } } | null;
+    const detail = body?.error?.message ?? rawText;
+    const safeDetail = redactSecrets(detail).slice(0, 240);
+    const retryAfterMs = parseRetryDelayMs(response.headers, rawText);
+    if (
+      response.status === 401 ||
+      (response.status === 403 && !/(quota|rate limit|resource exhausted|capacity)/i.test(detail)) ||
+      /API_KEY_INVALID|INVALID_API_KEY/i.test(rawText)
+    ) {
       return new GroqProviderError("invalid_configuration", "Gemini provider configuration is invalid.", false, response.status, safeDetail);
     }
     if (response.status === 404) {
       return new GroqProviderError("model_unavailable", "The selected Gemini model is unavailable.", false, response.status, safeDetail);
     }
-    if (response.status === 429 || (response.status === 403 && /(quota|rate limit|resource exhausted|capacity)/i.test(detail))) return new GroqProviderError("rate_limited", "Gemini is rate limited.", true, response.status, safeDetail);
+    if (response.status === 429 || (response.status === 403 && /(quota|rate limit|resource exhausted|capacity)/i.test(detail))) {
+      return new GroqProviderError("rate_limited", "Gemini is rate limited.", true, response.status, safeDetail, retryAfterMs);
+    }
     if (response.status === 408) return new GroqProviderError("temporary_failure", "Gemini is temporarily unavailable.", true, response.status, safeDetail);
     if (response.status >= 500) return new GroqProviderError("temporary_failure", "Gemini is temporarily unavailable.", true, response.status, safeDetail);
     if (response.status === 400 && /(context|token|prompt).*(limit|length|too large)|maximum context/i.test(detail)) {
@@ -483,8 +536,10 @@ export class GeminiProvider implements AiProvider {
     effectiveModel: string;
     modelEscalated?: ModelTransition;
     modelFallback?: ModelTransition;
+    keyId?: string;
+    keyLabel?: string;
   }): AiChatResponse {
-    const { result, requestedModel, effectiveModel, modelEscalated, modelFallback } = outcome;
+    const { result, requestedModel, effectiveModel, modelEscalated, modelFallback, keyId, keyLabel } = outcome;
     return {
       id: result.responseId ?? `gemini-${Date.now()}`,
       model: result.modelVersion ?? effectiveModel,
@@ -492,7 +547,7 @@ export class GeminiProvider implements AiProvider {
       effectiveModel,
       ...(modelEscalated ? { modelEscalated } : {}),
       ...(modelFallback ? { modelFallback } : {}),
-      content: extractText(result),
+      content: redactSecrets(extractText(result)),
       provider: "gemini",
       usage: result.usageMetadata && toUsage(
         result.usageMetadata.promptTokenCount,
@@ -500,6 +555,8 @@ export class GeminiProvider implements AiProvider {
         result.usageMetadata.totalTokenCount,
       ),
       termination: classifyTermination(result),
+      ...(keyId ? { keyId } : {}),
+      ...(keyLabel ? { keyLabel } : {}),
     };
   }
 }

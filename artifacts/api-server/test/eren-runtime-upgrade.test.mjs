@@ -275,12 +275,14 @@ test("FIXTURE: ErenGeminiClient streams SSE chunks via :streamGenerateContent?al
   process.env.GEMINI_API_KEY = "test-fixture-gemini-key";
 
   const seenUrls = [];
+  const seenHeaders = [];
   const emittedChunks = [];
   const encoder = new TextEncoder();
   let streamClosedAt = 0;
 
-  const mockFetch = async (url) => {
+  const mockFetch = async (url, init) => {
     seenUrls.push(String(url));
+    seenHeaders.push(init?.headers ?? {});
     const stream = new ReadableStream({
       async start(controller) {
         // Frame 1: thought (must NOT stream to narration) + first narration token
@@ -381,7 +383,9 @@ test("FIXTURE: ErenGeminiClient streams SSE chunks via :streamGenerateContent?al
     });
 
     assert.equal(seenUrls.length, 1);
-    assert.match(seenUrls[0], /:streamGenerateContent\?alt=sse&key=/);
+    assert.match(seenUrls[0], /:streamGenerateContent\?alt=sse$/);
+    assert.equal(seenUrls[0].includes("key="), false);
+    assert.equal(seenHeaders[0]["x-goog-api-key"], "test-fixture-gemini-key");
 
     // Chunks must arrive incrementally BEFORE stream closes
     assert.deepEqual(

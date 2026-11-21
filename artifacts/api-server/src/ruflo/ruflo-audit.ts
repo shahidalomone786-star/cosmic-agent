@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { redactSecrets } from "../lib/redact-secrets";
 import type { RufloRiskLevel, RufloToolSource } from "./ruflo-tool-registry";
 import type {
   RufloToolErrorCategory,
@@ -150,7 +151,7 @@ function sanitizeAuditMetadata(
   for (const [key, value] of Object.entries(metadata).slice(0, 24)) {
     if (/token|secret|password|credential|authorization|cookie|key/i.test(key))
       continue;
-    if (typeof value === "string") result[key] = value.slice(0, 300);
+    if (typeof value === "string") result[key] = redactSecrets(value).slice(0, 300);
     else if (
       typeof value === "number" ||
       typeof value === "boolean" ||

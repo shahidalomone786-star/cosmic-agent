@@ -117,7 +117,13 @@ router.get("/workspace/:projectId/inspect", async (req, res) => {
     res.json(await inspectWorkspace(a.ownerId, a.projectId, paths, request));
   } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : "Workspace inspection failed." }); }
 });
-router.post("/workspace/:projectId/proposal", async (req, res) => {
+router.post("/workspace/:projectId/proposal", async (_req, res) => {
+  res.status(403).json({
+    error: "Incomplete agent — maybe available in the future.",
+    code: "agent_disabled",
+  });
+});
+router.post("/workspace/:projectId/proposal-disabled", async (req, res) => {
   try {
     const a = await access(req, res, true); if (!a) return;
     const request = typeof req.body?.request === "string" ? req.body.request.trim() : "";

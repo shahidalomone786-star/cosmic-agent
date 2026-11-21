@@ -1,5 +1,5 @@
 import { Router, type IRouter, type Request } from "express";
-import { authenticateUser, createSession, destroySession, normalizeEmail, registerUser, SESSION_COOKIE } from "../lib/auth";
+import { authenticateUser, createSession, deleteUserAccount, destroySession, normalizeEmail, registerUser, SESSION_COOKIE } from "../lib/auth";
 import { extractSessionId } from "../middlewares/auth-middleware";
 import { DEFAULT_WORKSPACE_PROJECT_ID, ensureWorkspaceProject } from "../ruflo/phase13-governance";
 
@@ -126,6 +126,21 @@ router.get("/auth/me", (req, res): void => {
     return;
   }
   res.json({ user: req.authUser });
+});
+
+router.delete("/auth/account", async (req, res): Promise<void> => {
+  if (!req.authUser) {
+    res.status(401).json({ error: "Authentication required.", code: "unauthorized" });
+    return;
+  }
+  await destroySession(extractSessionId(req));
+  const deleted = await deleteUserAccount(req.authUser.id);
+  res.clearCookie(SESSION_COOKIE, cookieOptions(req));
+  if (!deleted) {
+    res.status(404).json({ error: "Account not found." });
+    return;
+  }
+  res.json({ deleted: true });
 });
 
 export default router;

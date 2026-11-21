@@ -27,6 +27,7 @@ export type KeyAttemptMetadata = {
 export type GroqKeyLease = {
   id: string;
   secret: string;
+  label?: string;
 };
 
 const DEFAULT_COOLDOWN_MS = 30_000;
@@ -97,7 +98,7 @@ export class GroqKeyManager {
     return undefined;
   }
 
-  markSuccess(id: string, metadata?: KeyAttemptMetadata, modelId?: string): void {
+  markSuccess(id: string, metadata?: KeyAttemptMetadata, modelId?: string, _tokens?: number): void {
     const key = this.find(id);
     if (!key) return;
     key.failures = 0;
@@ -109,24 +110,35 @@ export class GroqKeyManager {
     key.lastDurationMs = metadata?.durationMs;
   }
 
-  markRateLimited(id: string, metadata?: KeyAttemptMetadata, modelId?: string): void {
+  markRateLimited(
+    id: string,
+    metadata?: KeyAttemptMetadata,
+    modelId?: string,
+    retryDelayMs?: number,
+  ): void {
     const key = this.find(id);
     if (!key) return;
     key.rateLimitCount += 1;
     key.lastFailureCategory = metadata?.category ?? "RATE_LIMITED_429";
     key.lastHttpStatus = metadata?.httpStatus;
     key.lastDurationMs = metadata?.durationMs;
+    const duration = retryDelayMs && retryDelayMs > 0 ? retryDelayMs : this.cooldownMs;
     if (modelId) {
       // Scope 429 quota cooldown to this specific model so same-tier fallback models
       // can still attempt healthy keys immediately.
-      key.modelCooldowns.set(modelId, Date.now() + this.cooldownMs);
+      key.modelCooldowns.set(modelId, Date.now() + duration);
       return;
     }
-    key.cooldownUntil = Date.now() + this.cooldownMs;
+    key.cooldownUntil = Date.now() + duration;
     key.status = "rate_limited";
   }
 
-  markFailure(id: string, permanent = false, metadata?: KeyAttemptMetadata): void {
+  markFailure(
+    id: string,
+    permanent = false,
+    metadata?: KeyAttemptMetadata,
+    retryDelayMs?: number,
+  ): void {
     const key = this.find(id);
     if (!key) return;
     key.failures += 1;
@@ -138,7 +150,7 @@ export class GroqKeyManager {
       key.cooldownUntil = undefined;
       return;
     }
-    key.cooldownUntil = Date.now() + DEFAULT_FAILURE_COOLDOWN_MS;
+    key.cooldownUntil = Date.now() + (retryDelayMs && retryDelayMs > 0 ? retryDelayMs : DEFAULT_FAILURE_COOLDOWN_MS);
     key.status = "temporarily_failed";
   }
 
@@ -192,3 +204,11 @@ export class GroqKeyManager {
 }
 
 export const groqKeyManager = new GroqKeyManager();
+
+export function getPlatformGroqKeyManager(): GroqKeyManager {
+  if (groqKeyManager.getStatus().configured > 0) {
+    return groqKeyManager;
+  }
+  const dynamicSecrets = GroqKeyManager.readConfiguredSecrets();
+  return dynamicSecrets.length > 0 ? new GroqKeyManager(dynamicSecrets) : groqKeyManager;
+}
