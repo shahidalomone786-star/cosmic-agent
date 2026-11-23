@@ -1182,10 +1182,430 @@ test('EREN TITAN UI: theme-aware Titan icons, active-only wave.json overlay, and
   assert.match(finishedHtml, /src\/parser\.ts/);
 });
 
+test('EREN VISUAL INTELLIGENCE UI: renders Design DNA & Visual QA tool rows and expandable VisualQaReportDisclosure with automated/AI separation', () => {
+  const traceWithVisualQa = {
+    sessionId: 'eren-vqa-ui-01',
+    projectId: 'default',
+    task: 'Establish Design DNA, build hero, and run Visual QA',
+    status: 'completed',
+    createdAt: '2026-11-22T10:00:00.000Z',
+    narration: ['Establishing project Design DNA and running responsive visual checks.'],
+    changedFiles: [
+      {
+        path: 'index.html',
+        operation: 'updated',
+        addedLines: 40,
+        removedLines: 5,
+        timestamp: '2026-11-22T10:00:10.000Z',
+      },
+    ],
+    usage: { inputTokens: 800, outputTokens: 200, totalTokens: 1000, durationMs: 4200, turnCount: 2, toolCallCount: 3 },
+    undoAvailable: true,
+    visualQaRuns: [
+      {
+        id: 'vqa-iter-1',
+        iteration: 1,
+        max_iterations: 3,
+        timestamp: '2026-11-22T10:00:20.000Z',
+        entry_path: 'index.html',
+        target_url: 'http://127.0.0.1:4100/index.html',
+        target_source: 'static_preview',
+        verification_status: 'REAL',
+        passed: true,
+        scores: {
+          visual_hierarchy: 92,
+          typography: 90,
+          spacing: 91,
+          color_contrast: 95,
+          asset_consistency: 88,
+          responsiveness: 94,
+          interaction_quality: 89,
+          overall_score: 91,
+        },
+        score_delta: 12,
+        issues: [
+          {
+            id: 'contrast-hint-1',
+            severity: 'low',
+            category: 'contrast',
+            viewport: 'mobile',
+            title: 'Subcaption near borderline contrast',
+            description: 'Secondary helper caption measured 4.3:1 on elevated surface.',
+            suggested_fix: 'Increase text luminance slightly for crisp legibility.',
+            assessment_source: 'automated_browser',
+          },
+        ],
+        critical_issues: [],
+        fixes_applied: [
+          {
+            title: 'Fixed mobile padding overflow',
+            description: 'Constrained hero container width cleanly at 390px.',
+            file_paths: ['index.html'],
+          },
+        ],
+        warnings: [],
+        assessment_boundary: 'Automated checks report deterministic Chromium DOM & contrast metrics; AI multimodal critique reflects visual composition review.',
+        automated_checks: {
+          assessment_source: 'automated_browser',
+          summary: 'All 3 viewports rendered cleanly with zero overflow or broken images.',
+          scores: { color_contrast: 95, responsiveness: 94 },
+        },
+        ai_visual_assessment: {
+          assessment_source: 'ai_multimodal',
+          summary: 'Clean typographic hierarchy and disciplined spacing rhythm.',
+          scores: { visual_hierarchy: 92, typography: 90, spacing: 91, interaction_quality: 89 },
+        },
+        viewports: [
+          {
+            viewport: 'desktop',
+            label: 'Desktop 1440x900',
+            width: 1440,
+            height: 900,
+            horizontalOverflow: false,
+            brokenImageCount: 0,
+            lowContrastCount: 0,
+            unlabeledControlCount: 0,
+            thumbnailBase64: 'ZmFrZV90aHVtYg==',
+            thumbnailMimeType: 'image/jpeg',
+          },
+          {
+            viewport: 'mobile',
+            label: 'Mobile 390x844',
+            width: 390,
+            height: 844,
+            horizontalOverflow: false,
+            brokenImageCount: 0,
+            lowContrastCount: 1,
+            unlabeledControlCount: 0,
+            thumbnailBase64: 'ZmFrZV90aHVtYl9tb2I=',
+            thumbnailMimeType: 'image/jpeg',
+          },
+        ],
+        should_stop: true,
+        stop_reason: 'passed',
+        durationMs: 1120,
+      },
+    ],
+    events: [
+      { id: '1', seq: 1, sessionId: 'eren-vqa-ui-01', type: 'tool_completed', tool: 'get_design_dna', toolCallId: 'tc-dna-get', input: {}, output: { ok: true }, timestamp: '2026-11-22T10:00:01Z' },
+      { id: '2', seq: 2, sessionId: 'eren-vqa-ui-01', type: 'tool_completed', tool: 'establish_design_dna', toolCallId: 'tc-dna-set', input: {}, output: { ok: true }, timestamp: '2026-11-22T10:00:02Z' },
+      { id: '3', seq: 3, sessionId: 'eren-vqa-ui-01', type: 'tool_completed', tool: 'run_visual_qa', toolCallId: 'tc-vqa', input: { path: 'index.html' }, output: { ok: true, passed: true, verification_status: 'REAL', scores: { overall_score: 91 } }, timestamp: '2026-11-22T10:00:20Z' },
+    ],
+  };
 
+  const html = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: traceWithVisualQa,
+      onOpenPreview: () => undefined,
+    }),
+  );
 
+  // Tool action labels for Design DNA + Visual QA
+  assert.match(html, /Inspected Project Design DNA/);
+  assert.match(html, /Established Project Design DNA/);
+  assert.match(html, /Visual QA index\.html/);
 
+  // Compact expandable Visual QA disclosure footer (collapsed by default)
+  assert.match(html, /data-testid="details-eren-visual-qa"/);
+  assert.match(html, /Iter 1\/3 · 91\/100 \(Passed\) · \+12 vs prev · REAL/);
+  assert.match(html, /Automated vs AI Assessment/);
+  assert.match(html, /AI Multimodal Critique:/);
+  assert.match(html, /Clean typographic hierarchy/);
+  assert.match(html, /data-testid="card-visual-qa-desktop"/);
+  assert.match(html, /data-testid="card-visual-qa-mobile"/);
+  assert.match(html, /data-testid="grid-visual-qa-scores"/);
+  assert.match(html, /data-testid="list-visual-qa-issues"/);
+  assert.match(html, /Subcaption near borderline contrast/);
+  assert.match(html, /Fixes applied before this check/);
+});
 
+test('EREN FUNCTIONAL QA UI: renders milestones, run_functional_qa rows, and FunctionalQaReportDisclosure across Dark and Light themes', () => {
+  const runningFqaTrace = {
+    sessionId: 'eren-fqa-live-01',
+    projectId: 'default',
+    task: 'Verify registration, API, and database persistence',
+    status: 'running',
+    createdAt: '2026-11-22T12:00:00.000Z',
+    narration: ['Running functional verification against the active app server.'],
+    changedFiles: [],
+    usage: { inputTokens: 400, outputTokens: 80, totalTokens: 480, durationMs: 1800, turnCount: 1, toolCallCount: 1 },
+    undoAvailable: false,
+    events: [
+      {
+        id: '1',
+        seq: 1,
+        sessionId: 'eren-fqa-live-01',
+        type: 'tool_started',
+        tool: 'run_functional_qa',
+        toolCallId: 'tc-fqa-live',
+        input: { scope: 'full_app', target: 'http://127.0.0.1:3000' },
+        timestamp: '2026-11-22T12:00:01Z',
+      },
+      {
+        id: '2',
+        seq: 2,
+        sessionId: 'eren-fqa-live-01',
+        type: 'check_completed',
+        functionalQaMilestone: 'Testing Registration',
+        detail: 'Submitting synthetic account form',
+        timestamp: '2026-11-22T12:00:02Z',
+      },
+    ],
+  };
 
+  const runningHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: runningFqaTrace,
+      onStop: () => undefined,
+    }),
+  );
+  assert.match(runningHtml, /data-testid="status-eren-functional-qa-milestones"/);
+  assert.match(runningHtml, /Testing Registration/);
+  assert.match(runningHtml, /Running Functional QA http:\/\/127\.0\.0\.1:3000 · Testing Registration: Submitting synthetic account form/);
 
+  const completedFqaTrace = {
+    sessionId: 'eren-fqa-done-01',
+    projectId: 'default',
+    task: 'Run functional QA and fix failed API call',
+    status: 'completed',
+    createdAt: '2026-11-22T12:05:00.000Z',
+    narration: [],
+    changedFiles: [],
+    usage: { inputTokens: 900, outputTokens: 210, totalTokens: 1110, durationMs: 3600, turnCount: 2, toolCallCount: 2 },
+    undoAvailable: true,
+    functionalQaRuns: [
+      {
+        id: 'fqa-run-1',
+        iteration: 1,
+        max_iterations: 3,
+        scope: 'full_app',
+        target: 'http://127.0.0.1:3000',
+        target_url: 'http://127.0.0.1:3000',
+        target_source: 'active_dev_server',
+        repair_mode: 'repair_enabled',
+        verification_status: 'REAL',
+        status: 'partial',
+        overall_summary: 'Functional QA partial: 1/2 passed, 1 failed, 1 failure(s) diagnosed',
+        requirements_tested: [
+          {
+            requirement_id: 'REQ-1',
+            description: 'Users can register and create tasks',
+            status: 'failed',
+            test_ids: ['wf-task'],
+            evidence: ['wf-task: failed (HTTP 500)'],
+          },
+        ],
+        test_suites: [
+          {
+            name: 'backend_integration',
+            status: 'partial',
+            passed_count: 1,
+            failed_count: 1,
+            skipped_count: 0,
+            tests: [
+              {
+                id: 'wf-task',
+                suite: 'backend_integration',
+                title: 'POST /api/tasks persists task',
+                requirement_id: 'REQ-1',
+                status: 'failed',
+                expected_outcome: 'HTTP 201 and SQLite row inserted',
+                actual_outcome: 'HTTP 500 Internal Server Error',
+                viewport: 'Desktop 1440x900',
+                duration_ms: 145,
+                console_errors: [],
+                page_errors: [],
+                failed_requests: ['POST /api/tasks -> 500'],
+              },
+            ],
+          },
+        ],
+        failures: [
+          {
+            id: 'fqa_fail_1',
+            test_id: 'wf-task',
+            suite: 'backend_integration',
+            requirement_id: 'REQ-1',
+            category: 'API_FAILURE',
+            severity: 'critical',
+            title: 'POST /api/tasks failed',
+            expected: 'HTTP 201',
+            actual: 'HTTP 500',
+            root_cause: 'Backend SQL INSERT referenced missing column.',
+            suspected_files: ['server/routes.ts'],
+            suggested_fix: 'Align SQL INSERT column list with schema.',
+          },
+        ],
+        repairs: [
+          {
+            iteration: 1,
+            title: 'Fixed INSERT columns in server/routes.ts',
+            description: 'Updated query parameters',
+            files_modified: ['server/routes.ts'],
+            checkpoint_ref: 'undo:eren-fqa-done-01',
+            status: 'verified',
+          },
+        ],
+        regressions: [],
+        unverified_requirements: [
+          {
+            requirement_id: 'REQ-2',
+            description: 'Email notifications',
+            reason: 'SMTP server not configured in sandbox',
+          },
+        ],
+        cleanup_status: {
+          status: 'completed',
+          synthetic_records_created: 1,
+          cleaned_resources: ['DELETE /api/tasks/12'],
+          remaining_resources: [],
+          notes: [],
+        },
+        should_stop: false,
+        viewports_checked: ['desktop'],
+        warnings: [],
+        created_at: '2026-11-22T12:05:10.000Z',
+        duration_ms: 1200,
+      },
+      {
+        id: 'fqa-run-2',
+        iteration: 2,
+        max_iterations: 3,
+        scope: 'full_app',
+        target: 'http://127.0.0.1:3000',
+        target_url: 'http://127.0.0.1:3000',
+        target_source: 'active_dev_server',
+        repair_mode: 'repair_enabled',
+        verification_status: 'REAL',
+        status: 'passed',
+        overall_summary: 'Functional QA passed (2/2 checks passed across desktop, 0 regressions).',
+        requirements_tested: [
+          {
+            requirement_id: 'REQ-1',
+            description: 'Users can register and create tasks',
+            status: 'verified',
+            test_ids: ['wf-task'],
+            evidence: ['wf-task: passed (HTTP 201)'],
+          },
+        ],
+        test_suites: [
+          {
+            name: 'backend_integration',
+            status: 'passed',
+            passed_count: 2,
+            failed_count: 0,
+            skipped_count: 0,
+            tests: [],
+          },
+        ],
+        failures: [],
+        repairs: [
+          {
+            iteration: 2,
+            title: 'Verified SQL INSERT fix',
+            description: 'Zero regressions',
+            files_modified: ['server/routes.ts'],
+            checkpoint_ref: 'undo:eren-fqa-done-01',
+            status: 'verified',
+          },
+        ],
+        regressions: [],
+        unverified_requirements: [],
+        cleanup_status: {
+          status: 'completed',
+          synthetic_records_created: 1,
+          cleaned_resources: ['DELETE /api/tasks/13'],
+          remaining_resources: [],
+          notes: [],
+        },
+        should_stop: true,
+        stop_reason: 'passed',
+        viewports_checked: ['desktop'],
+        warnings: [],
+        created_at: '2026-11-22T12:05:25.000Z',
+        duration_ms: 980,
+      },
+    ],
+    events: [
+      {
+        id: '1',
+        seq: 1,
+        sessionId: 'eren-fqa-done-01',
+        type: 'check_completed',
+        functionalQaMilestone: 'Preparing Functional Test Plan',
+        timestamp: '2026-11-22T12:05:01Z',
+      },
+      {
+        id: '2',
+        seq: 2,
+        sessionId: 'eren-fqa-done-01',
+        type: 'tool_completed',
+        tool: 'run_functional_qa',
+        toolCallId: 'tc-fqa-done',
+        input: { scope: 'full_app', target: 'http://127.0.0.1:3000' },
+        output: {
+          ok: true,
+          status: 'passed',
+          verification_status: 'REAL',
+          test_suites: [{ name: 'backend_integration', passed_count: 2, failed_count: 0 }],
+          failures: [],
+        },
+        timestamp: '2026-11-22T12:05:25Z',
+      },
+    ],
+  };
 
+  const darkHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: completedFqaTrace,
+      onOpenFile: () => undefined,
+    }),
+  );
+
+  // Collapsed by default
+  const disclosureMatch = darkHtml.match(/<details class="eren-qa-disclosure eren-fqa-disclosure"([^>]*)>/);
+  assert.ok(disclosureMatch && !disclosureMatch[1].includes(' open'));
+  assert.match(darkHtml, /Functional QA http:\/\/127\.0\.0\.1:3000 \(passed · 2 tests · REAL\)/);
+  assert.match(darkHtml, /data-testid="details-eren-functional-qa"/);
+  assert.match(darkHtml, /Iter 2\/3 · PASSED · 2\/2 passed · REAL/);
+  assert.match(darkHtml, /data-testid="button-functional-qa-iter-1"/);
+  assert.match(darkHtml, /data-testid="button-functional-qa-iter-2"/);
+  assert.match(darkHtml, /data-testid="list-functional-qa-milestones"/);
+  assert.match(darkHtml, /data-testid="list-functional-qa-requirements"/);
+  assert.match(darkHtml, /data-testid="list-functional-qa-suites"/);
+  assert.match(darkHtml, /data-testid="list-functional-qa-repairs"/);
+  assert.match(darkHtml, /data-testid="text-functional-qa-cleanup"/);
+  assert.match(darkHtml, /Test data cleanup: COMPLETED · 1 synthetic record\(s\)/);
+
+  // Also test failed iteration 1 disclosure in Light theme
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = {
+      documentElement: {
+        getAttribute: (name) => (name === 'data-theme' ? 'light' : null),
+      },
+    };
+    const failedOnlyTrace = {
+      ...completedFqaTrace,
+      functionalQaRuns: [completedFqaTrace.functionalQaRuns[0]],
+    };
+    const lightFailedHtml = renderToStaticMarkup(
+      createElement(ErenTranscriptView, {
+        trace: failedOnlyTrace,
+        onOpenFile: () => undefined,
+      }),
+    );
+    assert.match(lightFailedHtml, /Iter 1\/3 · PARTIAL · 1\/2 passed · 1 failure · REAL/);
+    assert.match(lightFailedHtml, /data-testid="card-functional-qa-failure-fqa_fail_1"/);
+    assert.match(lightFailedHtml, /API_FAILURE · CRITICAL/);
+    assert.match(lightFailedHtml, /server\/routes\.ts/);
+    assert.match(lightFailedHtml, /data-testid="list-functional-qa-unverified"/);
+    assert.match(lightFailedHtml, /SMTP server not configured in sandbox/);
+  } finally {
+    if (prevDoc === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = prevDoc;
+    }
+  }
+});
