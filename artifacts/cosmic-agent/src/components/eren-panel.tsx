@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatedIcon, AppIcon, resolveToolSemanticIcon } from '../icons';
 import { DiffView, type DiffFile, type ToolCall } from './agent-ui-foundation';
 import { MarkdownRenderer } from './markdown-renderer';
@@ -38,6 +38,231 @@ export interface ErenChangedFile {
   timestamp: string;
 }
 
+export interface VisualQaViewportSummary {
+  viewport: 'desktop' | 'tablet' | 'mobile';
+  label: string;
+  width: number;
+  height: number;
+  captured: boolean;
+  horizontalOverflow: boolean;
+  scrollWidth: number;
+  innerWidth: number;
+  consoleErrorCount: number;
+  pageErrorCount: number;
+  failedRequestCount: number;
+  brokenImageCount: number;
+  lowContrastCount: number;
+  overlappingPairs: number;
+  clippedElements: number;
+  thumbnailBase64?: string;
+  thumbnailMimeType?: 'image/jpeg' | 'image/png';
+}
+
+export interface VisualQaIssue {
+  id: string;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  category: string;
+  viewport: 'desktop' | 'tablet' | 'mobile' | 'all';
+  title: string;
+  description: string;
+  selector?: string;
+  suggested_fix: string;
+  assessment_source: 'automated_browser' | 'ai_multimodal';
+}
+
+export interface VisualQaFix {
+  title: string;
+  description: string;
+  status: 'applied' | 'suggested';
+  file_paths?: string[];
+}
+
+export interface VisualQaScores {
+  visual_hierarchy: number;
+  typography: number;
+  spacing: number;
+  color_contrast: number;
+  asset_consistency: number;
+  responsiveness: number;
+  interaction_quality: number;
+  overall_score: number;
+}
+
+export interface VisualQaRunRecord {
+  id: string;
+  iteration: number;
+  max_iterations: number;
+  entry_path: string;
+  target_url: string;
+  target_source: 'active_dev_server' | 'static_preview' | 'fixture';
+  verification_status: 'REAL' | 'FIXTURE' | 'NOT_VERIFIED';
+  passed: boolean;
+  should_stop: boolean;
+  stop_reason?: string;
+  assessment_boundary: string;
+  automated_checks: {
+    assessment_source: 'automated_browser';
+    viewports_checked: Array<'desktop' | 'tablet' | 'mobile'>;
+    console_error_count: number;
+    page_error_count: number;
+    failed_request_count: number;
+    horizontal_overflow_viewports: Array<'desktop' | 'tablet' | 'mobile'>;
+    broken_images: number;
+    missing_alt_images: number;
+    low_contrast_samples_count: number;
+    overlapping_pairs: number;
+    clipped_elements: number;
+    small_mobile_tap_targets: number;
+    unlabeled_controls: number;
+    missing_landmarks: string[];
+    heading_hierarchy_ok: boolean;
+    reduced_motion_supported: boolean;
+    loaded_fonts: string[];
+    limitations: string[];
+  };
+  automated_scores: VisualQaScores;
+  ai_visual_assessment?: {
+    assessment_source: 'ai_multimodal';
+    summary?: string;
+    scores?: Partial<VisualQaScores>;
+    observations?: string[];
+    design_dna_alignment?: string;
+  } | null;
+  scores: VisualQaScores;
+  critical_issues: VisualQaIssue[];
+  issues: VisualQaIssue[];
+  suggested_fixes: VisualQaFix[];
+  fixes_applied: VisualQaFix[];
+  viewports: VisualQaViewportSummary[];
+  previous_overall_score?: number;
+  score_delta?: number;
+  warnings: string[];
+  created_at: string;
+  duration_ms: number;
+}
+
+export interface FunctionalQaScenarioRunRecord {
+  id: string;
+  suite: string;
+  title: string;
+  requirement_id?: string;
+  status: 'passed' | 'failed' | 'skipped' | 'blocked';
+  expected_outcome: string;
+  actual_outcome: string;
+  viewport?: string;
+  duration_ms: number;
+  route_url?: string;
+  final_url?: string;
+  console_errors: string[];
+  page_errors: string[];
+  failed_requests: string[];
+  error?: string;
+}
+
+export interface FunctionalQaRequirementTraceRecord {
+  requirement_id: string;
+  description: string;
+  status: 'verified' | 'failed' | 'unverified' | 'partial';
+  test_ids: string[];
+  evidence: string[];
+}
+
+export interface FunctionalQaSuiteRecord {
+  name: string;
+  status: 'passed' | 'failed' | 'partial' | 'blocked';
+  passed_count: number;
+  failed_count: number;
+  skipped_count: number;
+  tests: FunctionalQaScenarioRunRecord[];
+}
+
+export interface FunctionalQaFailureRecord {
+  id: string;
+  test_id: string;
+  suite: string;
+  requirement_id?: string;
+  category: string;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  title: string;
+  expected: string;
+  actual: string;
+  root_cause: string;
+  suspected_files: string[];
+  suggested_fix: string;
+  evidence?: {
+    console_errors?: string[];
+    page_errors?: string[];
+    failed_requests?: string[];
+    network_samples?: string[];
+    server_log_excerpt?: string;
+    db_state_note?: string;
+    viewport?: string;
+    url?: string;
+  };
+}
+
+export interface FunctionalQaRepairRecord {
+  iteration: number;
+  issue_id?: string;
+  failure_category?: string;
+  title: string;
+  description: string;
+  files_modified: string[];
+  checkpoint_ref?: string;
+  status: 'applied' | 'verified' | 'reverted' | 'failed' | 'blocked';
+  regression_detected?: boolean;
+}
+
+export interface FunctionalQaRegressionRecord {
+  test_id: string;
+  requirement_id?: string;
+  title: string;
+  previous_status: string;
+  current_status: string;
+  reason: string;
+  recommended_action: 'rollback_checkpoint' | 'fix_regression' | 'stop_repair_loop';
+}
+
+export interface FunctionalQaCleanupStatusRecord {
+  status: 'completed' | 'partial' | 'failed' | 'not_needed';
+  synthetic_records_created: number;
+  cleaned_resources: string[];
+  remaining_resources: string[];
+  notes: string[];
+}
+
+export interface FunctionalQaRunRecord {
+  id: string;
+  iteration: number;
+  max_iterations: number;
+  scope: string;
+  target?: string;
+  target_url: string;
+  target_source: string;
+  repair_mode: string;
+  verification_status: 'REAL' | 'FIXTURE' | 'NOT_VERIFIED';
+  status: 'passed' | 'failed' | 'partial' | 'blocked';
+  overall_summary: string;
+  requirements_tested: FunctionalQaRequirementTraceRecord[];
+  test_suites: FunctionalQaSuiteRecord[];
+  failures: FunctionalQaFailureRecord[];
+  repairs: FunctionalQaRepairRecord[];
+  regressions: FunctionalQaRegressionRecord[];
+  unverified_requirements: Array<{
+    requirement_id: string;
+    description: string;
+    reason: string;
+  }>;
+  cleanup_status: FunctionalQaCleanupStatusRecord;
+  should_stop: boolean;
+  stop_reason?: string;
+  viewports_checked: string[];
+  rollback_recommended?: boolean;
+  warnings: string[];
+  created_at: string;
+  duration_ms: number;
+}
+
 export interface ErenEvent {
   id: number | string;
   seq?: number;
@@ -54,6 +279,7 @@ export interface ErenEvent {
     | 'tool_failed'
     | 'loop_warning'
     | 'file_changed'
+    | 'check_completed'
     | 'verification'
     | 'question_asked'
     | 'question_answered'
@@ -86,6 +312,8 @@ export interface ErenEvent {
   diff?: string;
   addedLines?: number;
   removedLines?: number;
+  functionalQaMilestone?: string;
+  detail?: string;
   usage?: ErenUsageMetrics;
   timestamp: string;
 }
@@ -117,6 +345,8 @@ export interface ErenTraceData {
   plan?: ErenPlan;
   narration: string[];
   changedFiles: ErenChangedFile[];
+  visualQaRuns?: VisualQaRunRecord[];
+  functionalQaRuns?: FunctionalQaRunRecord[];
   usage: ErenUsageMetrics;
   undoAvailable: boolean;
   events: ErenEvent[];
@@ -489,6 +719,48 @@ export function formatErenToolLabel(
     const steps = Array.isArray(toolArgs?.steps) ? toolArgs.steps.length : 0;
     return steps > 0 ? `Preview interact (${steps} steps)` : 'Preview interact';
   }
+  if (name === 'get_design_dna') {
+    return 'Inspect Design DNA';
+  }
+  if (name === 'establish_design_dna') {
+    return 'Establish Design DNA';
+  }
+  if (name === 'run_visual_qa') {
+    const entry = typeof toolArgs?.path === 'string' && toolArgs.path.trim() ? ` (${toolArgs.path.trim()})` : '';
+    return `Run Visual QA${entry}`;
+  }
+  if (name === 'run_functional_qa') {
+    const targetLabel =
+      typeof toolArgs?.target === 'string' && toolArgs.target.trim()
+        ? ` (${toolArgs.target.trim()})`
+        : typeof toolArgs?.scope === 'string' && toolArgs.scope.trim() && toolArgs.scope.trim() !== 'full_app'
+          ? ` (${toolArgs.scope.trim()})`
+          : '';
+    return `Run Functional QA${targetLabel}`;
+  }
+  if (name === 'search_visual_assets') {
+    const q = typeof toolArgs?.query === 'string' ? toolArgs.query.trim() : '';
+    return q ? `Search Visual Foundry "${q}"` : 'Search Visual Foundry';
+  }
+  if (name === 'get_visual_asset') {
+    return 'Inspect visual asset';
+  }
+  if (name === 'list_attached_assets') {
+    return 'List attached visual assets';
+  }
+  if (name === 'plan_visual_install') {
+    return 'Plan visual install';
+  }
+  if (name === 'apply_visual_install') {
+    return 'Install visual assets';
+  }
+  if (name === 'cloud_browser') {
+    const action = typeof toolArgs?.action === 'string' ? toolArgs.action.trim() : '';
+    const url = typeof toolArgs?.url === 'string' ? toolArgs.url.trim() : '';
+    if (action && url) return `Cloud Browser ${action} → ${url}`;
+    if (action) return `Cloud Browser (${action})`;
+    return url ? `Cloud Browser → ${url}` : 'Cloud Browser';
+  }
   return toolName ?? 'Tool call';
 }
 
@@ -532,7 +804,7 @@ function resolveToolKindAndVerb(
       : undefined;
   const explicitOp = event.operation ?? (typeof outputRec?.operation === 'string' ? outputRec.operation : undefined);
 
-  if (nextStatus === 'failed' && !['run_command', 'run_check'].includes(name)) {
+  if (nextStatus === 'failed' && !['run_command', 'run_check', 'run_functional_qa'].includes(name)) {
     return { kind: 'error', verb: 'Error' };
   }
   if (name === 'read_file') return { kind: 'read', verb: 'Read' };
@@ -559,6 +831,13 @@ function resolveToolKindAndVerb(
   if (name === 'download_file') return { kind: 'create', verb: 'Download' };
   if (name === 'get_diagnostics') return { kind: 'command', verb: 'Run' };
   if (name === 'review_changes') return { kind: 'edit', verb: 'Review' };
+  if (name === 'get_design_dna' || name === 'get_visual_asset' || name === 'list_attached_assets') return { kind: 'read', verb: 'Read' };
+  if (name === 'establish_design_dna' || name === 'plan_visual_install') return { kind: 'plan', verb: 'Plan' };
+  if (name === 'run_visual_qa') return { kind: 'preview', verb: 'Inspect' };
+  if (name === 'run_functional_qa') return { kind: 'command', verb: 'Verify' };
+  if (name === 'search_visual_assets') return { kind: 'search', verb: 'Search' };
+  if (name === 'apply_visual_install') return { kind: 'create', verb: 'Install' };
+  if (name === 'cloud_browser') return { kind: 'preview', verb: 'Browse' };
   return { kind: nextStatus === 'failed' ? 'error' : undefined, verb: toolName || 'Run' };
 }
 
@@ -799,6 +1078,23 @@ export function buildErenNarrativeRun(
           if (lastNonEmptyLine) {
             targetCall.summary = lastNonEmptyLine.slice(0, 140);
           }
+        }
+      }
+      continue;
+    }
+
+    if (event.type === 'check_completed') {
+      const milestone =
+        typeof event.functionalQaMilestone === 'string' && event.functionalQaMilestone.trim()
+          ? event.functionalQaMilestone.trim()
+          : '';
+      if (milestone) {
+        const runningFqaCall = [...pendingCalls]
+          .reverse()
+          .find((call) => call.tool === 'run_functional_qa' && call.status === 'running');
+        if (runningFqaCall) {
+          const detailText = typeof event.detail === 'string' && event.detail.trim() ? event.detail.trim() : '';
+          runningFqaCall.summary = detailText ? `${milestone}: ${detailText}` : milestone;
         }
       }
       continue;
@@ -1045,6 +1341,573 @@ export function buildErenNarrativeRun(
   };
 }
 
+function mergeVisualQaRuns(
+  existing: VisualQaRunRecord[] | undefined,
+  incoming: VisualQaRunRecord[],
+): VisualQaRunRecord[] {
+  const map = new Map<string, VisualQaRunRecord>();
+  for (const run of existing ?? []) {
+    if (run && run.id) map.set(run.id, run);
+  }
+  for (const run of incoming) {
+    if (run && run.id) {
+      const prev = map.get(run.id);
+      if (!prev || (run.viewports?.some((v) => v.thumbnailBase64) && !prev.viewports?.some((v) => v.thumbnailBase64))) {
+        map.set(run.id, run);
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.iteration - b.iteration);
+}
+
+function extractVisualQaRunsFromEvents(events: ErenEvent[]): VisualQaRunRecord[] {
+  const runs: VisualQaRunRecord[] = [];
+  for (const ev of events) {
+    const out = ev.output && typeof ev.output === 'object' && !Array.isArray(ev.output)
+      ? (ev.output as Record<string, unknown>)
+      : undefined;
+    const candidate = out?.visualQaReport as VisualQaRunRecord | undefined;
+    if (candidate && typeof candidate === 'object' && typeof candidate.id === 'string') {
+      runs.push(candidate);
+    }
+  }
+  return runs;
+}
+
+const STOP_REASON_LABELS: Record<string, string> = {
+  passed: 'Quality threshold met',
+  max_iterations_reached: 'Stopped at 3-iteration safety limit',
+  regression_detected: 'Stopped early due to score or issue regression',
+  no_meaningful_delta: 'Stopped early (no meaningful delta between iterations)',
+  browser_unavailable: 'Headless Chromium unavailable in runtime',
+  missing_screenshots: 'Viewport screenshots unavailable',
+  aborted: 'Visual QA cancelled',
+};
+
+function VisualQaReportDisclosure({ runs }: { runs: VisualQaRunRecord[] }) {
+  const ordered = useMemo(
+    () => [...runs].sort((a, b) => a.iteration - b.iteration),
+    [runs],
+  );
+  const latest = ordered[ordered.length - 1];
+  const [selectedIdx, setSelectedIdx] = useState<number>(() => Math.max(0, ordered.length - 1));
+
+  useEffect(() => {
+    setSelectedIdx(Math.max(0, ordered.length - 1));
+  }, [ordered.length]);
+
+  const active = ordered[selectedIdx] ?? latest;
+  if (!active) return null;
+
+  const scoreDeltaLabel =
+    typeof active.score_delta === 'number'
+      ? `${active.score_delta >= 0 ? '+' : ''}${active.score_delta} vs prev`
+      : null;
+  const criticalCount = active.critical_issues.length;
+  const highCount = active.issues.filter((i) => i.severity === 'high').length;
+  const mediumLowCount = active.issues.filter((i) => i.severity === 'medium' || i.severity === 'low').length;
+
+  return (
+    <details className="eren-qa-disclosure" data-testid="details-eren-visual-qa">
+      <summary className="eren-qa-summary" data-testid="summary-eren-visual-qa">
+        <span className="eren-qa-summary-main">
+          <span className={`eren-qa-status-dot ${active.verification_status === 'NOT_VERIFIED' ? 'is-muted' : active.passed ? 'is-pass' : 'is-warn'}`} aria-hidden="true" />
+          <span className="eren-qa-title">Visual QA</span>
+          <span className="eren-qa-meta">
+            Iter {active.iteration}/{active.max_iterations}
+            {' · '}
+            {active.verification_status === 'NOT_VERIFIED'
+              ? 'Not verified'
+              : `${active.scores.overall_score}/100 (${active.passed ? 'Passed' : 'Needs attention'})`}
+            {scoreDeltaLabel ? ` · ${scoreDeltaLabel}` : ''}
+            {' · '}
+            {active.verification_status}
+          </span>
+        </span>
+        <AppIcon name="chrome.chevronRight" size={13} className="eren-qa-chevron" />
+      </summary>
+
+      <div className="eren-qa-body" data-testid="panel-eren-visual-qa-body">
+        {ordered.length > 1 && (
+          <div className="eren-qa-iter-tabs" role="tablist" aria-label="Visual QA iterations">
+            {ordered.map((r, idx) => (
+              <button
+                key={r.id}
+                type="button"
+                role="tab"
+                aria-selected={idx === selectedIdx}
+                className={`eren-qa-iter-tab ${idx === selectedIdx ? 'is-active' : ''}`}
+                onClick={() => setSelectedIdx(idx)}
+                data-testid={`button-visual-qa-iter-${r.iteration}`}
+              >
+                Iter {r.iteration} · {r.verification_status === 'NOT_VERIFIED' ? 'N/A' : `${r.scores.overall_score}`}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="eren-qa-boundary-bar">
+          <strong>Automated vs AI Assessment</strong>
+          <p>{active.assessment_boundary}</p>
+          {active.ai_visual_assessment?.summary ? (
+            <p className="eren-qa-ai-note">
+              <span>AI Multimodal Critique:</span> {active.ai_visual_assessment.summary}
+            </p>
+          ) : (
+            <p className="eren-qa-ai-note is-none">
+              AI Multimodal Critique: not attached for this pass (scores below reflect Automated Browser Checks only).
+            </p>
+          )}
+        </div>
+
+        {active.viewports.length > 0 && (
+          <div className="eren-qa-viewports" data-testid="grid-visual-qa-viewports">
+            {active.viewports.map((vp) => (
+              <div key={vp.viewport} className="eren-qa-viewport-card" data-testid={`card-visual-qa-${vp.viewport}`}>
+                {vp.thumbnailBase64 ? (
+                  <img
+                    src={`data:${vp.thumbnailMimeType || 'image/jpeg'};base64,${vp.thumbnailBase64}`}
+                    alt={`${vp.label} rendered capture`}
+                    className="eren-qa-viewport-thumb"
+                  />
+                ) : (
+                  <div className="eren-qa-viewport-placeholder">No thumbnail captured</div>
+                )}
+                <div className="eren-qa-viewport-meta">
+                  <strong>{vp.label}</strong>
+                  <span>
+                    {vp.horizontalOverflow ? 'Overflow detected' : 'Fits width'}
+                    {' · '}
+                    {vp.brokenImageCount} broken img
+                    {' · '}
+                    {vp.lowContrastCount} contrast warn
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {active.verification_status !== 'NOT_VERIFIED' && (
+          <div className="eren-qa-scores-grid" data-testid="grid-visual-qa-scores">
+            <div><span>Hierarchy</span><strong>{active.scores.visual_hierarchy}</strong></div>
+            <div><span>Typography</span><strong>{active.scores.typography}</strong></div>
+            <div><span>Spacing</span><strong>{active.scores.spacing}</strong></div>
+            <div><span>Contrast</span><strong>{active.scores.color_contrast}</strong></div>
+            <div><span>Assets</span><strong>{active.scores.asset_consistency}</strong></div>
+            <div><span>Responsive</span><strong>{active.scores.responsiveness}</strong></div>
+            <div><span>Interaction</span><strong>{active.scores.interaction_quality}</strong></div>
+          </div>
+        )}
+
+        <div className="eren-qa-issue-summary">
+          <span>{criticalCount} critical</span>
+          <span>·</span>
+          <span>{highCount} high</span>
+          <span>·</span>
+          <span>{mediumLowCount} medium/low</span>
+          {active.stop_reason && (
+            <>
+              <span>·</span>
+              <span>{STOP_REASON_LABELS[active.stop_reason] || active.stop_reason}</span>
+            </>
+          )}
+        </div>
+
+        {active.issues.length > 0 && (
+          <ul className="eren-qa-issues-list" data-testid="list-visual-qa-issues">
+            {active.issues.map((issue) => (
+              <li key={issue.id} className={`eren-qa-issue is-${issue.severity}`}>
+                <div className="eren-qa-issue-head">
+                  <strong>{issue.title}</strong>
+                  <span>{issue.severity.toUpperCase()} · {issue.viewport} · {issue.assessment_source === 'automated_browser' ? 'Automated' : 'AI'}</span>
+                </div>
+                <p>{issue.description}</p>
+                <small>Suggested fix: {issue.suggested_fix}</small>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {active.fixes_applied.length > 0 && (
+          <div className="eren-qa-fixes-block">
+            <strong>Fixes applied before this check</strong>
+            <ul>
+              {active.fixes_applied.map((fix, idx) => (
+                <li key={`${fix.title}-${idx}`}>
+                  <span>{fix.title}</span>
+                  {fix.description ? ` — ${fix.description}` : ''}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {active.warnings.length > 0 && (
+          <div className="eren-qa-warnings-block">
+            {active.warnings.map((w, idx) => (
+              <p key={idx}>{w}</p>
+            ))}
+          </div>
+        )}
+      </div>
+    </details>
+  );
+}
+
+function mergeFunctionalQaRuns(
+  existing: FunctionalQaRunRecord[] | undefined,
+  incoming: FunctionalQaRunRecord[],
+): FunctionalQaRunRecord[] {
+  const map = new Map<string, FunctionalQaRunRecord>();
+  for (const run of existing ?? []) {
+    if (run && run.id) map.set(run.id, run);
+  }
+  for (const run of incoming) {
+    if (run && run.id) {
+      map.set(run.id, run);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.iteration - b.iteration);
+}
+
+function extractFunctionalQaRunsFromEvents(events: ErenEvent[]): FunctionalQaRunRecord[] {
+  const runs: FunctionalQaRunRecord[] = [];
+  for (const ev of events) {
+    const out =
+      ev.output && typeof ev.output === 'object' && !Array.isArray(ev.output)
+        ? (ev.output as Record<string, unknown>)
+        : undefined;
+    const candidate = out?.functionalQaReport as FunctionalQaRunRecord | undefined;
+    if (candidate && typeof candidate === 'object' && typeof candidate.id === 'string') {
+      runs.push(candidate);
+    }
+  }
+  return runs;
+}
+
+interface FunctionalQaMilestoneItem {
+  milestone: string;
+  detail?: string;
+  timestamp?: string;
+}
+
+function extractFunctionalQaMilestonesFromEvents(events: ErenEvent[]): FunctionalQaMilestoneItem[] {
+  const milestones: FunctionalQaMilestoneItem[] = [];
+  for (const ev of events) {
+    if (ev.type !== 'check_completed') continue;
+    const raw = ev as unknown as Record<string, unknown>;
+    const milestone =
+      typeof raw.functionalQaMilestone === 'string' && raw.functionalQaMilestone.trim()
+        ? raw.functionalQaMilestone.trim()
+        : '';
+    if (!milestone) continue;
+    const detail = typeof raw.detail === 'string' && raw.detail.trim() ? raw.detail.trim() : undefined;
+    milestones.push({
+      milestone,
+      detail,
+      timestamp: ev.timestamp,
+    });
+  }
+  return milestones;
+}
+
+const FUNCTIONAL_QA_STOP_REASON_LABELS: Record<string, string> = {
+  passed: 'All planned functional checks verified',
+  max_iterations_reached: 'Stopped at 3-iteration repair cap',
+  regression_detected: 'Stopped due to post-repair regression',
+  environment_blocked: 'Blocked by missing environment or database setup',
+  browser_unavailable: 'Headless Chromium unavailable in runtime',
+  aborted: 'Functional QA cancelled',
+  diagnose_only: 'Diagnostic pass completed',
+};
+
+function FunctionalQaReportDisclosure({
+  runs,
+  milestones,
+  onOpenFile,
+}: {
+  runs: FunctionalQaRunRecord[];
+  milestones: FunctionalQaMilestoneItem[];
+  onOpenFile?: (path: string) => void;
+}) {
+  const ordered = useMemo(
+    () => [...runs].sort((a, b) => a.iteration - b.iteration),
+    [runs],
+  );
+  const latest = ordered[ordered.length - 1];
+  const [selectedIdx, setSelectedIdx] = useState<number>(() => Math.max(0, ordered.length - 1));
+
+  useEffect(() => {
+    setSelectedIdx(Math.max(0, ordered.length - 1));
+  }, [ordered.length]);
+
+  const active = ordered[selectedIdx] ?? latest;
+  if (!active) return null;
+
+  let passedTests = 0;
+  let totalTests = 0;
+  for (const suite of active.test_suites ?? []) {
+    passedTests += suite.passed_count ?? 0;
+    totalTests += (suite.passed_count ?? 0) + (suite.failed_count ?? 0) + (suite.skipped_count ?? 0);
+  }
+  const failureCount = (active.failures ?? []).length;
+  const dotClass =
+    active.verification_status === 'NOT_VERIFIED'
+      ? 'is-muted'
+      : active.status === 'passed'
+        ? 'is-pass'
+        : 'is-warn';
+  const statusLabel = active.status.toUpperCase();
+
+  return (
+    <details className="eren-qa-disclosure eren-fqa-disclosure" data-testid="details-eren-functional-qa">
+      <summary className="eren-qa-summary" data-testid="summary-eren-functional-qa">
+        <span className="eren-qa-summary-main">
+          <span className={`eren-qa-status-dot ${dotClass}`} aria-hidden="true" />
+          <span className="eren-qa-title">Functional QA</span>
+          <span className="eren-qa-meta eren-fqa-meta">
+            Iter {active.iteration}/{active.max_iterations}
+            {' · '}
+            {statusLabel}
+            {totalTests > 0 ? ` · ${passedTests}/${totalTests} passed` : ''}
+            {failureCount > 0 ? ` · ${failureCount} ${failureCount === 1 ? 'failure' : 'failures'}` : ''}
+            {' · '}
+            {active.verification_status}
+          </span>
+        </span>
+        <AppIcon name="chrome.chevronRight" size={13} className="eren-qa-chevron eren-fqa-chevron" />
+      </summary>
+
+      <div className="eren-qa-body eren-fqa-body" data-testid="panel-eren-functional-qa-body">
+        {ordered.length > 1 && (
+          <div className="eren-qa-iter-tabs" role="tablist" aria-label="Functional QA iterations">
+            {ordered.map((r, idx) => (
+              <button
+                key={r.id}
+                type="button"
+                role="tab"
+                aria-selected={idx === selectedIdx}
+                className={`eren-qa-iter-tab ${idx === selectedIdx ? 'is-active' : ''}`}
+                onClick={() => setSelectedIdx(idx)}
+                data-testid={`button-functional-qa-iter-${r.iteration}`}
+              >
+                Iter {r.iteration} · {r.status.toUpperCase()}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="eren-qa-boundary-bar">
+          <strong>Functional Verification Summary</strong>
+          <p>{active.overall_summary}</p>
+          <p className="eren-fqa-submeta">
+            <span>Target: {active.target_url || 'Not started'}</span>
+            <span> · </span>
+            <span>Mode: {active.repair_mode}</span>
+            {active.viewports_checked?.length > 0 && (
+              <>
+                <span> · </span>
+                <span>Viewports: {active.viewports_checked.join(', ')}</span>
+              </>
+            )}
+            {active.stop_reason && (
+              <>
+                <span> · </span>
+                <span>{FUNCTIONAL_QA_STOP_REASON_LABELS[active.stop_reason] || active.stop_reason}</span>
+              </>
+            )}
+          </p>
+        </div>
+
+        {milestones.length > 0 && (
+          <div className="eren-fqa-section" data-testid="list-functional-qa-milestones">
+            <strong className="eren-fqa-section-title">Execution Milestones</strong>
+            <ol className="eren-fqa-milestones">
+              {milestones.map((m, idx) => (
+                <li key={`${m.milestone}-${idx}`} className="eren-fqa-milestone-item">
+                  <span>{m.milestone}</span>
+                  {m.detail && <small>{m.detail}</small>}
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+
+        {(active.requirements_tested ?? []).length > 0 && (
+          <div className="eren-fqa-section" data-testid="list-functional-qa-requirements">
+            <strong className="eren-fqa-section-title">Requirements Traceability</strong>
+            <ul className="eren-fqa-req-list">
+              {active.requirements_tested.map((req) => (
+                <li key={req.requirement_id} className={`eren-fqa-req-item is-${req.status}`}>
+                  <div className="eren-fqa-req-head">
+                    <span>{req.requirement_id}: {req.description}</span>
+                    <span className="eren-fqa-state-text">{req.status.toUpperCase()}</span>
+                  </div>
+                  {req.evidence?.length > 0 && (
+                    <small>{req.evidence.join(' · ')}</small>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {(active.test_suites ?? []).length > 0 && (
+          <div className="eren-fqa-section" data-testid="list-functional-qa-suites">
+            <strong className="eren-fqa-section-title">Test Suites</strong>
+            <div className="eren-fqa-suites-grid">
+              {active.test_suites.map((suite) => (
+                <div key={suite.name} className="eren-fqa-suite-card" data-testid={`card-functional-qa-suite-${suite.name}`}>
+                  <div className="eren-fqa-suite-head">
+                    <strong>{suite.name}</strong>
+                    <span className="eren-fqa-state-text">
+                      {suite.status.toUpperCase()} · {suite.passed_count} passed / {suite.failed_count} failed / {suite.skipped_count} skipped
+                    </span>
+                  </div>
+                  {(suite.tests ?? []).length > 0 && (
+                    <ul className="eren-fqa-test-list">
+                      {suite.tests.map((t) => (
+                        <li key={t.id} className={`eren-fqa-test-row is-${t.status}`}>
+                          <div className="eren-fqa-test-title">
+                            <span>{t.title}</span>
+                            <span className="eren-fqa-state-text">
+                              {t.status.toUpperCase()}
+                              {t.viewport ? ` · ${t.viewport}` : ''}
+                              {' · '}
+                              {t.duration_ms}ms
+                            </span>
+                          </div>
+                          <small>Expected: {t.expected_outcome}</small>
+                          <small>Actual: {t.actual_outcome}</small>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {(active.failures ?? []).length > 0 && (
+          <div className="eren-fqa-section" data-testid="list-functional-qa-failures">
+            <strong className="eren-fqa-section-title">Detected Failures & Root Causes</strong>
+            <ul className="eren-qa-issues-list">
+              {active.failures.map((failure) => (
+                <li
+                  key={failure.id}
+                  className={`eren-qa-issue is-${failure.severity}`}
+                  data-testid={`card-functional-qa-failure-${failure.id}`}
+                >
+                  <div className="eren-qa-issue-head">
+                    <strong>{failure.title}</strong>
+                    <span>{failure.category} · {failure.severity.toUpperCase()}</span>
+                  </div>
+                  <p>Expected: {failure.expected}</p>
+                  <p>Actual: {failure.actual}</p>
+                  <p>Root cause: {failure.root_cause}</p>
+                  {failure.suspected_files?.length > 0 && (
+                    <div className="eren-fqa-files-row">
+                      <span>Suspected files: </span>
+                      {failure.suspected_files.map((filePath, fIdx) => (
+                        <Fragment key={filePath}>
+                          {fIdx > 0 && <span>, </span>}
+                          {onOpenFile ? (
+                            <button
+                              type="button"
+                              className="eren-fqa-file-link"
+                              onClick={() => onOpenFile(filePath)}
+                            >
+                              {filePath}
+                            </button>
+                          ) : (
+                            <code>{filePath}</code>
+                          )}
+                        </Fragment>
+                      ))}
+                    </div>
+                  )}
+                  <small>Suggested fix: {failure.suggested_fix}</small>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {(active.repairs ?? []).length > 0 && (
+          <div className="eren-qa-fixes-block" data-testid="list-functional-qa-repairs">
+            <strong>Repairs & Regression Verification</strong>
+            <ul>
+              {active.repairs.map((repair, idx) => (
+                <li key={`${repair.title}-${idx}`}>
+                  <span>{repair.title}</span>
+                  <span> · {repair.status.toUpperCase()}</span>
+                  {repair.checkpoint_ref ? <span> · Checkpoint {repair.checkpoint_ref}</span> : null}
+                  {repair.files_modified?.length ? <span> · {repair.files_modified.join(', ')}</span> : null}
+                  {repair.regression_detected ? <span> · REGRESSION DETECTED</span> : null}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {(active.regressions ?? []).length > 0 && (
+          <div className="eren-fqa-section" data-testid="list-functional-qa-regressions">
+            <strong className="eren-fqa-section-title">
+              Regressions Detected{active.rollback_recommended ? ' · Checkpoint Rollback Recommended' : ''}
+            </strong>
+            <ul className="eren-qa-issues-list">
+              {active.regressions.map((reg) => (
+                <li key={reg.test_id} className="eren-qa-issue is-critical">
+                  <div className="eren-qa-issue-head">
+                    <strong>{reg.title}</strong>
+                    <span>{reg.previous_status} → {reg.current_status} · {reg.recommended_action}</span>
+                  </div>
+                  <p>{reg.reason}</p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {(active.unverified_requirements ?? []).length > 0 && (
+          <div className="eren-fqa-section" data-testid="list-functional-qa-unverified">
+            <strong className="eren-fqa-section-title">Unverified Requirements</strong>
+            <ul className="eren-fqa-unverified-list">
+              {active.unverified_requirements.map((item) => (
+                <li key={item.requirement_id}>
+                  <span>{item.requirement_id}: {item.description}</span>
+                  <small> — {item.reason}</small>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {active.cleanup_status && (
+          <div className="eren-fqa-cleanup" data-testid="text-functional-qa-cleanup">
+            <span>
+              Test data cleanup: {active.cleanup_status.status.toUpperCase()} · {active.cleanup_status.synthetic_records_created} synthetic record(s)
+              {active.cleanup_status.remaining_resources?.length > 0
+                ? ` · Remaining: ${active.cleanup_status.remaining_resources.join(', ')}`
+                : ''}
+            </span>
+          </div>
+        )}
+
+        {(active.warnings ?? []).length > 0 && (
+          <div className="eren-qa-warnings-block">
+            {active.warnings.map((w, idx) => (
+              <p key={idx}>{w}</p>
+            ))}
+          </div>
+        )}
+      </div>
+    </details>
+  );
+}
+
 export interface ErenTranscriptViewProps {
   trace: ErenTraceData;
   revertedFileCount?: number | null;
@@ -1120,6 +1983,10 @@ export function ErenTranscriptView({
           latestEvent.filePath,
         )
       : '';
+  const latestFqaMilestone =
+    latestEvent?.type === 'check_completed' && typeof latestEvent.functionalQaMilestone === 'string'
+      ? latestEvent.functionalQaMilestone.trim()
+      : '';
   const runningLabel = rawToolLabel
     ? `${rawToolLabel
         .replace(/^Run\s+/i, 'Running ')
@@ -1131,11 +1998,13 @@ export function ErenTranscriptView({
         .replace(/^Rename\s+/i, 'Renaming ')
         .replace(/^List\s+/i, 'Listing ')
         .replace(/^Search\s+/i, 'Searching ')}…`
-    : latestEvent?.type === 'verification' && latestEvent.summary
-      ? latestEvent.summary
-      : latestEvent?.type === 'narration_chunk'
-        ? 'Writing response…'
-        : 'Working on workspace files…';
+    : latestFqaMilestone
+      ? `${latestFqaMilestone}…`
+      : latestEvent?.type === 'verification' && latestEvent.summary
+        ? latestEvent.summary
+        : latestEvent?.type === 'narration_chunk'
+          ? 'Writing response…'
+          : 'Working on workspace files…';
 
   const durationMs =
     trace.usage.durationMs > 0
@@ -1157,6 +2026,21 @@ export function ErenTranscriptView({
 
   const usedKeyLabels = useMemo(
     () => extractErenUsedKeyLabels(trace.events),
+    [trace.events],
+  );
+
+  const effectiveVisualQaRuns = useMemo(() => {
+    const fromEvents = extractVisualQaRunsFromEvents(trace.events);
+    return mergeVisualQaRuns(trace.visualQaRuns, fromEvents);
+  }, [trace.visualQaRuns, trace.events]);
+
+  const effectiveFunctionalQaRuns = useMemo(() => {
+    const fromEvents = extractFunctionalQaRunsFromEvents(trace.events);
+    return mergeFunctionalQaRuns(trace.functionalQaRuns, fromEvents);
+  }, [trace.functionalQaRuns, trace.events]);
+
+  const functionalQaMilestones = useMemo(
+    () => extractFunctionalQaMilestonesFromEvents(trace.events),
     [trace.events],
   );
 
@@ -1466,6 +2350,24 @@ export function ErenTranscriptView({
           )}
         </div>
       )}
+      {effectiveVisualQaRuns.length > 0 && (
+        <VisualQaReportDisclosure runs={effectiveVisualQaRuns} />
+      )}
+      {isRunning && effectiveFunctionalQaRuns.length === 0 && functionalQaMilestones.length > 0 && (
+        <div className="eren-fqa-live-milestones" data-testid="status-eren-functional-qa-milestones">
+          <span className="eren-qa-title">Functional QA Progress</span>
+          <span className="eren-qa-meta">
+            {functionalQaMilestones.map((m) => m.milestone).join(' → ')}
+          </span>
+        </div>
+      )}
+      {effectiveFunctionalQaRuns.length > 0 && (
+        <FunctionalQaReportDisclosure
+          runs={effectiveFunctionalQaRuns}
+          milestones={functionalQaMilestones}
+          onOpenFile={onOpenFile}
+        />
+      )}
     </div>
   );
 
@@ -1508,6 +2410,7 @@ export interface ErenPanelProps {
   onOpenFile?: (path: string) => void;
   onStatusChange?: (status: ErenTraceData['status']) => void;
   onChangedFiles?: (files: ErenChangedFile[]) => void;
+  onBrowserSessionDetected?: (browserSessionId: string) => void;
   onOpenApiKeys?: () => void;
 }
 
@@ -1522,6 +2425,7 @@ export function ErenPanel({
   onOpenFile,
   onStatusChange,
   onChangedFiles,
+  onBrowserSessionDetected,
   onOpenApiKeys,
 }: ErenPanelProps) {
   const [trace, setTrace] = useState<ErenTraceData | null>(null);
@@ -1542,6 +2446,8 @@ export function ErenPanel({
   onStatusChangeRef.current = onStatusChange;
   const onChangedFilesRef = useRef(onChangedFiles);
   onChangedFilesRef.current = onChangedFiles;
+  const onBrowserSessionDetectedRef = useRef(onBrowserSessionDetected);
+  onBrowserSessionDetectedRef.current = onBrowserSessionDetected;
   const activeTaskRef = useRef(activeTask);
   activeTaskRef.current = activeTask;
   const projectIdRef = useRef(projectId);
@@ -1558,6 +2464,21 @@ export function ErenPanel({
       onStatusChangeRef.current?.(trace.status);
     }
   }, [trace?.status]);
+
+  useEffect(() => {
+    if (!trace?.events?.length) return;
+    for (let i = trace.events.length - 1; i >= 0; i -= 1) {
+      const ev = trace.events[i];
+      const tName = (ev.toolName ?? ev.tool ?? '').toLowerCase();
+      if (tName === 'cloud_browser' && ev.output && typeof ev.output === 'object' && !Array.isArray(ev.output)) {
+        const sid = (ev.output as Record<string, unknown>).browserSessionId;
+        if (typeof sid === 'string' && sid.trim()) {
+          onBrowserSessionDetectedRef.current?.(sid.trim());
+          break;
+        }
+      }
+    }
+  }, [trace?.events]);
 
   const fetchTrace = useCallback(
     async (sid: string) => {
@@ -1607,6 +2528,14 @@ export function ErenPanel({
           ...data,
           narration: Array.isArray(data.narration) ? data.narration : (prev?.narration ?? []),
           changedFiles: Array.isArray(data.changedFiles) ? data.changedFiles : (prev?.changedFiles ?? []),
+          visualQaRuns: mergeVisualQaRuns(
+            prev?.visualQaRuns,
+            Array.isArray(data.visualQaRuns) ? data.visualQaRuns : [],
+          ),
+          functionalQaRuns: mergeFunctionalQaRuns(
+            prev?.functionalQaRuns,
+            Array.isArray(data.functionalQaRuns) ? data.functionalQaRuns : [],
+          ),
           usage: normalizedUsage,
           events: mergedEvents,
         };
@@ -1798,6 +2727,25 @@ export function ErenPanel({
           nextUndoAvailable = false;
         }
 
+        const outObj =
+          incoming.output && typeof incoming.output === 'object' && !Array.isArray(incoming.output)
+            ? (incoming.output as Record<string, unknown>)
+            : undefined;
+        const incomingQa =
+          outObj?.visualQaReport && typeof outObj.visualQaReport === 'object'
+            ? (outObj.visualQaReport as VisualQaRunRecord)
+            : undefined;
+        const nextVisualQaRuns = incomingQa
+          ? mergeVisualQaRuns(base.visualQaRuns, [incomingQa])
+          : base.visualQaRuns;
+        const incomingFunctionalQa =
+          outObj?.functionalQaReport && typeof outObj.functionalQaReport === 'object'
+            ? (outObj.functionalQaReport as FunctionalQaRunRecord)
+            : undefined;
+        const nextFunctionalQaRuns = incomingFunctionalQa
+          ? mergeFunctionalQaRuns(base.functionalQaRuns, [incomingFunctionalQa])
+          : base.functionalQaRuns;
+
         return {
           ...base,
           status: nextStatus,
@@ -1807,6 +2755,8 @@ export function ErenPanel({
           usage: nextUsage,
           undoAvailable: nextUndoAvailable,
           changedFiles: nextChangedFiles,
+          ...(nextVisualQaRuns ? { visualQaRuns: nextVisualQaRuns } : {}),
+          ...(nextFunctionalQaRuns ? { functionalQaRuns: nextFunctionalQaRuns } : {}),
           events: nextEvents,
         };
       });
@@ -2130,6 +3080,7 @@ export interface ErenMultiTurnThreadProps {
   onOpenFile?: (path: string) => void;
   onStatusChange?: (status: ErenTraceData['status']) => void;
   onChangedFiles?: (files: ErenChangedFile[]) => void;
+  onBrowserSessionDetected?: (browserSessionId: string) => void;
   onOpenApiKeys?: () => void;
 }
 
@@ -2144,6 +3095,7 @@ export function ErenMultiTurnThread({
   onOpenFile,
   onStatusChange,
   onChangedFiles,
+  onBrowserSessionDetected,
   onOpenApiKeys,
 }: ErenMultiTurnThreadProps) {
   const [terminalMode, setTerminalMode] = useState<'shell' | 'checks' | null>(null);
@@ -2157,6 +3109,8 @@ export function ErenMultiTurnThread({
   onStatusChangeRef.current = onStatusChange;
   const onChangedFilesRef = useRef(onChangedFiles);
   onChangedFilesRef.current = onChangedFiles;
+  const onBrowserSessionDetectedRef = useRef(onBrowserSessionDetected);
+  onBrowserSessionDetectedRef.current = onBrowserSessionDetected;
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
 
@@ -2178,6 +3132,21 @@ export function ErenMultiTurnThread({
       const rawTurns = data.turns || data.runs || [];
       const normalizedTurns = dedupeErenStoredTurns(rawTurns);
       setTurns(normalizedTurns);
+      for (let tIdx = normalizedTurns.length - 1; tIdx >= 0; tIdx -= 1) {
+        const turnEvents = normalizedTurns[tIdx]?.events ?? [];
+        for (let eIdx = turnEvents.length - 1; eIdx >= 0; eIdx -= 1) {
+          const ev = turnEvents[eIdx];
+          const tName = (ev.toolName ?? ev.tool ?? '').toLowerCase();
+          if (tName === 'cloud_browser' && ev.output && typeof ev.output === 'object' && !Array.isArray(ev.output)) {
+            const bsid = (ev.output as Record<string, unknown>).browserSessionId;
+            if (typeof bsid === 'string' && bsid.trim()) {
+              onBrowserSessionDetectedRef.current?.(bsid.trim());
+              tIdx = -1;
+              break;
+            }
+          }
+        }
+      }
       const currentActiveSid = activeSessionIdRef.current?.trim() || '';
       if (!currentActiveSid && normalizedTurns.length > 0) {
         const latest = normalizedTurns[normalizedTurns.length - 1];
@@ -2376,6 +3345,7 @@ export function ErenMultiTurnThread({
             onOpenFile={onOpenFile}
             onStatusChange={onStatusChange}
             onChangedFiles={onChangedFiles}
+            onBrowserSessionDetected={onBrowserSessionDetected}
             onOpenApiKeys={onOpenApiKeys}
           />
         </div>

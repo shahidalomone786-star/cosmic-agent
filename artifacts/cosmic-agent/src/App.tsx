@@ -30,6 +30,7 @@ import {
   loadPreviewPanelState,
   savePreviewPanelState,
 } from '@/components/eren-live-preview-panel';
+import { CloudBrowserPreviewPanel } from '@/components/cloud-browser-preview-panel';
 import type { Stage, ToolCall } from '@/components/agent-ui-foundation';
 import type { NarrativeItem, NarrativeRunData } from '@/components/narrative-run';
 import { acceptRufloLiveEvent, parseRufloSseBlock } from './ruflo-live-client';
@@ -47,6 +48,8 @@ const FileExplorerPage = lazy(() => import('@/pages/file-explorer'));
 const ApiKeysPage = lazy(() => import('@/pages/api-keys'));
 const NarrativeRun = lazy(() => import('@/components/narrative-run').then((module) => ({ default: module.NarrativeRun })));
 const DevIconsPage = lazy(() => import('@/pages/dev-icons'));
+const VisualFoundryPage = lazy(() => import('@/pages/visual-foundry'));
+const MobileAutonomyPage = lazy(() => import('@/pages/mobile-autonomy'));
 
 const queryClient = new QueryClient();
 type Role = 'user' | 'assistant';
@@ -357,7 +360,7 @@ function GitHubSettings({ onClose, onBack, notify, embedded = false }: { onClose
   return <aside className={`settings-panel ${embedded ? 'control-center-embedded-settings' : ''}`}><div className="settings-head"><div><span className="repo-kicker"><AppIcon name="chrome.settings" size={12} /> {embedded ? 'Control Center / Integrations' : 'Settings'}</span><strong>Integrations</strong></div><div className="settings-head-actions">{onBack && <button className="icon-button" onClick={onBack} aria-label="Back to integrations overview"><AppIcon name="chrome.back" size={16} /></button>}<button className="icon-button" onClick={onClose} aria-label="Close settings"><AppIcon name="chrome.close" size={17} /></button></div></div><div className="settings-content"><div className="integration-title"><AppIcon name="chrome.github" size={22} /><div><strong>GitHub</strong><small>Repository access for private projects</small></div><span className={`integration-status ${status?.status ?? 'not_connected'}`}>{label}</span></div><form className="github-form" onSubmit={save}><label>GitHub Personal Access Token<input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder="ghp_••••••••••••" autoComplete="off" required /></label><small className="settings-note"><AppIcon name="chrome.key" size={13} /> Encrypted on the server. It never appears in responses, logs, or agent context.</small><div className="settings-actions"><button className="settings-primary" disabled={busy || !token.trim()}>{busy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={14} /> : null}Save</button>{status?.status !== 'not_connected' && <><button type="button" className="settings-button" onClick={() => void validate()} disabled={busy}>Validate</button><button type="button" className="settings-danger" onClick={() => void remove()} disabled={busy}>Remove</button></>}</div></form>{error && <div className="auth-error" role="alert">{error}</div>}</div></aside>;
 }
 
-function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview, onBrowseFiles, onConnectRepository, onOpenLibrary }: {
+function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview, onBrowseFiles, onConnectRepository, onOpenLibrary, onOpenVisualFoundry, onOpenMobileAutonomy }: {
   open: boolean;
   repository: RepositoryRef | null;
   previewProposalId: string;
@@ -366,6 +369,8 @@ function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview
   onBrowseFiles: () => void;
   onConnectRepository: () => void;
   onOpenLibrary: () => void;
+  onOpenVisualFoundry: () => void;
+  onOpenMobileAutonomy: () => void;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -404,6 +409,20 @@ function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview
           <p>Discover high-quality prompts and reusable Agent Skills. Attach them with one click to guide any AI agent mode in your workspace.</p>
           <div className="explore-source-actions">
             <button type="button" className="explore-primary" onClick={onOpenLibrary}><AppIcon name="chrome.sparkles" size={14} /> Open Prompt &amp; Skills</button>
+          </div>
+        </article>
+        <article className="explore-source-card foundry">
+          <div className="explore-source-heading"><div className="explore-source-mark"><AppIcon name="chrome.aperture" size={15} /></div><div><strong>Visual Foundry</strong><span>Icons · Components · Fonts · Lottie · Curated Packs</span></div></div>
+          <p>Discover, preview, and attach license-verified visual assets and project Design DNA directly to Eren.</p>
+          <div className="explore-source-actions">
+            <button type="button" className="explore-primary" onClick={onOpenVisualFoundry} data-testid="button-explore-visual-foundry"><AppIcon name="chrome.aperture" size={14} /> Open Visual Foundry</button>
+          </div>
+        </article>
+        <article className="explore-source-card autonomy">
+          <div className="explore-source-heading"><div className="explore-source-mark"><AppIcon name="chrome.smartphone" size={15} /></div><div><strong>Mobile Autonomy</strong><span>HTTPS &amp; Android Chrome PWA · Handoffs · Action Trace</span></div></div>
+          <p>Orchestrate durable multi-channel tasks across Cloud Browser, Official APIs, Android Web Bridge, and Human Handoff.</p>
+          <div className="explore-source-actions">
+            <button type="button" className="explore-primary" onClick={onOpenMobileAutonomy} data-testid="button-explore-mobile-autonomy"><AppIcon name="chrome.smartphone" size={14} /> Open Mobile Autonomy</button>
           </div>
         </article>
       </div>
@@ -493,6 +512,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     loadPreviewPanelState(user.id, localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default').splitWidthPct,
   );
   const [erenPreviewTargetPath, setErenPreviewTargetPath] = useState<string | null>(null);
+  const [erenPreviewDockTab, setErenPreviewDockTab] = useState<'app' | 'browser'>('app');
+  const [erenBrowserSessionId, setErenBrowserSessionId] = useState<string>('');
   const chatAppRef = useRef<HTMLDivElement>(null);
   const [editingId, setEditingId] = useState('');
   const [repository, setRepository] = useState<RepositoryRef | null>(() => {
@@ -509,6 +530,12 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [attachedPrompt, setAttachedPrompt] = useState<PromptItem | null>(null);
   const [selectedSkills, setSelectedSkills] = useState<SkillItem[]>([]);
   const [editingPrompt, setEditingPrompt] = useState<PromptItem | null>(null);
+  const [visualAttachments, setVisualAttachments] = useState<Array<{
+    id: string;
+    asset_id: string;
+    intended_role: string;
+    asset: { title: string; asset_type: string; license_id: string };
+  }>>([]);
   const [workspaceDialog, setWorkspaceDialog] = useState<
     | null
     | { kind: 'create-project' }
@@ -679,6 +706,71 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       .catch((error) => notify(error instanceof Error ? error.message : 'Projects could not be loaded.'));
   }, [user.id]);
   useEffect(() => { localStorage.setItem(userStorageKey(user.id, 'project'), projectId); }, [projectId, user.id]);
+
+  const loadVisualAttachments = async (targetProjectId: string) => {
+    try {
+      const res = await apiJson<{
+        attachments: Array<{
+          id: string;
+          asset_id: string;
+          intended_role: string;
+          asset: { title: string; asset_type: string; license_id: string };
+        }>;
+      }>(`/api/visual-foundry/projects/${encodeURIComponent(targetProjectId)}/attachments`);
+      setVisualAttachments(res.attachments ?? []);
+    } catch {
+      setVisualAttachments([]);
+    }
+  };
+
+  useEffect(() => {
+    void loadVisualAttachments(projectId);
+  }, [projectId, user.id]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const paramProject = params.get('projectId');
+    const paramMode = params.get('mode');
+    const useAsset = params.get('useVisualAsset');
+    if (paramProject && paramProject !== projectId) {
+      setProjectId(paramProject);
+    }
+    if (paramMode === 'eren' || useAsset) {
+      setComposerMode('eren');
+    }
+    if (useAsset) {
+      const targetProj = paramProject || projectId;
+      void loadVisualAttachments(targetProj).then(() => {
+        setDraft((cur) =>
+          cur.trim()
+            ? cur
+            : `Integrate attached Visual Foundry asset (${useAsset}) cleanly into the project.`,
+        );
+        notify(`Prepared Eren with attached asset '${useAsset}'.`);
+      });
+      params.delete('mode');
+      params.delete('useVisualAsset');
+      const nextSearch = params.toString();
+      window.history.replaceState(
+        null,
+        '',
+        nextSearch ? `${window.location.pathname}?${nextSearch}` : window.location.pathname,
+      );
+    }
+  }, []);
+
+  const detachVisualAttachment = async (attachmentId: string) => {
+    try {
+      await apiJson(
+        `/api/visual-foundry/projects/${encodeURIComponent(projectId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { method: 'DELETE' },
+      );
+      setVisualAttachments((cur) => cur.filter((a) => a.id !== attachmentId));
+      notify('Detached visual asset from Eren context.');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not detach visual asset.');
+    }
+  };
   const createProject = () => {
     setWorkspaceDialogInput('');
     setWorkspaceDialog({ kind: 'create-project' });
@@ -1515,6 +1607,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
         <div className="sidebar-workspace-tools">
           {repository && <button className="context-indicator" onClick={() => setRepositoryOpen(true)}><span className="status-dot" /> {repository.owner}/{repository.name}{contextPaths.length ? ` · ${contextPaths.length} files` : ''}</button>}
           {previewProposalId && <Link className="preview-toggle" href={`/preview/${encodeURIComponent(previewProposalId)}`}><AppIcon name="chrome.eye" size={14} /> Preview</Link>}
+          <Link className="repo-toggle" href={`/visual-foundry?projectId=${encodeURIComponent(projectId)}`} data-testid="link-sidebar-visual-foundry"><AppIcon name="chrome.aperture" size={15} /> Visual Foundry{visualAttachments.length ? ` · ${visualAttachments.length}` : ''}</Link>
+          <Link className="repo-toggle" href="/mobile-autonomy" data-testid="link-sidebar-mobile-autonomy"><AppIcon name="chrome.smartphone" size={15} /> Mobile Autonomy</Link>
           <button className="resource-toggle" onClick={() => setResourceOpen((open) => !open)} aria-label="Toggle resource status"><AppIcon name="chrome.activity" size={15} /> Resources</button>
           <button className="repo-toggle" onClick={() => setRepositoryOpen((open) => !open)} aria-label="Toggle repository explorer"><AppIcon name="chrome.branch" size={15} /> Repository</button>
         </div>
@@ -1658,9 +1752,17 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                      }
                    }}
                    onChangedFiles={(files: ErenChangedFile[]) => setErenChangedFiles(files)}
+                   onBrowserSessionDetected={(bsid: string) => {
+                     setErenBrowserSessionId(bsid);
+                     if (!erenPreviewDismissed) {
+                       setErenPreviewDockTab('browser');
+                       setErenPreviewOpen(true);
+                     }
+                   }}
                    onOpenFile={(filePath: string) => {
                      if (isHtmlPreviewPath(filePath)) {
                        setErenPreviewDismissed(false);
+                       setErenPreviewDockTab('app');
                        setErenPreviewTargetPath(filePath);
                        setErenPreviewOpen(true);
                        return;
@@ -1670,6 +1772,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                    onOpenPreview={(files: ErenChangedFile[]) => {
                      setErenChangedFiles(files);
                      setErenPreviewDismissed(false);
+                     setErenPreviewDockTab('app');
                      const firstHtml = files.find((f) => isHtmlPreviewPath(f.path));
                      if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
                      setErenPreviewOpen(true);
@@ -1684,9 +1787,17 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                    activeTask={erenTask || proposalRequest}
                    onStatusChange={(nextStatus) => setErenStatus(nextStatus)}
                    onChangedFiles={(files) => setErenChangedFiles(files)}
+                   onBrowserSessionDetected={(bsid) => {
+                     setErenBrowserSessionId(bsid);
+                     if (!erenPreviewDismissed) {
+                       setErenPreviewDockTab('browser');
+                       setErenPreviewOpen(true);
+                     }
+                   }}
                    onOpenFile={(filePath: string) => {
                      if (isHtmlPreviewPath(filePath)) {
                        setErenPreviewDismissed(false);
+                       setErenPreviewDockTab('app');
                        setErenPreviewTargetPath(filePath);
                        setErenPreviewOpen(true);
                        return;
@@ -1696,6 +1807,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                    onOpenPreview={(files: ErenChangedFile[]) => {
                      setErenChangedFiles(files);
                      setErenPreviewDismissed(false);
+                     setErenPreviewDockTab('app');
                      const firstHtml = files.find((f) => isHtmlPreviewPath(f.path));
                      if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
                      setErenPreviewOpen(true);
@@ -1715,8 +1827,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
        </div>
        <div className="composer-wrap">
          {contextPaths.length > 0 && <div className="context-chips" aria-label="Selected repository context">{contextPaths.map((path) => <button key={path} onClick={() => setContextPaths((current) => current.filter((item) => item !== path))}>@{path} <AppIcon name="chrome.close" size={11} /></button>)}</div>}
-         {(attachedPrompt || selectedSkills.length > 0) && (
-            <div className="composer-attachments-row" aria-label="Active prompt and skills">
+          {(attachedPrompt || selectedSkills.length > 0 || visualAttachments.length > 0) && (
+            <div className="composer-attachments-row" aria-label="Active prompt, skills, and visual assets">
               {attachedPrompt && (
                 <div className="composer-attachment-pill prompt-pill">
                   <AppIcon name="chrome.sparkles" size={12} />
@@ -1753,12 +1865,27 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                   </button>
                 </div>
               ))}
+              {visualAttachments.map((att) => (
+                <div key={att.id} className="composer-attachment-pill skill-pill" data-testid={`composer-visual-${att.asset_id}`}>
+                  <AppIcon name="chrome.aperture" size={12} />
+                  <span className="attachment-title">
+                    Asset: <strong>{att.asset.title}</strong> · {att.asset.license_id}
+                  </span>
+                  <button
+                    type="button"
+                    className="attachment-remove-btn"
+                    onClick={() => void detachVisualAttachment(att.id)}
+                    aria-label={`Detach ${att.asset.title}`}
+                  >
+                    <AppIcon name="chrome.close" size={12} />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
          <form className="composer" onSubmit={handleSend}>
            <div className="composer-input-row">
              <button type="button" className="explore-trigger" onClick={() => setExploreOpen(true)} aria-haspopup="dialog" aria-expanded={exploreOpen}><AppIcon name="chrome.compass" size={15} /><span>Explore</span></button>
-             <button type="button" className="library-quick-trigger" onClick={() => setLibraryOpen(true)} title="Open Prompt &amp; Skills Library (Ctrl/Cmd+K)" aria-label="Open Prompt &amp; Skills Library"><AppIcon name="chrome.sparkles" size={14} /><span>Skills</span></button>
               <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKeyDown} onCompositionStart={() => { isComposingRef.current = true; }} onCompositionEnd={() => { isComposingRef.current = false; }} placeholder={composerMode === 'ruflo' ? 'Describe what Ruflo should inspect…' : composerMode === 'antigravity' ? 'Give Antigravity a research or sandbox task…' : composerMode === 'eren' ? 'Tell Eren what to edit or build…' : repository ? 'Ask about this repository…' : 'Ask Cosmic Agent anything…'} rows={1} aria-label="Message Cosmic Agent" />
            </div>
            <div className="composer-bottom">
@@ -1869,21 +1996,57 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           onMouseDown={startErenPreviewResize}
         />
         <div className="eren-live-preview-dock">
-          <ErenLivePreviewPanel
-            open={erenPreviewOpen}
-            projectId={projectId}
-            userId={user.id}
-            changedFiles={erenChangedFiles}
-            requestedPath={erenPreviewTargetPath}
-            onConsumeRequestedPath={() => setErenPreviewTargetPath(null)}
-            onDismiss={() => {
-              setErenPreviewOpen(false);
-              setErenPreviewDismissed(true);
-            }}
-            onAskErenToFix={(fixPrompt) => {
-              void startErenTurn(fixPrompt);
-            }}
-          />
+          <div className="eren-dock-switcher" role="tablist" aria-label="Preview mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={erenPreviewDockTab === 'app'}
+              className={`eren-dock-tab ${erenPreviewDockTab === 'app' ? 'is-active' : ''}`}
+              onClick={() => setErenPreviewDockTab('app')}
+              data-testid="button-dock-app-preview"
+            >
+              <AppIcon name="chrome.eye" size={13} />
+              <span>App Preview</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={erenPreviewDockTab === 'browser'}
+              className={`eren-dock-tab ${erenPreviewDockTab === 'browser' ? 'is-active' : ''}`}
+              onClick={() => setErenPreviewDockTab('browser')}
+              data-testid="button-dock-cloud-browser"
+            >
+              <AppIcon name="chrome.globe" size={13} />
+              <span>Cloud Browser</span>
+            </button>
+          </div>
+          {erenPreviewDockTab === 'browser' ? (
+            <CloudBrowserPreviewPanel
+              projectId={projectId}
+              browserSessionId={erenBrowserSessionId || undefined}
+              onSelectSessionId={(sid) => setErenBrowserSessionId(sid)}
+              onDismiss={() => {
+                setErenPreviewOpen(false);
+                setErenPreviewDismissed(true);
+              }}
+            />
+          ) : (
+            <ErenLivePreviewPanel
+              open={erenPreviewOpen}
+              projectId={projectId}
+              userId={user.id}
+              changedFiles={erenChangedFiles}
+              requestedPath={erenPreviewTargetPath}
+              onConsumeRequestedPath={() => setErenPreviewTargetPath(null)}
+              onDismiss={() => {
+                setErenPreviewOpen(false);
+                setErenPreviewDismissed(true);
+              }}
+              onAskErenToFix={(fixPrompt) => {
+                void startErenTurn(fixPrompt);
+              }}
+            />
+          )}
         </div>
       </>
     )}
@@ -1891,7 +2054,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
      {resourceOpen && <button className="drawer-overlay resource-overlay" onClick={() => setResourceOpen(false)} aria-label="Close resource status" />}
      <ResourceStatusPanel open={resourceOpen} onClose={() => setResourceOpen(false)} />
        {settingsOpen && <><button className="drawer-overlay settings-overlay" onClick={() => setSettingsOpen(false)} aria-label="Close settings" /><ControlCenter projectId={projectId} onClose={() => setSettingsOpen(false)} onOpenFiles={() => { setSettingsOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onOpenApiKeys={() => { setSettingsOpen(false); setLocation('/settings/api-keys'); }} notify={notify} integrationDetail={(onBack) => <GitHubSettings embedded onBack={onBack} onClose={() => setSettingsOpen(false)} notify={notify} />} /></>}
-      <ExploreDialog open={exploreOpen} repository={repository} previewProposalId={previewProposalId} onClose={() => setExploreOpen(false)} onPreview={() => { setExploreOpen(false); setLocation(`/preview/${encodeURIComponent(previewProposalId)}`); }} onBrowseFiles={() => { setExploreOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onConnectRepository={() => { setExploreOpen(false); setRepositoryOpen(true); }} onOpenLibrary={() => { setExploreOpen(false); setLibraryOpen(true); }} />
+      <ExploreDialog open={exploreOpen} repository={repository} previewProposalId={previewProposalId} onClose={() => setExploreOpen(false)} onPreview={() => { setExploreOpen(false); setLocation(`/preview/${encodeURIComponent(previewProposalId)}`); }} onBrowseFiles={() => { setExploreOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onConnectRepository={() => { setExploreOpen(false); setRepositoryOpen(true); }} onOpenLibrary={() => { setExploreOpen(false); setLibraryOpen(true); }} onOpenVisualFoundry={() => { setExploreOpen(false); setLocation(`/visual-foundry?projectId=${encodeURIComponent(projectId)}`); }} onOpenMobileAutonomy={() => { setExploreOpen(false); setLocation('/mobile-autonomy'); }} />
       <PromptSkillsLibrary
         open={libraryOpen}
         onClose={() => setLibraryOpen(false)}
@@ -2215,7 +2378,7 @@ function RouteLoading() {
 function Router({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onLogout: () => void; theme: ThemeMode; onToggleTheme: () => void }) {
   const projectId = new URLSearchParams(window.location.search).get('projectId') ?? 'default';
   const [location] = useLocation();
-  return <ErrorBoundary resetKey={location}><Suspense fallback={<RouteLoading />}><Switch><Route path="/">{() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />}</Route><Route path="/files">{() => <FileExplorerPage user={user} projectId={projectId} />}</Route><Route path="/settings/api-keys">{() => <ApiKeysPage user={user} />}</Route><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run">{() => <NarrativeRun />}</Route>{import.meta.env.DEV && <Route path="/dev/icons" component={DevIconsPage} />}<Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
+  return <ErrorBoundary resetKey={location}><Suspense fallback={<RouteLoading />}><Switch><Route path="/">{() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />}</Route><Route path="/mobile-autonomy">{() => <MobileAutonomyPage user={user} />}</Route><Route path="/visual-foundry">{() => <VisualFoundryPage user={user} />}</Route><Route path="/files">{() => <FileExplorerPage user={user} projectId={projectId} />}</Route><Route path="/settings/api-keys">{() => <ApiKeysPage user={user} />}</Route><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run">{() => <NarrativeRun />}</Route>{import.meta.env.DEV && <Route path="/dev/icons" component={DevIconsPage} />}<Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
 }
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);
