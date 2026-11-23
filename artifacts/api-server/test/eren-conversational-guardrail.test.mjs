@@ -12,17 +12,17 @@ import {
   startErenSession,
 } from "../test-dist/eren.mjs";
 
-test("REAL system prompt guardrail: Rule 0 conversational guardrail takes highest precedence before Rule 1", () => {
+test("REAL system prompt guardrail: Section 3 user intent classification enforces conversational guardrail without tool/scaffold abuse", () => {
   const prompt = getErenSystemPrompt("gemini-2.5-flash-lite");
-  const rule0Idx = prompt.indexOf("0. CONVERSATIONAL GUARDRAIL");
-  const rule1Idx = prompt.indexOf("1. IDENTITY & AUTHORSHIP");
-  assert.ok(rule0Idx !== -1, "Missing Rule 0 CONVERSATIONAL GUARDRAIL in EREN_SYSTEM_PROMPT");
-  assert.ok(rule1Idx !== -1, "Missing Rule 1 IDENTITY & AUTHORSHIP");
-  assert.ok(rule0Idx < rule1Idx, "Conversational guardrail must appear before Rule 1");
-  assert.match(EREN_SYSTEM_PROMPT, /simple greeting/i);
-  assert.match(EREN_SYSTEM_PROMPT, /Do NOT trigger tools/i);
-  assert.match(EREN_SYSTEM_PROMPT, /Do NOT scaffold default projects/i);
-  assert.match(EREN_SYSTEM_PROMPT, /Do NOT create or edit files/i);
+  const intentIdx = prompt.indexOf("3. USER INTENT CLASSIFICATION");
+  const runtimeIdx = prompt.indexOf("RUNTIME CONTEXT");
+  assert.ok(intentIdx !== -1, "Missing Section 3 USER INTENT CLASSIFICATION in EREN_SYSTEM_PROMPT");
+  assert.ok(runtimeIdx !== -1, "Missing RUNTIME CONTEXT in getErenSystemPrompt");
+  assert.ok(intentIdx < runtimeIdx, "Master system instructions must precede RUNTIME CONTEXT");
+  assert.match(EREN_SYSTEM_PROMPT, /A\. CONVERSATIONAL/);
+  assert.match(EREN_SYSTEM_PROMPT, /Do not invoke workspace tools/i);
+  assert.match(EREN_SYSTEM_PROMPT, /Never infer permission to scaffold a default React/i);
+  assert.match(EREN_SYSTEM_PROMPT, /Do not create files/i);
 });
 
 test("REAL greeting classifier & Gemini request builder: omits tools for pure greetings, preserves tools for actionable prompts", () => {
@@ -113,7 +113,8 @@ test("FIXTURE Eren session with exact prompt 'Hlo': 0 tools declared, 0 tools ca
     assert.equal(finalSession.status, "completed");
     assert.equal(seenUserText, "Hlo");
     assert.deepEqual(seenTools, [], "Pure greeting 'Hlo' must pass 0 tools to the model");
-    assert.match(seenSystem, /0\. CONVERSATIONAL GUARDRAIL/);
+    assert.match(seenSystem, /3\. USER INTENT CLASSIFICATION/);
+    assert.match(seenSystem, new RegExp(`Project ID: ${projectId}`));
     assert.equal(finalSession.summary, "Hello! How can I help you with your workspace today?");
     assert.deepEqual(finalSession.changedFiles, []);
 

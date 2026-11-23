@@ -16,8 +16,11 @@ import {
   createInitialErenSessionState,
   createLiveStreamLimiter,
   filterForwardCookies,
+  getErenPreviewProjectInfo,
   getRunningProcessForProject,
   getRunningProcessesForProject,
+  getTerminalMode,
+  isShellTerminalMode,
   reapIdleProcesses,
   runCommand,
   runErenLoop,
@@ -899,3 +902,199 @@ test("REAL LIVE E2E: Eren run_command streams live terminal_output SSE, start_pr
     await fs.rm(rootDir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// 6. REAL: Default Unlocked Shell Mode + Mock Vite `npm run dev` Persistence + 200 OK
+// ============================================================================
+
+test("REAL: Default unset EREN_TERMINAL_MODE unlocks shell mode, Eren runs `npm run dev` in mock Vite project, process persists after turn, and GET returns 200 OK", async () => {
+  const ownerId = `vite-e2e-${randomUUID().slice(0, 8)}`;
+  const projectId = `vite-proj-${randomUUID().slice(0, 6)}`;
+  const rootDir = await ensureWorkspace(ownerId, projectId);
+
+  // Create a mock Vite/React workspace with package.json `"dev": "vite"` + local `.bin/vite` CLI
+  await fs.mkdir(path.join(rootDir, "node_modules", ".bin"), { recursive: true });
+  await fs.mkdir(path.join(rootDir, "src"), { recursive: true });
+  await fs.writeFile(
+    path.join(rootDir, "package.json"),
+    JSON.stringify(
+      {
+        name: "mock-vite-app",
+        version: "0.0.0",
+        scripts: {
+          dev: "vite",
+          build: "vite build",
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(rootDir, "index.html"),
+    `<!doctype html><html><head><script type="module" src="/@vite/client"></script></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>`,
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(rootDir, "src", "main.tsx"),
+    `import "/src/App.css"; console.log("VITE_REACT_BOOTED");`,
+    "utf8",
+  );
+
+  // Local mock `vite` binary that requires `--port <N>` (matching real Vite ignoring env.PORT unless passed)
+  const mockViteBin = `#!/usr/bin/env node
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const portIdx = args.indexOf("--port");
+const port = portIdx >= 0 ? Number(args[portIdx + 1]) : 5173;
+const hostIdx = args.indexOf("--host");
+const host = hostIdx >= 0 ? args[hostIdx + 1] : "127.0.0.1";
+
+const server = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  if (urlPath === "/" || urlPath === "/index.html") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(fs.readFileSync(path.join(process.cwd(), "index.html"), "utf8"));
+    return;
+  }
+  if (urlPath === "/@vite/client") {
+    res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+    res.end('export function createHotContext() { return {}; }\\nfetch("/__vite_ping");');
+    return;
+  }
+  if (urlPath === "/src/main.tsx") {
+    res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+    res.end('import { createHotContext } from "/@vite/client";\\nconsole.log("MOCK_VITE_APP_READY");');
+    return;
+  }
+  if (urlPath === "/__vite_ping") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("pong");
+    return;
+  }
+  res.writeHead(404);
+  res.end("Not found");
+});
+server.listen(port, host, () => {
+  console.log("VITE_DEV_READY http://" + host + ":" + port);
+});
+`;
+  const viteBinPath = path.join(rootDir, "node_modules", ".bin", "vite");
+  await fs.writeFile(viteBinPath, mockViteBin, { mode: 0o755 });
+
+  const previewServer = http.createServer(createErenPreviewHttpHandler());
+  attachErenPreviewWebSocketHandler(previewServer);
+  await new Promise((resolve) => previewServer.listen(0, "127.0.0.1", resolve));
+  const proxyPort = previewServer.address().port;
+  const proxyOrigin = `http://127.0.0.1:${proxyPort}`;
+
+  try {
+    // Verify with EREN_TERMINAL_MODE UNSET (default behavior)
+    await withTerminalMode(undefined, async () => {
+      assert.equal(getTerminalMode(), "shell");
+      assert.equal(isShellTerminalMode(), true);
+
+      let turn = 0;
+      const scriptedModel = {
+        async generateTurn() {
+          turn += 1;
+          if (turn === 1) {
+            return {
+              content: {
+                role: "model",
+                parts: [
+                  { text: "Starting the Vite dev server with npm run dev." },
+                  {
+                    functionCall: {
+                      id: "vite-dev-start",
+                      name: "start_process",
+                      args: {
+                        name: "dev",
+                        command: "npm run dev",
+                      },
+                    },
+                  },
+                ],
+              },
+              usage: { inputTokens: 15, outputTokens: 10, totalTokens: 25 },
+            };
+          }
+          return {
+            content: {
+              role: "model",
+              parts: [{ text: "Vite dev server started and ready for preview." }],
+            },
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          };
+        },
+      };
+
+      const session = createInitialErenSessionState({
+        ownerId,
+        workspaceOwnerId: ownerId,
+        workspaceId: `ws-${ownerId}`,
+        projectId,
+        task: "Boot the Vite dev server for live preview",
+      });
+
+      const finalSession = await runErenLoop({
+        session,
+        modelClient: scriptedModel,
+        config: { maxTurns: 4, maxRuntimeMs: 15_000 },
+      });
+      assert.equal(finalSession.status, "completed");
+
+      // Process MUST stay alive after runErenLoop completes!
+      const running = getRunningProcessForProject(projectId, ownerId);
+      assert.ok(running && running.running, "Vite dev server must persist after Eren turn ends");
+      assert.equal(running.name, "dev");
+      assert.ok(running.port > 0 && running.port !== 5173, "Must bind dynamically allocated free port");
+
+      const info = await getErenPreviewProjectInfo(ownerId, projectId);
+      assert.equal(info.terminalMode, "shell");
+      assert.equal(info.hasDevScript, true);
+      assert.equal(info.hasEntryFile, true);
+      assert.equal(info.devServer.running, true);
+      assert.equal(info.devServer.port, running.port);
+
+      // Subsequent HTTP GET directly to the preview port returns 200 OK
+      const directRes = await waitForPreviewHttp200(`http://127.0.0.1:${running.port}/`);
+      assert.equal(directRes.status, 200);
+      const directHtml = await directRes.text();
+      assert.match(directHtml, /\/src\/main\.tsx/);
+
+      // Subsequent HTTP GET through the preview proxy returns 200 OK and rewrites Vite module URLs
+      const { token } = createErenPreviewToken({ ownerId, projectId });
+      const basePrefix = `/api/eren/preview/${encodeURIComponent(token)}`;
+      const proxyRes = await waitForPreviewHttp200(`${proxyOrigin}${basePrefix}/`);
+      assert.equal(proxyRes.status, 200);
+      const proxyHtml = await proxyRes.text();
+      assert.match(proxyHtml, /data-eren-preview-bridge="1"/);
+      assert.ok(
+        proxyHtml.includes(`src="${basePrefix}/@vite/client"`),
+        "Proxy HTML must rewrite /@vite/client under token prefix",
+      );
+      assert.ok(
+        proxyHtml.includes(`src="${basePrefix}/src/main.tsx"`),
+        "Proxy HTML must rewrite /src/main.tsx under token prefix",
+      );
+
+      // Proxied JS module fetch ALSO returns 200 OK and rewrites internal ESM imports
+      const mainJsRes = await fetch(`${proxyOrigin}${basePrefix}/src/main.tsx`);
+      assert.equal(mainJsRes.status, 200);
+      const mainJs = await mainJsRes.text();
+      assert.ok(
+        mainJs.includes(`from "${basePrefix}/@vite/client"`),
+        "Proxy JS must rewrite root-relative Vite ESM imports under token prefix",
+      );
+    });
+  } finally {
+    stopProcessesForProject(projectId, ownerId);
+    await new Promise((resolve) => previewServer.close(resolve));
+    await fs.rm(rootDir, { recursive: true, force: true });
+  }
+});
+
