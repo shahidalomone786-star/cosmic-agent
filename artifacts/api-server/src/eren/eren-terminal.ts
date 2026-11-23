@@ -1,7 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import fsSync, { promises as fs } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { recordGovernanceAudit } from "../ruflo/phase13-governance";
@@ -12,12 +11,18 @@ import {
 import {
   assertWorkspacePath,
   ensureWorkspace,
-  workspacePath,
   safeWorkspaceRelative,
 } from "../workspace/local-workspace";
 import { redactIndependentAgentText, redactIndependentAgentValue } from "../independent-agent/security";
 import { logger } from "../lib/logger";
 import { redactSecrets } from "../lib/redact-secrets";
+import {
+  JAILED_EREN_HOME,
+  JAILED_WORKSPACE_ROOT,
+  SandboxUnavailableError,
+  spawnInOsJail,
+  type SpawnOsJailHandle,
+} from "../lib/sandbox/os-jail";
 import {
   createSecretRedactionTransform,
   getProjectEnvRecord,
@@ -29,6 +34,11 @@ import {
   closeAllProjectDatabases,
   closeProjectDatabasesByProjectId,
   ensureProjectDatabase,
+  formatSqliteDatabaseUrl,
+  getJailedProjectDatabaseDir,
+  getJailedProjectDatabaseUrl,
+  getProjectDatabaseDir,
+  getProjectDatabaseFilePath,
   reapIdleProjectDatabases,
 } from "./eren-db";
 
@@ -36,7 +46,16 @@ export type ErenTerminalMode = "checks" | "shell";
 
 export function getTerminalMode(): ErenTerminalMode {
   const raw = process.env.EREN_TERMINAL_MODE?.trim().toLowerCase();
-  return raw === "shell" ? "shell" : "checks";
+  if (
+    raw === "checks" ||
+    raw === "false" ||
+    raw === "0" ||
+    raw === "off" ||
+    raw === "disabled"
+  ) {
+    return "checks";
+  }
+  return "shell";
 }
 
 export function isShellTerminalMode(): boolean {
@@ -73,30 +92,52 @@ export function commandMatchesDenyList(command: string): boolean {
   return TERMINAL_DENY_PATTERNS.some((pattern) => pattern.test(command));
 }
 
-let shellHomeDir: string | null = null;
-
 export function buildShellEnv(): NodeJS.ProcessEnv {
-  const cleanEnv: NodeJS.ProcessEnv = {
+  return {
     CI: "true",
     NODE_ENV: "development",
-    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     LANG: process.env.LANG || "C.UTF-8",
+    HOME: JAILED_EREN_HOME,
+    COSMIC_WORKSPACE_PATH: JAILED_WORKSPACE_ROOT,
+    COSMIC_SANDBOXED: "1",
     DEBIAN_FRONTEND: "noninteractive",
     NPM_CONFIG_YES: "true",
     npm_config_yes: "true",
+    npm_config_cache: `${JAILED_EREN_HOME}/.npm`,
+    npm_config_update_notifier: "false",
+    npm_config_fund: "false",
+    npm_config_audit: "false",
     PIP_NO_INPUT: "1",
     GIT_TERMINAL_PROMPT: "0",
     PAGER: "cat",
     NO_COLOR: "1",
     FORCE_COLOR: "0",
   };
-  let home = shellHomeDir;
-  if (!home) {
-    home = fsSync.mkdtempSync(path.join(os.tmpdir(), "eren-shell-home-"));
-    shellHomeDir = home;
+}
+
+function buildJailedProjectEnv(
+  ownerId: string,
+  projectId: string,
+  extraEnv?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const projectEnv = getProjectEnvRecord(ownerId, projectId);
+  const hostDbUrl = formatSqliteDatabaseUrl(getProjectDatabaseFilePath(ownerId, projectId));
+  const jailedDbUrl = getJailedProjectDatabaseUrl(ownerId, projectId);
+
+  const env: NodeJS.ProcessEnv = {
+    ...buildShellEnv(),
+    ...projectEnv,
+    ...(extraEnv ?? {}),
+  };
+
+  // Remap the ephemeral SQLite DATABASE_URL to its jail-local mount path while
+  // preserving any custom user-provided DATABASE_URL (e.g. external Postgres).
+  if (!projectEnv.DATABASE_URL || projectEnv.DATABASE_URL === hostDbUrl) {
+    env.DATABASE_URL = jailedDbUrl;
   }
-  cleanEnv.HOME = home;
-  return cleanEnv;
+
+  return env;
 }
 
 export type TerminalErrorCategory =
@@ -643,14 +684,8 @@ export function analyzeTerminalFailure(input: {
 }
 
 export function cleanupShellHome(): void {
-  if (shellHomeDir) {
-    try {
-      fsSync.rmSync(shellHomeDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-    shellHomeDir = null;
-  }
+  // Jailed shells now mount an ephemeral tmpfs /tmp/eren-home per run,
+  // so no persistent host shell-home directory needs cleanup.
 }
 
 export function capCommandOutput(
@@ -820,6 +855,8 @@ export interface TerminalProcess {
   startedAt: number;
   lastActivityAt: number;
   stopRequested: boolean;
+  sandboxed: true;
+  jailCleanup?: () => Promise<void>;
 }
 
 const runningProcesses = new Map<string, TerminalProcess>();
@@ -1124,6 +1161,7 @@ export interface RunCommandResult {
   executedCommand: string;
   appliedHeadlessFlags: string[];
   cwd: string;
+  sandboxed: true;
   recovery?: TerminalRecoveryDiagnostic;
 }
 
@@ -1169,6 +1207,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
 
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
   const absoluteCwd = await resolveWorkspaceCwd(root, input.cwd);
+  const workspaceSubdir = path.relative(root, absoluteCwd);
   await ensureProjectDatabase(workspace.ownerId, workspace.projectId);
 
   const startedAt = Date.now();
@@ -1186,35 +1225,56 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
     ? createLiveStreamLimiter(onOutput, liveStreamOptions)
     : undefined;
 
-  const env: NodeJS.ProcessEnv = {
-    ...buildShellEnv(),
-    ...getProjectEnvRecord(workspace.ownerId, workspace.projectId),
-  };
+  const effectiveTimeoutMs =
+    timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_COMMAND_TIMEOUT_MS;
 
+  const env = buildJailedProjectEnv(workspace.ownerId, workspace.projectId);
   const getSecrets = () => getProjectSecretValues(workspace.ownerId, workspace.projectId);
 
-  return new Promise((resolve) => {
-    const child = spawn("/bin/sh", ["-c", executedCommand], {
-      cwd: absoluteCwd,
+  let jail: SpawnOsJailHandle;
+  try {
+    jail = await spawnInOsJail({
+      workspacePath: root,
+      workspaceSubdir,
+      command: executedCommand,
       env,
-      shell: false,
+      extraMounts: [
+        {
+          hostPath: getProjectDatabaseDir(workspace.ownerId, workspace.projectId),
+          jailPath: getJailedProjectDatabaseDir(workspace.ownerId, workspace.projectId),
+          readOnly: false,
+        },
+      ],
+      allowNetwork: true,
+      cpuLimitSeconds: Math.max(15, Math.ceil(effectiveTimeoutMs / 1000) + 10),
+      maxOpenFiles: 1024,
+      maxFileSizeBytes: 100 * 1024 * 1024,
+      maxProcesses: 256,
+      tmpfsSizeMb: 128,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
     });
+  } catch (err) {
+    if (err instanceof SandboxUnavailableError) {
+      await auditTerminal(userId, projectId, "run_command", "denied", {
+        reason: "sandbox_unavailable",
+        command: trimmed,
+        error: err.message,
+      });
+    }
+    throw err;
+  }
 
+  const { child, jailedCwd } = jail;
+
+  return new Promise((resolve) => {
     const killTree = () => killProcessTree(child);
 
-    const timer =
-      timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            killTree();
-          }, timeoutMs)
-        : setTimeout(() => {
-            timedOut = true;
-            killTree();
-          }, DEFAULT_COMMAND_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, effectiveTimeoutMs);
     timer.unref();
 
     const onAbort = () => {
@@ -1265,8 +1325,8 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       liveLimiter?.push("stderr", redacted);
     });
 
-    child.stdout.pipe(stdoutRedactor);
-    child.stderr.pipe(stderrRedactor);
+    child.stdout?.pipe(stdoutRedactor);
+    child.stderr?.pipe(stderrRedactor);
 
     child.once("error", (err: Error) => {
       clearTimeout(timer);
@@ -1298,23 +1358,25 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         command: trimmed,
         executedCommand,
         appliedHeadlessFlags: headless.appliedFlags,
-        cwd: absoluteCwd,
+        cwd: jailedCwd,
+        sandboxed: true,
         recovery,
       };
       void auditTerminal(userId, projectId, "run_command", "failed", {
         command: trimmed,
-        cwd: absoluteCwd,
+        cwd: jailedCwd,
+        sandboxed: true,
         exitCode: 1,
         error: safeErr,
         durationMs,
       });
-      resolve(result);
+      void jail.cleanup().finally(() => resolve(result));
     });
 
     child.once("close", (code: number | null, closeSignal: NodeJS.Signals | null) => {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
-      void Promise.all([stdoutDone, stderrDone]).then(() => {
+      void Promise.all([stdoutDone, stderrDone, jail.cleanup()]).then(() => {
         exitCode = timedOut ? 124 : (code ?? 1);
         const durationMs = Date.now() - startedAt;
         const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
@@ -1348,12 +1410,14 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
           command: trimmed,
           executedCommand,
           appliedHeadlessFlags: headless.appliedFlags,
-          cwd: absoluteCwd,
+          cwd: jailedCwd,
+          sandboxed: true,
           ...(recovery ? { recovery } : {}),
         };
         void auditTerminal(userId, projectId, "run_command", "completed", {
           command: trimmed,
-          cwd: absoluteCwd,
+          cwd: jailedCwd,
+          sandboxed: true,
           exitCode,
           signal: closeSignal,
           durationMs,
@@ -1388,6 +1452,79 @@ export interface StartProcessResult {
   startedAt: number;
   activeProcessCount: number;
   maxProcessesPerProject: number;
+  sandboxed: true;
+}
+
+function prepareDevServerProcessCommand(
+  command: string,
+  absoluteCwd: string,
+): string {
+  const trimmed = command.trim();
+  // Do not rewrite compound shell pipelines or commands that already set a port.
+  if (
+    !trimmed ||
+    /[;&|<>`\n]/.test(trimmed) ||
+    /(?:--port\b|-p\s+\d+|\$PORT\b|\$\{PORT\})/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+
+  // Direct Vite invocation: `vite`, `npx vite`, `pnpx vite`, `bunx vite`
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?vite(?:\s+preview)?(?:\s|$)/i.test(trimmed) && !/\bvite\s+build\b/i.test(trimmed)) {
+    return `${trimmed} --port $PORT --host 127.0.0.1`;
+  }
+
+  // Package-manager script invocation: `npm run dev`, `npm start`, `pnpm dev`, `yarn dev`
+  let manager: "npm" | "pnpm" | "yarn" | null = null;
+  let scriptName: string | null = null;
+  const npmRunMatch = /^npm\s+run\s+([a-zA-Z0-9:_-]+)(?:\s+(.*))?$/.exec(trimmed);
+  const npmStartMatch = /^npm\s+start(?:\s+(.*))?$/.exec(trimmed);
+  const pnpmMatch = /^pnpm\s+(?:run\s+)?([a-zA-Z0-9:_-]+)(?:\s+(.*))?$/.exec(trimmed);
+  const yarnMatch = /^yarn\s+(?:run\s+)?([a-zA-Z0-9:_-]+)(?:\s+(.*))?$/.exec(trimmed);
+
+  if (npmRunMatch) {
+    manager = "npm";
+    scriptName = npmRunMatch[1]!;
+  } else if (npmStartMatch) {
+    manager = "npm";
+    scriptName = "start";
+  } else if (pnpmMatch && pnpmMatch[1] !== "exec" && pnpmMatch[1] !== "dlx") {
+    manager = "pnpm";
+    scriptName = pnpmMatch[1]!;
+  } else if (yarnMatch && yarnMatch[1] !== "dlx") {
+    manager = "yarn";
+    scriptName = yarnMatch[1]!;
+  }
+
+  if (!manager || !scriptName) {
+    return trimmed;
+  }
+
+  try {
+    const pkgPath = path.join(absoluteCwd, "package.json");
+    if (!fs.existsSync(pkgPath)) return trimmed;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      scripts?: Record<string, string>;
+    };
+    const scriptBody = pkg?.scripts?.[scriptName];
+    if (
+      typeof scriptBody !== "string" ||
+      !/\bvite\b/i.test(scriptBody) ||
+      /\bvite\s+build\b/i.test(scriptBody) ||
+      /--port\b|\$PORT\b|\$\{PORT\}/.test(scriptBody)
+    ) {
+      return trimmed;
+    }
+    if (manager === "yarn") {
+      return `${trimmed} --port $PORT --host 127.0.0.1`;
+    }
+    const hasDashDash = /\s--\s/.test(trimmed) || trimmed.endsWith(" --");
+    return hasDashDash
+      ? `${trimmed} --port $PORT --host 127.0.0.1`
+      : `${trimmed} -- --port $PORT --host 127.0.0.1`;
+  } catch {
+    return trimmed;
+  }
 }
 
 export async function startProcessWithPort(
@@ -1425,24 +1562,49 @@ export async function startProcessWithPort(
   const key = processSlotKey(workspace.ownerId, workspace.projectId, trimmedName);
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
   const absoluteCwd = await resolveWorkspaceCwd(root, cwd);
+  const workspaceSubdir = path.relative(root, absoluteCwd);
   await ensureProjectDatabase(workspace.ownerId, workspace.projectId);
 
+  const executedCommand = prepareDevServerProcessCommand(trimmed, absoluteCwd);
   const port = await pickFreePort();
-
-  const env: NodeJS.ProcessEnv = {
-    ...buildShellEnv(),
-    ...getProjectEnvRecord(workspace.ownerId, workspace.projectId),
+  const env = buildJailedProjectEnv(workspace.ownerId, workspace.projectId, {
     PORT: String(port),
-  };
-
-  const child = spawn("/bin/sh", ["-c", trimmed], {
-    cwd: absoluteCwd,
-    env,
-    shell: false,
-    detached: process.platform !== "win32",
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
   });
+
+  let jail: SpawnOsJailHandle;
+  try {
+    jail = await spawnInOsJail({
+      workspacePath: root,
+      workspaceSubdir,
+      command: executedCommand,
+      env,
+      extraMounts: [
+        {
+          hostPath: getProjectDatabaseDir(workspace.ownerId, workspace.projectId),
+          jailPath: getJailedProjectDatabaseDir(workspace.ownerId, workspace.projectId),
+          readOnly: false,
+        },
+      ],
+      allowNetwork: true,
+      maxOpenFiles: 1024,
+      maxFileSizeBytes: 100 * 1024 * 1024,
+      maxProcesses: 256,
+      tmpfsSizeMb: 128,
+      detached: process.platform !== "win32",
+    });
+  } catch (err) {
+    if (err instanceof SandboxUnavailableError) {
+      await auditTerminal(userId, workspace.projectId, "start_process", "denied", {
+        reason: "sandbox_unavailable",
+        name: trimmedName,
+        command: trimmed,
+        error: err.message,
+      });
+    }
+    throw err;
+  }
+
+  const { child, jailedCwd } = jail;
 
   const now = Date.now();
   const processEntry: TerminalProcess = {
@@ -1452,13 +1614,15 @@ export async function startProcessWithPort(
     key,
     child,
     port,
-    cwd: absoluteCwd,
+    cwd: jailedCwd,
     logs: [],
     startedAt: now,
     lastActivityAt: now,
     stopRequested: false,
+    sandboxed: true,
+    jailCleanup: jail.cleanup,
   };
-  logProcess(processEntry, `started '${trimmedName}' on port ${port} (pid ${child.pid})`);
+  logProcess(processEntry, `started '${trimmedName}' in OS jail on port ${port} (pid ${child.pid})`);
   runningProcesses.set(key, processEntry);
   emitProcessUpdate({
     type: "started",
@@ -1470,7 +1634,8 @@ export async function startProcessWithPort(
   void auditTerminal(userId, workspace.projectId, "start_process", "allowed", {
     name: trimmedName,
     command: trimmed,
-    cwd: absoluteCwd,
+    cwd: jailedCwd,
+    sandboxed: true,
     port,
     pid: child.pid ?? -1,
     activeProcessCount: existingEntries.length + 1,
@@ -1536,6 +1701,7 @@ export async function startProcessWithPort(
   }
 
   const onExit = (code: number | null) => {
+    void jail.cleanup();
     logProcess(processEntry, `exited with code ${code ?? "unknown"}`);
     if (runningProcesses.get(key) === processEntry) {
       runningProcesses.delete(key);
@@ -1550,6 +1716,7 @@ export async function startProcessWithPort(
   };
   child.once("close", onExit);
   child.once("error", (err: Error) => {
+    void jail.cleanup();
     logProcess(processEntry, `spawn error: ${err.message}`);
     if (runningProcesses.get(key) === processEntry) {
       runningProcesses.delete(key);
@@ -1571,6 +1738,7 @@ export async function startProcessWithPort(
     startedAt: processEntry.startedAt,
     activeProcessCount: existingEntries.length + 1,
     maxProcessesPerProject: MAX_PROCESSES_PER_PROJECT,
+    sandboxed: true,
   };
 }
 

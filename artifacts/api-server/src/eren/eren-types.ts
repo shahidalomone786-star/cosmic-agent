@@ -19,6 +19,34 @@ export const EREN_COMPACTION_MODEL =
   process.env.EREN_COMPACTION_MODEL?.trim() || "gemini-3.5-flash-lite";
 export const EREN_MAX_PREVIEW_SCREENSHOTS = 2;
 export const EREN_MAX_INLINE_IMAGES_IN_CONTEXT = 2;
+export { EREN_MAX_VISUAL_QA_ITERATIONS } from "./eren-visual-qa";
+import type { ModelRoutingCategory } from "./model-router";
+import type { VisualQaRunRecord, VisualQaViewportWorkerCapture } from "./eren-visual-qa";
+export type { VisualQaRunRecord } from "./eren-visual-qa";
+export { EREN_MAX_FUNCTIONAL_QA_ITERATIONS } from "./eren-functional-qa";
+import type {
+  FunctionalQaRunRecord,
+  FunctionalQaRunnerInput,
+  FunctionalQaRunnerOutput,
+  FunctionalTestPlan,
+} from "./eren-functional-qa";
+export type {
+  FunctionalCleanupStatus,
+  FunctionalFailureCategory,
+  FunctionalFailureRecord,
+  FunctionalQaMilestone,
+  FunctionalQaRepairMode,
+  FunctionalQaRunRecord,
+  FunctionalQaRunnerInput,
+  FunctionalQaRunnerOutput,
+  FunctionalQaScope,
+  FunctionalRegressionRecord,
+  FunctionalRepairAttempt,
+  FunctionalRequirementTrace,
+  FunctionalTestPlan,
+  FunctionalTestScenario,
+  FunctionalTestSuiteResult,
+} from "./eren-functional-qa";
 
 export type ErenStatus =
   | "queued"
@@ -246,17 +274,23 @@ export interface ErenWebSearchResult {
   };
 }
 
+export interface ErenModelTurnRequest {
+  model: string;
+  systemInstruction: string;
+  tools: Array<{ functionDeclarations: unknown[] }>;
+  contents: GeminiContent[];
+  deadlineAt: number;
+  ownerId?: string;
+  userId?: string;
+  signal?: AbortSignal;
+  thinkingOptions?: unknown;
+  responseMimeType?: string;
+  temperature?: number;
+  onNarrationChunk?: (chunk: string) => void;
+}
+
 export interface ErenModelClient {
-  generateTurn(input: {
-    model: string;
-    systemInstruction: string;
-    tools: Array<{ functionDeclarations: unknown[] }>;
-    contents: GeminiContent[];
-    deadlineAt: number;
-    ownerId?: string;
-    signal?: AbortSignal;
-    onNarrationChunk?: (chunk: string) => void;
-  }): Promise<ErenModelTurnResponse>;
+  generateTurn(input: ErenModelTurnRequest): Promise<ErenModelTurnResponse>;
   groundedSearch?(input: {
     model: string;
     query: string;
@@ -277,6 +311,20 @@ export interface ErenLoopConfig {
   compactionTokenThreshold?: number;
   compactionModel?: string;
   enableSmartCompaction?: boolean;
+  enableModelRouting?: boolean;
+  preferredModelCategory?: ModelRoutingCategory;
+  maxTotalTokensBudget?: number;
+  autonomyTaskId?: string;
+  onModelDecision?: (decision: {
+    selectedCategory: ModelRoutingCategory;
+    selectedModelId: string;
+    escalatedFromModel?: string | null;
+    fallbackFromModel?: string | null;
+    reason: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    estimatedCostMicroUsd?: number;
+  }) => Promise<void> | void;
   titanMaxTurns?: number;
   titanMaxTokens?: number;
   titanTimeoutMs?: number;
@@ -328,6 +376,22 @@ export interface ErenLoopConfig {
     timeoutMs: number;
     signal?: AbortSignal;
   }) => Promise<Record<string, unknown>>;
+  runVisualQaRunner?: (input: {
+    url: string;
+    entryPath: string;
+    viewports: Array<"desktop" | "tablet" | "mobile">;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }) => Promise<{
+    ok: boolean;
+    available: boolean;
+    captures?: VisualQaViewportWorkerCapture[];
+    reason?: string;
+    error?: string;
+  }>;
+  runFunctionalQaRunner?: (
+    input: FunctionalQaRunnerInput,
+  ) => Promise<FunctionalQaRunnerOutput>;
 }
 
 export interface ErenFollowUpContextTurn {
@@ -368,6 +432,11 @@ export interface ErenSessionState {
   webSearchCount?: number;
   downloadFileCount?: number;
   previewScreenshotCount?: number;
+  visualQaCount?: number;
+  visualQaRuns?: VisualQaRunRecord[];
+  functionalQaCount?: number;
+  functionalQaRuns?: FunctionalQaRunRecord[];
+  functionalTestPlan?: FunctionalTestPlan;
   titanSummonCount?: number;
   canUndo: boolean;
   summary?: string;

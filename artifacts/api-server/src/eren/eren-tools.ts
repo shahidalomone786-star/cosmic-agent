@@ -7,6 +7,7 @@ import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 import {
   commandMatchesDenyList,
   DEFAULT_COMMAND_TIMEOUT_MS,
+  getRunningProcessForProject,
   isShellTerminalMode,
   MAX_PROCESSES_PER_PROJECT,
   readProcessLogs,
@@ -49,10 +50,13 @@ import {
   startEphemeralErenPreviewServer,
   type ErenBrowserCheckWorkerResult,
   type ErenBrowserScreenshotWorkerResult,
+  type ErenBrowserVisualQaWorkerResult,
   type ErenViewportSpec,
 } from "./eren-browser";
 import {
+  EREN_MAX_FUNCTIONAL_QA_ITERATIONS,
   EREN_MAX_PREVIEW_SCREENSHOTS,
+  EREN_MAX_VISUAL_QA_ITERATIONS,
   type ErenChangedFile,
   type ErenLoopConfig,
   type ErenModelClient,
@@ -60,6 +64,15 @@ import {
   type ErenSessionState,
   type ErenToolMediaAttachment,
 } from "./eren-types";
+import {
+  buildUnavailableVisualQaReport,
+  buildVisualQaReport,
+  type VisualQaAiAssessment,
+  type VisualQaFix,
+  type VisualQaRunRecord,
+  type VisualQaViewportWorkerCapture,
+} from "./eren-visual-qa";
+import { executeFunctionalQaSession } from "./eren-functional-qa";
 import { recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
 import {
   fastSearchWorkspace,
@@ -93,6 +106,34 @@ import {
   isEren7bMutatingTool,
   type ErenSharedToolHelpers,
 } from "./eren-tools-7b";
+import {
+  visualFoundryService,
+  type VisualAssetType,
+  type VisualCategoryId,
+  type VisualLicensePolicy,
+} from "../visual-foundry";
+import {
+  createMobileAutonomyTask,
+  getCapabilityRegistrySnapshot,
+  getMobileAutonomyTaskDetail,
+  listTaskJournalSteps,
+  listTaskModelDecisions,
+  resumeHumanHandoffTask,
+} from "../mobile-autonomy";
+import {
+  advanceWorkflowExecution,
+  createAutonomousWorkflow,
+  decideWorkflowApprovalAndAdvance,
+  getWorkflowSnapshotForUser,
+  type WorkflowDomain,
+} from "./workflows";
+import {
+  defaultCloudBrowserManager,
+  type BrowserActionRequest,
+  type BrowserObservationMode,
+  type BrowserViewportPreset,
+} from "./browser";
+import type { ExecutionChannel, ModelRoutingCategory } from "@workspace/db";
 
 const MAX_READ_BYTES_DEFAULT = 32_000;
 const MAX_READ_BYTES_HARD = 120_000;
@@ -564,6 +605,10 @@ export const EREN_FUNCTION_DECLARATIONS = [
           enum: [...TITAN_PRIORITIES],
           description: "Optional priority: 'low', 'normal', or 'high'.",
         },
+        idempotency_key: {
+          type: "STRING",
+          description: "Optional idempotency key to prevent duplicate delegation across crash recovery.",
+        },
       },
       required: ["titan_name", "directive", "execution_mode"],
     },
@@ -601,6 +646,427 @@ export const EREN_FUNCTION_DECLARATIONS = [
     parameters: {
       type: "OBJECT",
       properties: {},
+    },
+  },
+  {
+    name: "search_visual_assets",
+    description:
+      "Search Cosmic Visual Foundry catalog (Iconify, shadcn/ui registry, Openverse, Google Fonts, curated sections/Lotties, user uploads) with license and framework filters.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: { type: "STRING", description: "Search keywords (e.g. 'rocket icon', 'Inter font', 'hero section')." },
+        category: {
+          type: "STRING",
+          description: "Optional category: all, icons, illustrations, animations, components, sections, typography, backgrounds, uploads.",
+        },
+        asset_types: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Optional asset type filter (icon, illustration, animation, ui_component, section, font, background, image).",
+        },
+        framework: { type: "STRING", description: "Optional target framework (react, nextjs, vite, html)." },
+        license_policy: {
+          type: "STRING",
+          description: "Optional license policy: any, commercial_safe, no_attribution, modifiable.",
+        },
+        limit: { type: "INTEGER", description: "Max items to return (default 12, max 30)." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "get_visual_asset",
+    description:
+      "Inspect normalized metadata, preview info, license verification status, attribution requirements, dependencies, and target paths for a Cosmic Visual Foundry asset.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        asset_id: { type: "STRING", description: "Normalized asset_id (e.g. 'iconify:lucide:rocket')." },
+      },
+      required: ["asset_id"],
+    },
+  },
+  {
+    name: "list_attached_assets",
+    description:
+      "List visual assets and Project Design Brief attached to the current project/session by the user in Cosmic Visual Foundry.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "plan_visual_install",
+    description:
+      "Dry-run installation planner for one or more Visual Foundry assets. Checks license permission, target paths, existing file conflicts, and dependency mismatches with ZERO workspace writes.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        asset_ids: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "List of normalized asset_id values to plan installation for.",
+        },
+        target_stack: { type: "STRING", description: "Optional target framework hint." },
+        intended_usage: { type: "STRING", description: "Optional summary of where/how assets will be used." },
+      },
+      required: ["asset_ids"],
+    },
+  },
+  {
+    name: "apply_visual_install",
+    description:
+      "Apply a verified Visual Foundry install plan (created by plan_visual_install) into the workspace, updating THIRD_PARTY_NOTICES.md and recording provenance.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        plan_id: { type: "STRING", description: "Plan ID returned by plan_visual_install (vfplan_...)." },
+        overwrite_conflicts: {
+          type: "BOOLEAN",
+          description: "Set true only if intentionally overwriting existing workspace files flagged in the plan.",
+        },
+      },
+      required: ["plan_id"],
+    },
+  },
+  {
+    name: "get_design_dna",
+    description:
+      "Inspect the project's persistent Design DNA (visual identity, color system, typography, geometry, visual assets, motion language, user-locked fields, and detected existing workspace tokens) plus attached Visual Foundry assets.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        refresh_workspace_scan: {
+          type: "BOOLEAN",
+          description: "Rescan existing project files for CSS variables, fonts, Tailwind/shadcn setup (default true).",
+        },
+      },
+    },
+  },
+  {
+    name: "establish_design_dna",
+    description:
+      "Establish or update the project's persistent Design DNA before implementing UI changes. Respects user > existing_project > eren_generated precedence and never overwrites user-locked fields unless explicitly authorized.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        visual_identity: {
+          type: "OBJECT",
+          description: "design_style, brand_personality, visual_mood, target_audience, reference_websites.",
+        },
+        color_system: {
+          type: "OBJECT",
+          description: "primary, secondary, accent, background, surface, text, muted_text, border, semantic, gradients.",
+        },
+        typography: {
+          type: "OBJECT",
+          description: "display_font, heading_font, body_font, mono_font, font_weights, type_scale, line_heights, letter_spacing.",
+        },
+        geometry: {
+          type: "OBJECT",
+          description: "spacing_scale, border_radius, container_width, grid_system, component_proportions, shadows.",
+        },
+        visual_assets: {
+          type: "OBJECT",
+          description: "icon_family, illustration_style, animation_style, attached_asset_ids, backgrounds_and_textures.",
+        },
+        motion_language: {
+          type: "OBJECT",
+          description: "duration_fast, duration_base, easing, hover_behavior, scroll_interactions, page_transitions, loading_states, reduced_motion_supported.",
+        },
+        notes: {
+          type: "STRING",
+          description: "Concise architecture & design notes.",
+        },
+        allow_user_overwrite: {
+          type: "BOOLEAN",
+          description: "Must only be true when the user explicitly authorized changing previously locked Design DNA choices.",
+        },
+      },
+    },
+  },
+  {
+    name: "run_visual_qa",
+    description:
+      `Capture real rendered viewports (Desktop 1440x900, Tablet 768x1024, Mobile 390x844), inspect DOM geometry/contrast/accessibility/assets, and generate a structured Visual QA score report (hard bounded to ${EREN_MAX_VISUAL_QA_ITERATIONS} iterations per run).`,
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description: "Entry HTML path or URL route path (default: 'index.html' or '/' for running dev server).",
+        },
+        fixes_applied: {
+          type: "ARRAY",
+          description: "Optional list of fixes applied since previous Visual QA iteration ({ title, description, file_paths }).",
+          items: {
+            type: "OBJECT",
+            properties: {
+              title: { type: "STRING" },
+              description: { type: "STRING" },
+              file_paths: { type: "ARRAY", items: { type: "STRING" } },
+            },
+          },
+        },
+        ai_assessment: {
+          type: "OBJECT",
+          description: "Optional multimodal aesthetic critique from reviewing previous screenshots ({ summary, scores, observations, design_dna_alignment }). Stored separately from automated browser checks.",
+        },
+        timeout_ms: {
+          type: "INTEGER",
+          description: "Optional timeout in milliseconds (default 25000, max 30000).",
+        },
+      },
+    },
+  },
+  {
+    name: "run_functional_qa",
+    description:
+      `Derive a Functional Test Plan and execute autonomous end-to-end functional QA (browser workflows, navigation, forms, auth, API HTTP checks, DB persistence checks, responsive checks) with root-cause failure classification, test data cleanup, and bounded repair/regression tracking (max ${EREN_MAX_FUNCTIONAL_QA_ITERATIONS} iterations per run).`,
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        scope: {
+          type: "STRING",
+          enum: ["full_app", "route", "workflow", "component"],
+          description: "Verification scope (default 'full_app').",
+        },
+        target: {
+          type: "STRING",
+          description: "Optional route path (e.g. '/dashboard'), entry HTML path, component/workflow name, or local loopback URL.",
+        },
+        requirements: {
+          type: "ARRAY",
+          description: "Explicit functional requirements to trace and verify (strings or { id, description }).",
+          items: { type: "STRING" },
+        },
+        viewport_profiles: {
+          type: "ARRAY",
+          description: "Viewports to verify: desktop (1440x900), tablet (768x1024), mobile (390x844).",
+          items: {
+            type: "STRING",
+            enum: ["desktop", "tablet", "mobile"],
+          },
+        },
+        repair_mode: {
+          type: "STRING",
+          enum: ["diagnose_only", "repair_enabled"],
+          description: "Use 'diagnose_only' to inspect without repair loop context, or 'repair_enabled' during autonomous build-test-repair verification.",
+        },
+        max_iterations: {
+          type: "INTEGER",
+          description: `Bounded Functional QA repair iteration budget (1-${EREN_MAX_FUNCTIONAL_QA_ITERATIONS}, default ${EREN_MAX_FUNCTIONAL_QA_ITERATIONS}).`,
+        },
+        steps: {
+          type: "ARRAY",
+          description: "Optional custom interactive steps when scope is workflow or component.",
+          items: { type: "OBJECT" },
+        },
+        test_plan: {
+          type: "OBJECT",
+          description: "Optional explicit structured Functional Test Plan ({ workflows, api_checks, db_checks }).",
+        },
+        api_checks: {
+          type: "ARRAY",
+          description: "Optional local loopback HTTP endpoint checks ({ name, method, path_or_url, body, expected_status, expected_json_keys, requirement_id }).",
+          items: { type: "OBJECT" },
+        },
+        db_checks: {
+          type: "ARRAY",
+          description: "Optional read-only project SQLite persistence checks ({ name, sql, expected_min_rows, expected_column, expected_value, requirement_id }).",
+          items: { type: "OBJECT" },
+        },
+        fixes_applied: {
+          type: "ARRAY",
+          description: "Optional repairs applied since previous Functional QA iteration ({ issue_id, title, description, file_paths }).",
+          items: { type: "OBJECT" },
+        },
+        timeout_ms: {
+          type: "INTEGER",
+          description: "Optional timeout in milliseconds (default 25000, max 30000).",
+        },
+      },
+      required: ["scope", "repair_mode"],
+    },
+  },
+  {
+    name: "mobile_autonomy_task",
+    description:
+      "Orchestrate durable web-native mobile autonomy tasks inside Cosmic Agent across CLOUD_BROWSER, OFFICIAL_API, ANDROID_WEB_BRIDGE, and HUMAN_HANDOFF channels. Cannot bypass Android OS security, silently control native apps, or capture arbitrary phone screens.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          enum: [
+            "create_or_run",
+            "status",
+            "list_journal",
+            "list_model_decisions",
+            "request_handoff",
+            "resume_handoff",
+            "list_capabilities",
+            "create_workflow",
+            "workflow_status",
+            "approve_workflow_action",
+          ],
+          description: "Autonomy or workflow operation to execute.",
+        },
+        workflow_id: {
+          type: "STRING",
+          description: "Workflow ID for workflow_status.",
+        },
+        approval_id: {
+          type: "STRING",
+          description: "Approval ID for approve_workflow_action.",
+        },
+        expected_params_hash: {
+          type: "STRING",
+          description: "SHA-256 canonical parameter hash bound to approval.",
+        },
+        approved: {
+          type: "BOOLEAN",
+          description: "Boolean approval decision for approve_workflow_action.",
+        },
+        domain: {
+          type: "STRING",
+          enum: ["research", "content_creation", "communication", "productivity", "general_web"],
+          description: "Optional workflow domain for create_workflow.",
+        },
+        urls: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Optional list of target URLs for research/comparison workflows.",
+        },
+        task_id: {
+          type: "STRING",
+          description: "Existing task ID for status, list_journal, list_model_decisions, or resume_handoff.",
+        },
+        goal: {
+          type: "STRING",
+          description: "User goal for create_or_run or request_handoff.",
+        },
+        title: {
+          type: "STRING",
+          description: "Short display title for the autonomy task.",
+        },
+        preferred_channel: {
+          type: "STRING",
+          enum: [
+            "CLOUD_BROWSER",
+            "OFFICIAL_API",
+            "ANDROID_WEB_BRIDGE",
+            "HUMAN_HANDOFF",
+          ],
+          description: "Optional explicit channel preference.",
+        },
+        capability_id: {
+          type: "STRING",
+          description: "Optional capability ID from the typed registry.",
+        },
+        target_url: {
+          type: "STRING",
+          description: "Optional HTTPS target URL or allowlisted handoff link.",
+        },
+        note: {
+          type: "STRING",
+          description: "Optional handoff instruction or resume note.",
+        },
+        idempotency_key: {
+          type: "STRING",
+          description: "Optional idempotency key to avoid duplicate creation.",
+        },
+        max_runtime_ms: {
+          type: "INTEGER",
+          description: "Optional max runtime in milliseconds.",
+        },
+        model_category: {
+          type: "STRING",
+          enum: ["flash_lite", "gemma", "vision", "advanced"],
+          description: "Optional preferred model category.",
+        },
+        execution_mode: {
+          type: "STRING",
+          enum: ["capability", "eren_loop"],
+          description: "Optional execution mode: capability (default) or eren_loop.",
+        },
+        observation_mode: {
+          type: "STRING",
+          enum: ["adaptive", "dom_only", "full_visual"],
+          description: "Optional browser observation mode.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "cloud_browser",
+    description:
+      "Operate persistent isolated cloud Chromium sessions across tabs: open/resume, navigate, DOM+visual observe, click/type/fill/fill_form/select/press/submit/scroll/wait, verify postconditions, pause/close.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          enum: [
+            "open_session",
+            "list_sessions",
+            "status",
+            "navigate",
+            "observe",
+            "click",
+            "type",
+            "fill",
+            "fill_form",
+            "select",
+            "press",
+            "submit",
+            "scroll",
+            "wait",
+            "tab_open",
+            "tab_switch",
+            "tab_close",
+            "screenshot",
+            "pause",
+            "resume",
+            "close",
+          ],
+        },
+        browser_session_id: { type: "STRING" },
+        url: { type: "STRING" },
+        tab_id: { type: "STRING" },
+        target: { type: "STRING" },
+        selector: { type: "STRING" },
+        text: { type: "STRING" },
+        key: { type: "STRING" },
+        value: { type: "STRING" },
+        fields: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              target: { type: "STRING" },
+              selector: { type: "STRING" },
+              text: { type: "STRING" },
+              value: { type: "STRING" },
+              mode: { type: "STRING", enum: ["fill", "type", "select"] },
+            },
+          },
+        },
+        submit_after: { type: "BOOLEAN" },
+        scroll_direction: { type: "STRING", enum: ["down", "up", "top", "bottom"] },
+        wait_ms: { type: "INTEGER" },
+        wait_for_text: { type: "STRING" },
+        viewport_preset: { type: "STRING", enum: ["desktop", "mobile", "tablet"] },
+        grounding_mode: { type: "STRING", enum: ["auto", "dom_only", "visual"] },
+        observation_mode: { type: "STRING", enum: ["adaptive", "dom_only", "full_visual"] },
+        expected_text: { type: "STRING" },
+        expected_url_includes: { type: "STRING" },
+        full_page: { type: "BOOLEAN" },
+        autonomy_task_id: { type: "STRING" },
+      },
+      required: ["action"],
     },
   },
 ] as const;
@@ -1108,6 +1574,8 @@ export function isMutatingTool(toolName: string): boolean {
     toolName === "download_file" ||
     toolName === "set_env" ||
     toolName === "db_execute" ||
+    toolName === "apply_visual_install" ||
+    toolName === "establish_design_dna" ||
     isEren7bMutatingTool(toolName)
   );
 }
@@ -1664,6 +2132,260 @@ export async function executeErenPreviewScreenshot(input: {
   }
 }
 
+export async function executeErenRunVisualQa(input: {
+  session: ErenSessionState;
+  path?: string;
+  timeoutMs?: number;
+  aiAssessment?: VisualQaAiAssessment | null;
+  fixesApplied?: VisualQaFix[];
+  signal?: AbortSignal;
+  runner?: ErenLoopConfig["runVisualQaRunner"];
+}): Promise<{
+  report: VisualQaRunRecord;
+  media: ErenToolMediaAttachment[];
+}> {
+  const startedAt = Date.now();
+  const iteration = (input.session.visualQaCount ?? 0) + 1;
+  input.session.visualQaCount = iteration;
+
+  const timeoutMs = Math.max(
+    1_000,
+    Math.min(30_000, Math.floor(input.timeoutMs ?? EREN_BROWSER_DEFAULT_TIMEOUT_MS)),
+  );
+  const viewports: ErenViewportSpec[] = [
+    { ...EREN_VIEWPORT_PRESETS.desktop },
+    { ...EREN_VIEWPORT_PRESETS.tablet },
+    { ...EREN_VIEWPORT_PRESETS.mobile },
+  ];
+
+  const rawPath = typeof input.path === "string" ? input.path.trim() : "";
+  const runningProc = getRunningProcessForProject(
+    input.session.projectId,
+    input.session.workspaceOwnerId,
+  );
+
+  let targetUrl = "";
+  let targetSource: "active_dev_server" | "static_preview" | "fixture" = "static_preview";
+  let resolvedEntryPath = rawPath || "index.html";
+  let closePreviewServer: (() => Promise<void>) | undefined;
+
+  if (runningProc && runningProc.running && runningProc.port > 0) {
+    const routeSuffix = rawPath
+      ? rawPath.startsWith("/")
+        ? rawPath
+        : `/${rawPath.replace(/^index\.html?$/i, "")}`
+      : "/";
+    targetUrl = `http://127.0.0.1:${runningProc.port}${routeSuffix}`;
+    targetSource = "active_dev_server";
+    resolvedEntryPath = routeSuffix;
+  } else {
+    let projectDir = "";
+    try {
+      projectDir = await resolvePreviewProjectDir(
+        input.session.workspaceOwnerId,
+        input.session.projectId,
+      );
+    } catch {
+      projectDir = join(
+        tmpdir(),
+        "eren-test-workspaces",
+        input.session.workspaceOwnerId,
+        input.session.projectId,
+      );
+    }
+
+    let candidateRel = rawPath ? assertErenSafePath(rawPath) : "index.html";
+    if (!existsSync(join(projectDir, candidateRel))) {
+      const candidates = ["index.html", "dist/index.html", "public/index.html", "index.htm"];
+      const found = candidates.find((c) => existsSync(join(projectDir, c)));
+      if (found) {
+        candidateRel = found;
+      }
+    }
+    resolvedEntryPath = candidateRel;
+
+    if (!existsSync(projectDir) || !existsSync(join(projectDir, candidateRel))) {
+      if (!input.runner) {
+        const unavailableReport = buildUnavailableVisualQaReport({
+          iteration,
+          entryPath: resolvedEntryPath,
+          targetUrl: "(none)",
+          targetSource: "static_preview",
+          reason: `No running dev server and no entry HTML file ('${resolvedEntryPath}') found in workspace.`,
+          stopReason: "missing_screenshots",
+          durationMs: Date.now() - startedAt,
+        });
+        input.session.visualQaRuns = [...(input.session.visualQaRuns ?? []), unavailableReport];
+        return { report: unavailableReport, media: [] };
+      }
+      targetUrl = `http://127.0.0.1:0/${candidateRel}`;
+      targetSource = "fixture";
+    } else {
+      const previewSrv = await startEphemeralErenPreviewServer({
+        ownerId: input.session.workspaceOwnerId,
+        projectId: input.session.projectId,
+        rootDir: projectDir,
+        entryRelPath: candidateRel,
+      });
+      targetUrl = previewSrv.url;
+      targetSource = input.runner ? "fixture" : "static_preview";
+      closePreviewServer = previewSrv.close;
+    }
+  }
+
+  try {
+    const designDna = await visualFoundryService
+      .getDesignDna(input.session.workspaceOwnerId, input.session.projectId, {
+        inspectWorkspace: false,
+      })
+      .catch(() => null);
+
+    let captures: VisualQaViewportWorkerCapture[] = [];
+    let verificationStatus: "REAL" | "FIXTURE" = input.runner ? "FIXTURE" : "REAL";
+    let workerErrorReason = "";
+
+    if (input.runner) {
+      const custom = await input.runner({
+        url: targetUrl,
+        entryPath: resolvedEntryPath,
+        viewports: viewports.map((v) => v.preset as "desktop" | "tablet" | "mobile"),
+        timeoutMs,
+        signal: input.signal,
+      });
+      if (!custom.available) {
+        const report = buildUnavailableVisualQaReport({
+          iteration,
+          entryPath: resolvedEntryPath,
+          targetUrl,
+          targetSource,
+          reason: custom.reason || custom.error || "NOT VERIFIED: Visual QA browser unavailable.",
+          stopReason: "browser_unavailable",
+          durationMs: Date.now() - startedAt,
+        });
+        input.session.visualQaRuns = [...(input.session.visualQaRuns ?? []), report];
+        return { report, media: [] };
+      }
+      captures = Array.isArray(custom.captures) ? custom.captures : [];
+      verificationStatus = "FIXTURE";
+    } else {
+      const workerOut = await runErenBrowserWorker<ErenBrowserVisualQaWorkerResult>(
+        {
+          mode: "visual_qa",
+          url: targetUrl,
+          timeoutMs,
+          viewports,
+          format: "jpeg",
+          quality: EREN_DEFAULT_JPEG_QUALITY,
+        },
+        {
+          signal: input.signal,
+          timeoutMs,
+        },
+      );
+
+      if (workerOut.aborted) {
+        throw new DOMException("run_visual_qa was cancelled.", "AbortError");
+      }
+
+      if (
+        !workerOut.resolution.executablePath ||
+        !workerOut.resolution.playwrightAvailable
+      ) {
+        const report = buildUnavailableVisualQaReport({
+          iteration,
+          entryPath: resolvedEntryPath,
+          targetUrl,
+          targetSource,
+          reason:
+            workerOut.resolution.reason ||
+            "NOT VERIFIED: Headless Chromium is unavailable in this environment.",
+          stopReason: "browser_unavailable",
+          durationMs: Date.now() - startedAt,
+        });
+        input.session.visualQaRuns = [...(input.session.visualQaRuns ?? []), report];
+        return { report, media: [] };
+      }
+
+      if (workerOut.timedOut || !workerOut.result) {
+        workerErrorReason =
+          workerOut.stderr || `run_visual_qa timed out after ${timeoutMs}ms.`;
+      } else if (!workerOut.result.available) {
+        workerErrorReason =
+          workerOut.result.error || "Headless Chromium did not return an available session.";
+      } else {
+        captures = Array.isArray(workerOut.result.captures)
+          ? workerOut.result.captures
+          : [];
+        if (workerOut.result.error && captures.length === 0) {
+          workerErrorReason = workerOut.result.error;
+        }
+      }
+    }
+
+    const validScreenshots = captures.filter(
+      (c) => typeof c.dataBase64 === "string" && c.dataBase64.length > 0,
+    );
+    if (validScreenshots.length === 0) {
+      const report = buildUnavailableVisualQaReport({
+        iteration,
+        entryPath: resolvedEntryPath,
+        targetUrl,
+        targetSource,
+        reason:
+          workerErrorReason ||
+          "NOT VERIFIED: Visual QA could not obtain rendered viewport screenshots.",
+        stopReason: workerErrorReason && /unavailable/i.test(workerErrorReason)
+          ? "browser_unavailable"
+          : "missing_screenshots",
+        durationMs: Date.now() - startedAt,
+      });
+      input.session.visualQaRuns = [...(input.session.visualQaRuns ?? []), report];
+      return { report, media: [] };
+    }
+
+    const report = buildVisualQaReport({
+      iteration,
+      entryPath: resolvedEntryPath,
+      targetUrl,
+      targetSource,
+      verificationStatus,
+      captures,
+      designDna,
+      aiAssessment: input.aiAssessment ?? null,
+      fixesApplied: input.fixesApplied ?? [],
+      previousRuns: input.session.visualQaRuns ?? [],
+      durationMs: Date.now() - startedAt,
+    });
+
+    // Attach at most 2 screenshots (Desktop + Mobile) for multimodal Gemini inspection
+    const desktopCap = captures.find((c) => c.viewport === "desktop") ?? validScreenshots[0];
+    const mobileCap = captures.find((c) => c.viewport === "mobile");
+    const chosenForModel = [desktopCap, ...(mobileCap && mobileCap !== desktopCap ? [mobileCap] : [])]
+      .filter((c): c is VisualQaViewportWorkerCapture => Boolean(c && c.dataBase64))
+      .slice(0, 2);
+
+    const media: ErenToolMediaAttachment[] = chosenForModel.map((cap) => ({
+      mimeType: cap.mimeType,
+      data: cap.dataBase64,
+      label: cap.label,
+      viewport: cap.viewport,
+      cssWidth: cap.cssWidth,
+      cssHeight: cap.cssHeight,
+      width: cap.width,
+      height: cap.height,
+      byteLength: cap.byteLength,
+      entryPath: resolvedEntryPath,
+    }));
+
+    input.session.visualQaRuns = [...(input.session.visualQaRuns ?? []), report];
+    return { report, media };
+  } finally {
+    if (closePreviewServer) {
+      await closePreviewServer().catch(() => undefined);
+    }
+  }
+}
+
 export async function executeErenToolCall(input: {
   session: ErenSessionState;
   readSet: Set<string>;
@@ -1685,7 +2407,10 @@ export async function executeErenToolCall(input: {
   const { session, readSet, toolName, args, modelClient, config, signal, onEvent } = input;
   const isWrite =
     isMutatingTool(toolName) ||
-    (toolName === "summon_titan" && args.execution_mode === "write_enabled");
+    (toolName === "summon_titan" && args.execution_mode === "write_enabled") ||
+    (toolName === "mobile_autonomy_task" &&
+      args.action !== "status" &&
+      args.action !== "list_capabilities");
 
   // Verify multi-user workspace ownership & role on every tool invocation (Wall 1)
   const access = await resolveWorkspaceAccess(session.ownerId, session.projectId);
@@ -2735,6 +3460,952 @@ export async function executeErenToolCall(input: {
           signal,
           onEvent,
         });
+        break;
+      }
+
+      case "search_visual_assets": {
+        const query = typeof args.query === "string" ? args.query : "";
+        const category = (typeof args.category === "string" ? args.category : "all") as VisualCategoryId;
+        const assetTypes = Array.isArray(args.asset_types)
+          ? (args.asset_types.map((x) => String(x)) as VisualAssetType[])
+          : undefined;
+        const framework = typeof args.framework === "string" ? args.framework : undefined;
+        const licensePolicy = (typeof args.license_policy === "string"
+          ? args.license_policy
+          : "commercial_safe") as VisualLicensePolicy;
+        const limit = typeof args.limit === "number" ? Math.max(1, Math.min(30, args.limit)) : 12;
+
+        const res = await visualFoundryService.searchCatalog({
+          query,
+          category,
+          asset_types: assetTypes,
+          framework,
+          license_policy: licensePolicy,
+          limit,
+          ownerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+        });
+        output = {
+          ok: true,
+          count: res.items.length,
+          total_hint: res.total_hint,
+          items: res.items.map((item) => ({
+            asset_id: item.asset_id,
+            provider_id: item.provider_id,
+            title: item.title,
+            asset_type: item.asset_type,
+            format: item.format,
+            creator: item.creator,
+            license_id: item.license_id,
+            commercial_use: item.commercial_use,
+            attribution_required: item.attribution_required,
+            framework_compatibility: item.framework_compatibility,
+            dependencies: item.dependencies,
+            source_url: item.source_url,
+          })),
+          provider_status: res.provider_results.map((p) => ({
+            provider_id: p.provider_id,
+            status: p.status,
+            ...(p.error ? { error: p.error } : {}),
+          })),
+        };
+        break;
+      }
+
+      case "get_visual_asset": {
+        const assetId = typeof args.asset_id === "string" ? args.asset_id.trim() : "";
+        if (!assetId) throw new Error("get_visual_asset requires 'asset_id'.");
+        const detail = await visualFoundryService.getAssetById(assetId, {
+          ownerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+        });
+        if (!detail) {
+          throw new Error(`Visual asset '${assetId}' not found or inaccessible.`);
+        }
+        output = {
+          ok: true,
+          asset: {
+            ...detail.asset,
+            preview_svg: detail.asset.preview_svg ? `${detail.asset.preview_svg.slice(0, 600)}` : null,
+          },
+          license: detail.license,
+          license_evaluation: detail.license_evaluation,
+          download_preview: detail.download_preview ?? null,
+        };
+        break;
+      }
+
+      case "list_attached_assets": {
+        const [attachments, designBrief] = await Promise.all([
+          visualFoundryService.listProjectAttachments(
+            session.workspaceOwnerId,
+            session.projectId,
+            session.id,
+          ),
+          visualFoundryService.getDesignBrief(session.workspaceOwnerId, session.projectId),
+        ]);
+        output = {
+          ok: true,
+          count: attachments.length,
+          attachments: attachments.map((a) => ({
+            attachment_id: a.id,
+            asset_id: a.asset_id,
+            scope: a.scope,
+            intended_role: a.intended_role,
+            intended_usage: a.intended_usage,
+            title: a.asset.title,
+            asset_type: a.asset.asset_type,
+            license_id: a.asset.license_id,
+            commercial_use: a.asset.commercial_use,
+            attribution_required: a.asset.attribution_required,
+          })),
+          design_brief: designBrief,
+        };
+        break;
+      }
+
+      case "plan_visual_install": {
+        const assetIds = Array.isArray(args.asset_ids)
+          ? args.asset_ids.map((x) => String(x).trim()).filter(Boolean)
+          : [];
+        if (assetIds.length === 0) {
+          throw new Error("plan_visual_install requires non-empty 'asset_ids'.");
+        }
+        const plan = await visualFoundryService.planVisualInstall({
+          userId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          sessionId: session.id,
+          assetIds,
+          targetStack: typeof args.target_stack === "string" ? args.target_stack : undefined,
+          intendedUsage: typeof args.intended_usage === "string" ? args.intended_usage : undefined,
+        });
+        output = {
+          ok: true,
+          dry_run: true,
+          plan,
+        };
+        break;
+      }
+
+      case "apply_visual_install": {
+        const planId = typeof args.plan_id === "string" ? args.plan_id.trim() : "";
+        if (!planId) throw new Error("apply_visual_install requires 'plan_id'.");
+        const applied = await visualFoundryService.applyVisualInstall({
+          userId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          planId,
+          overwriteConflicts: args.overwrite_conflicts === true,
+          sessionId: session.id,
+        });
+
+        const appliedAt = new Date().toISOString();
+        for (const writtenPath of applied.written_files) {
+          recordChangedFileOnSession(session, {
+            path: writtenPath,
+            operation: "create",
+            beforeSha256: null,
+            afterSha256: null,
+            updatedAt: appliedAt,
+          });
+          onEvent?.("file_changed", `Installed visual asset file: ${writtenPath}`, {
+            filePath: writtenPath,
+            operation: "create",
+          });
+        }
+
+        output = {
+          ...applied,
+        };
+        break;
+      }
+
+      case "get_design_dna": {
+        const refreshScan = args.refresh_workspace_scan !== false;
+        const [dna, attachments] = await Promise.all([
+          visualFoundryService.getDesignDna(session.workspaceOwnerId, session.projectId, {
+            inspectWorkspace: refreshScan,
+          }),
+          visualFoundryService.listProjectAttachments(
+            session.workspaceOwnerId,
+            session.projectId,
+            session.id,
+          ),
+        ]);
+        output = {
+          ok: true,
+          design_dna: dna,
+          attached_assets_count: attachments.length,
+          attached_assets: attachments.map((a) => ({
+            asset_id: a.asset_id,
+            title: a.asset.title,
+            asset_type: a.asset.asset_type,
+            intended_role: a.intended_role,
+          })),
+        };
+        break;
+      }
+
+      case "establish_design_dna": {
+        const allowOverwrite = args.allow_user_overwrite === true;
+        const incoming: Record<string, unknown> = {};
+        for (const section of [
+          "visual_identity",
+          "color_system",
+          "typography",
+          "geometry",
+          "visual_assets",
+          "motion_language",
+          "notes",
+        ]) {
+          if (args[section] !== undefined) {
+            incoming[section] = args[section];
+          }
+        }
+        const merged = await visualFoundryService.upsertDesignDna({
+          userId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          incoming,
+          actor: "eren",
+          allowUserOverwrite: allowOverwrite,
+        });
+        output = {
+          ok: true,
+          design_dna: merged.dna,
+          applied_fields: merged.applied_fields,
+          preserved_locked_fields: merged.preserved_locked_fields,
+          warnings: merged.warnings,
+        };
+        break;
+      }
+
+      case "run_visual_qa": {
+        const usedIterations = session.visualQaCount ?? 0;
+        if (usedIterations >= EREN_MAX_VISUAL_QA_ITERATIONS) {
+          output = {
+            ok: false,
+            capReached: true,
+            should_stop: true,
+            stop_reason: "max_iterations_reached",
+            iteration: usedIterations,
+            max_iterations: EREN_MAX_VISUAL_QA_ITERATIONS,
+            error: `Visual QA iteration cap reached (${usedIterations}/${EREN_MAX_VISUAL_QA_ITERATIONS}). Summarize remaining findings cleanly without running another QA loop.`,
+          };
+          break;
+        }
+
+        const rawPath = typeof args.path === "string" ? args.path.trim() : undefined;
+        const timeoutMs =
+          typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+            ? args.timeout_ms
+            : undefined;
+        const fixesApplied: VisualQaFix[] = Array.isArray(args.fixes_applied)
+          ? args.fixes_applied
+              .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+              .map((f) => ({
+                title: String(f.title ?? "Applied refinement").trim().slice(0, 140),
+                description: String(f.description ?? "").trim().slice(0, 260),
+                status: "applied" as const,
+                ...(Array.isArray(f.file_paths)
+                  ? { file_paths: f.file_paths.map((p) => String(p)).slice(0, 8) }
+                  : {}),
+              }))
+          : [];
+
+        let aiAssessment: VisualQaAiAssessment | null = null;
+        if (args.ai_assessment && typeof args.ai_assessment === "object" && !Array.isArray(args.ai_assessment)) {
+          const rawAi = args.ai_assessment as Record<string, unknown>;
+          aiAssessment = {
+            assessment_source: "ai_multimodal",
+            ...(typeof rawAi.summary === "string" ? { summary: rawAi.summary.trim().slice(0, 500) } : {}),
+            ...(rawAi.scores && typeof rawAi.scores === "object"
+              ? { scores: rawAi.scores as Partial<VisualQaRunRecord["scores"]> }
+              : {}),
+            ...(Array.isArray(rawAi.observations)
+              ? { observations: rawAi.observations.map((x) => String(x)).slice(0, 10) }
+              : {}),
+            ...(typeof rawAi.design_dna_alignment === "string"
+              ? { design_dna_alignment: rawAi.design_dna_alignment.trim().slice(0, 240) }
+              : {}),
+          };
+        }
+
+        const { report, media } = await executeErenRunVisualQa({
+          session,
+          path: rawPath,
+          timeoutMs,
+          aiAssessment,
+          fixesApplied,
+          signal,
+          runner: config?.runVisualQaRunner,
+        });
+
+        mediaAttachments = media;
+
+        onEvent?.(
+          "check_completed",
+          `Visual QA Iter ${report.iteration}/${report.max_iterations}: ${report.scores.overall_score}/100 (${report.passed ? "passed" : `${report.issues.length} issue(s)`})`,
+          {
+            visualQaReport: report,
+          },
+        );
+
+        // Return structured report with compact viewport metrics (strip base64 from Gemini functionResponse)
+        const compactReport: VisualQaRunRecord = {
+          ...report,
+          viewports: report.viewports.map(({ thumbnailBase64: _b, thumbnailMimeType: _m, ...rest }) => rest),
+        };
+
+        output = {
+          ok: report.verification_status !== "NOT_VERIFIED",
+          passed: report.passed,
+          should_stop: report.should_stop,
+          stop_reason: report.stop_reason,
+          iteration: report.iteration,
+          max_iterations: report.max_iterations,
+          verification_status: report.verification_status,
+          scores: report.scores,
+          automated_scores: report.automated_scores,
+          assessment_boundary: report.assessment_boundary,
+          critical_issues_count: report.critical_issues.length,
+          issues_count: report.issues.length,
+          issues: report.issues,
+          suggested_fixes: report.suggested_fixes,
+          warnings: report.warnings,
+          visualQaReport: compactReport,
+          attachedImageCount: media.length,
+        };
+        break;
+      }
+
+      case "run_functional_qa": {
+        const usedIterations = session.functionalQaCount ?? 0;
+        const requestedMax =
+          typeof args.max_iterations === "number" && Number.isFinite(args.max_iterations)
+            ? Math.max(1, Math.min(EREN_MAX_FUNCTIONAL_QA_ITERATIONS, Math.floor(args.max_iterations)))
+            : EREN_MAX_FUNCTIONAL_QA_ITERATIONS;
+        if (usedIterations >= requestedMax) {
+          output = {
+            ok: false,
+            capReached: true,
+            should_stop: true,
+            stop_reason: "max_iterations_reached",
+            iteration: usedIterations,
+            max_iterations: requestedMax,
+            error: `Functional QA iteration budget reached (${usedIterations}/${requestedMax}). Report remaining verified and unverified findings honestly without another loop.`,
+          };
+          break;
+        }
+
+        const { report } = await executeFunctionalQaSession({
+          session,
+          args,
+          config,
+          signal,
+          onMilestone: (milestone, detail, extra) => {
+            onEvent?.(
+              "check_completed",
+              detail ? `${milestone}: ${detail}` : milestone,
+              {
+                functionalQaMilestone: milestone,
+                ...(detail ? { detail } : {}),
+                ...(extra ?? {}),
+              },
+            );
+          },
+        });
+
+        output = {
+          ok: report.status === "passed",
+          status: report.status,
+          verification_status: report.verification_status,
+          overall_summary: report.overall_summary,
+          iteration: report.iteration,
+          max_iterations: report.max_iterations,
+          should_stop: report.should_stop,
+          stop_reason: report.stop_reason,
+          rollback_recommended: Boolean(report.rollback_recommended),
+          requirements_tested: report.requirements_tested,
+          test_suites: report.test_suites,
+          failures: report.failures,
+          repairs: report.repairs,
+          regressions: report.regressions,
+          unverified_requirements: report.unverified_requirements,
+          cleanup_status: report.cleanup_status,
+          warnings: report.warnings,
+          functionalQaReport: report,
+        };
+        break;
+      }
+
+      case "mobile_autonomy_task": {
+        const action =
+          typeof args.action === "string" ? args.action.trim() : "";
+        if (action === "list_capabilities") {
+          const snapshot = getCapabilityRegistrySnapshot();
+          output = {
+            ok: true,
+            action,
+            capabilities: snapshot.capabilities,
+            unsupportedAndroidCapabilities: snapshot.unsupportedAndroid,
+          };
+          break;
+        }
+        if (action === "status") {
+          const taskId =
+            typeof args.task_id === "string" ? args.task_id.trim() : "";
+          if (!taskId) {
+            throw new Error("task_id is required when action is 'status'.");
+          }
+          const detail = await getMobileAutonomyTaskDetail(
+            session.ownerId,
+            taskId,
+          );
+          if (!detail) {
+            throw new Error(`Mobile autonomy task '${taskId}' not found.`);
+          }
+          output = {
+            ok: true,
+            action,
+            task: detail.task,
+            checkpointCount: detail.checkpoints.length,
+            artifactCount: detail.artifacts.length,
+            journalStepCount: detail.journalSteps.length,
+            modelDecisionCount: detail.modelDecisions.length,
+          };
+          break;
+        }
+        if (action === "list_journal") {
+          const taskId =
+            typeof args.task_id === "string" ? args.task_id.trim() : "";
+          if (!taskId) {
+            throw new Error("task_id is required when action is 'list_journal'.");
+          }
+          const journalSteps = await listTaskJournalSteps(session.ownerId, taskId);
+          output = {
+            ok: true,
+            action,
+            taskId,
+            journalSteps,
+          };
+          break;
+        }
+        if (action === "list_model_decisions") {
+          const taskId =
+            typeof args.task_id === "string" ? args.task_id.trim() : "";
+          if (!taskId) {
+            throw new Error(
+              "task_id is required when action is 'list_model_decisions'.",
+            );
+          }
+          const modelDecisions = await listTaskModelDecisions(
+            session.ownerId,
+            taskId,
+          );
+          output = {
+            ok: true,
+            action,
+            taskId,
+            modelDecisions,
+          };
+          break;
+        }
+        if (action === "resume_handoff") {
+          const taskId =
+            typeof args.task_id === "string" ? args.task_id.trim() : "";
+          if (!taskId) {
+            throw new Error(
+              "task_id is required when action is 'resume_handoff'.",
+            );
+          }
+          const resumed = await resumeHumanHandoffTask({
+            userId: session.ownerId,
+            taskId,
+            note: typeof args.note === "string" ? args.note.trim() : undefined,
+          });
+          output = {
+            ok: true,
+            action,
+            task: resumed.task,
+            artifact: resumed.artifact ?? null,
+          };
+          break;
+        }
+        if (action === "create_or_run" || action === "request_handoff") {
+          const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+          if (!goal) {
+            throw new Error(
+              `goal is required when action is '${action}'.`,
+            );
+          }
+          const preferredChannel =
+            action === "request_handoff"
+              ? ("HUMAN_HANDOFF" as ExecutionChannel)
+              : typeof args.preferred_channel === "string"
+                ? (args.preferred_channel as ExecutionChannel)
+                : undefined;
+          const created = await createMobileAutonomyTask({
+            userId: session.ownerId,
+            projectId: session.projectId,
+            title: typeof args.title === "string" ? args.title.trim() : undefined,
+            goal,
+            preferredChannel,
+            capabilityId:
+              typeof args.capability_id === "string"
+                ? args.capability_id.trim()
+                : undefined,
+            targetUrl:
+              typeof args.target_url === "string"
+                ? args.target_url.trim()
+                : undefined,
+            actionPayload:
+              typeof args.note === "string" && args.note.trim()
+                ? { handoffInstruction: args.note.trim() }
+                : undefined,
+            idempotencyKey:
+              typeof args.idempotency_key === "string"
+                ? args.idempotency_key.trim()
+                : undefined,
+            maxRuntimeMs:
+              typeof args.max_runtime_ms === "number"
+                ? args.max_runtime_ms
+                : undefined,
+            modelCategory:
+              args.model_category === "flash_lite" ||
+              args.model_category === "gemma" ||
+              args.model_category === "vision" ||
+              args.model_category === "advanced"
+                ? (args.model_category as ModelRoutingCategory)
+                : undefined,
+            executionMode:
+              args.execution_mode === "eren_loop" ? "eren_loop" : "capability",
+            observationMode:
+              args.observation_mode === "adaptive" ||
+              args.observation_mode === "dom_only" ||
+              args.observation_mode === "full_visual"
+                ? (args.observation_mode as BrowserObservationMode)
+                : undefined,
+            autoExecute: true,
+          });
+          onEvent?.(
+            "plan_updated",
+            `Mobile autonomy task ${created.task.id} -> ${created.task.status} (${created.task.channel})`,
+            {
+              mobileAutonomyTaskId: created.task.id,
+              status: created.task.status,
+              channel: created.task.channel,
+            },
+          );
+          output = {
+            ok: true,
+            action,
+            deduplicated: created.deduplicated,
+            task: created.task,
+          };
+          break;
+        }
+        if (action === "create_workflow") {
+          const objective =
+            typeof args.goal === "string" ? args.goal.trim() : "";
+          if (!objective) {
+            throw new Error("goal is required when action is 'create_workflow'.");
+          }
+          const created = await createAutonomousWorkflow({
+            userId: session.ownerId,
+            projectId: session.projectId,
+            title: typeof args.title === "string" ? args.title.trim() : undefined,
+            objective,
+            domain:
+              typeof args.domain === "string"
+                ? (args.domain as WorkflowDomain)
+                : undefined,
+            urls: Array.isArray(args.urls)
+              ? args.urls.filter((u: unknown): u is string => typeof u === "string")
+              : undefined,
+            targetUrl:
+              typeof args.target_url === "string"
+                ? args.target_url.trim()
+                : undefined,
+            maxRuntimeMs:
+              typeof args.max_runtime_ms === "number"
+                ? args.max_runtime_ms
+                : undefined,
+          });
+          const workflow = await advanceWorkflowExecution({
+            userId: session.ownerId,
+            workflowId: created.workflow.workflowId,
+          });
+          onEvent?.(
+            "plan_updated",
+            `Workflow ${workflow.workflowId} -> ${workflow.status} (${workflow.completedSteps.length}/${workflow.executionPlan.steps.length} steps)`,
+            {
+              workflowId: workflow.workflowId,
+              mobileAutonomyTaskId: created.taskId,
+              status: workflow.status,
+            },
+          );
+          output = {
+            ok: true,
+            action,
+            taskId: created.taskId,
+            workflow,
+          };
+          break;
+        }
+        if (action === "workflow_status") {
+          const workflowId =
+            typeof args.workflow_id === "string" ? args.workflow_id.trim() : "";
+          if (!workflowId) {
+            throw new Error("workflow_id is required for 'workflow_status'.");
+          }
+          const workflow = await getWorkflowSnapshotForUser(
+            session.ownerId,
+            workflowId,
+          );
+          if (!workflow) {
+            throw new Error(`Workflow '${workflowId}' not found.`);
+          }
+          output = { ok: true, action, workflow };
+          break;
+        }
+        if (action === "approve_workflow_action") {
+          const approvalId =
+            typeof args.approval_id === "string" ? args.approval_id.trim() : "";
+          if (!approvalId) {
+            throw new Error(
+              "approval_id is required for 'approve_workflow_action'.",
+            );
+          }
+          const res = await decideWorkflowApprovalAndAdvance({
+            userId: session.ownerId,
+            approvalId,
+            decision: args.approved === true ? "approved" : "rejected",
+            note: typeof args.note === "string" ? args.note.trim() : undefined,
+            expectedParamsHash:
+              typeof args.expected_params_hash === "string"
+                ? args.expected_params_hash.trim()
+                : undefined,
+          });
+          output = { ok: true, action, ...res };
+          break;
+        }
+        throw new Error(`Unsupported mobile_autonomy_task action '${action}'.`);
+      }
+
+      case "cloud_browser": {
+        if (signal?.aborted) {
+          throw new DOMException("cloud_browser tool call aborted.", "AbortError");
+        }
+        const action =
+          typeof args.action === "string" ? args.action.trim() : "";
+        const browserSessionId =
+          typeof args.browser_session_id === "string"
+            ? args.browser_session_id.trim()
+            : "";
+
+        if (action === "list_sessions") {
+          const sessions = await defaultCloudBrowserManager.listSessions(
+            session.ownerId,
+            { projectId: session.projectId },
+          );
+          output = { ok: true, action, actionType: action, sessions };
+          break;
+        }
+
+        if (action === "open_session") {
+          const opened = await defaultCloudBrowserManager.openSession({
+            userId: session.ownerId,
+            projectId: session.projectId,
+            erenSessionId: session.id,
+            autonomyTaskId:
+              typeof args.autonomy_task_id === "string"
+                ? args.autonomy_task_id.trim()
+                : undefined,
+            url: typeof args.url === "string" ? args.url.trim() : undefined,
+            viewportPreset:
+              args.viewport_preset === "mobile" ||
+              args.viewport_preset === "tablet" ||
+              args.viewport_preset === "desktop"
+                ? (args.viewport_preset as BrowserViewportPreset)
+                : "desktop",
+          });
+          const shot = opened.observation.screenshotId
+            ? await defaultCloudBrowserManager.getScreenshot(
+                session.ownerId,
+                opened.session.id,
+                opened.observation.screenshotId,
+              )
+            : null;
+          if (shot) {
+            mediaAttachments.push({
+              mimeType: shot.mimeType,
+              data: shot.base64Data,
+              label: `cloud-browser:${opened.session.id}`,
+              width: shot.width,
+              height: shot.height,
+              byteLength: shot.byteLength,
+            });
+          }
+          const activeTab = opened.tabs.find((t) => t.active) ?? opened.tabs[0];
+          onEvent?.("plan_updated", `Opened Cloud Browser session ${opened.session.id}`, {
+            browserSessionId: opened.session.id,
+            url: opened.observation.url,
+            tabId: activeTab?.id ?? "",
+            tabTitle: opened.observation.title,
+            actionType: "open_session",
+            status: opened.session.status,
+            screenshotId: opened.observation.screenshotId,
+          });
+          output = {
+            ok: true,
+            browserSessionId: opened.session.id,
+            url: opened.observation.url,
+            tabId: activeTab?.id ?? "",
+            activeTabId: activeTab?.id ?? "",
+            tabCount: opened.tabs.length,
+            tabTitle: opened.observation.title,
+            action: "open_session",
+            actionType: "open_session",
+            targetDescription: opened.observation.url,
+            status: opened.session.status,
+            verificationStatus: "REAL",
+            screenshotId: opened.observation.screenshotId,
+            tabs: opened.tabs.map((t) => ({
+              id: t.id,
+              title: t.title,
+              url: t.url,
+              active: t.active,
+            })),
+            interactiveElements: opened.observation.dom.interactiveElements
+              .slice(0, 30)
+              .map((el) => ({
+                elementId: el.elementId,
+                role: el.role,
+                accessibleName: el.accessibleName,
+                disabled: el.disabled,
+                visible: el.visible,
+              })),
+            untrustedPageContext: opened.observation.untrustedPageContext,
+          };
+          break;
+        }
+
+        if (!browserSessionId) {
+          throw new Error(
+            `browser_session_id is required for cloud_browser action '${action}'.`,
+          );
+        }
+
+        if (action === "status") {
+          const detail = await defaultCloudBrowserManager.getSessionDetail(
+            session.ownerId,
+            browserSessionId,
+          );
+          if (!detail) {
+            throw new Error(
+              `Cloud Browser session '${browserSessionId}' not found.`,
+            );
+          }
+          output = {
+            ok: true,
+            browserSessionId,
+            action,
+            actionType: action,
+            activeTabId: detail.session.activeTabId ?? undefined,
+            tabCount: detail.tabs.length,
+            status: detail.session.status,
+            url: detail.session.lastUrl ?? undefined,
+            ...detail,
+          };
+          break;
+        }
+
+        if (action === "pause") {
+          const paused = await defaultCloudBrowserManager.pauseSession(
+            session.ownerId,
+            browserSessionId,
+          );
+          output = {
+            ok: true,
+            browserSessionId,
+            action: "pause",
+            actionType: "pause",
+            status: paused.status,
+            session: paused,
+          };
+          break;
+        }
+
+        if (action === "resume") {
+          const resumed = await defaultCloudBrowserManager.resumeSession(
+            session.ownerId,
+            browserSessionId,
+          );
+          output = {
+            ok: true,
+            browserSessionId,
+            action: "resume",
+            actionType: "resume",
+            status: resumed.session.status,
+            activeTabId: resumed.session.activeTabId ?? undefined,
+            tabCount: resumed.tabs.length,
+            url: resumed.observation.url,
+            tabTitle: resumed.observation.title,
+            screenshotId: resumed.observation.screenshotId,
+            rehydratedFromStorageState: resumed.rehydratedFromStorageState,
+            untrustedPageContext: resumed.observation.untrustedPageContext,
+          };
+          break;
+        }
+
+        if (action === "close") {
+          const closed = await defaultCloudBrowserManager.closeSession(
+            session.ownerId,
+            browserSessionId,
+          );
+          output = {
+            ok: Boolean(closed),
+            browserSessionId,
+            action: "close",
+            actionType: "close",
+            status: closed?.status ?? "closed",
+          };
+          break;
+        }
+
+        const parsedFields = Array.isArray(args.fields)
+          ? (args.fields as Array<Record<string, unknown>>).map((f) => ({
+              ...(typeof f.target === "string" ? { target: f.target.trim() } : {}),
+              ...(typeof f.selector === "string" ? { selector: f.selector.trim() } : {}),
+              ...(typeof f.text === "string" ? { text: f.text } : {}),
+              ...(typeof f.value === "string" ? { value: f.value } : {}),
+              ...(f.mode === "fill" || f.mode === "type" || f.mode === "select"
+                ? { mode: f.mode as "fill" | "type" | "select" }
+                : {}),
+            }))
+          : undefined;
+
+        const actionReq: BrowserActionRequest = {
+          action: action as BrowserActionRequest["action"],
+          url: typeof args.url === "string" ? args.url.trim() : undefined,
+          tabId: typeof args.tab_id === "string" ? args.tab_id.trim() : undefined,
+          target:
+            typeof args.target === "string" ? args.target.trim() : undefined,
+          selector:
+            typeof args.selector === "string"
+              ? args.selector.trim()
+              : undefined,
+          text: typeof args.text === "string" ? args.text : undefined,
+          key: typeof args.key === "string" ? args.key.trim() : undefined,
+          value: typeof args.value === "string" ? args.value : undefined,
+          ...(parsedFields ? { fields: parsedFields } : {}),
+          ...(args.submit_after === true ? { submitAfter: true } : {}),
+          scrollDirection:
+            args.scroll_direction === "up" ||
+            args.scroll_direction === "down" ||
+            args.scroll_direction === "top" ||
+            args.scroll_direction === "bottom"
+              ? args.scroll_direction
+              : undefined,
+          waitMs:
+            typeof args.wait_ms === "number" ? args.wait_ms : undefined,
+          waitForText:
+            typeof args.wait_for_text === "string"
+              ? args.wait_for_text
+              : undefined,
+          fullPage: args.full_page === true,
+          groundingMode:
+            args.grounding_mode === "dom_only" ||
+            args.grounding_mode === "visual"
+              ? args.grounding_mode
+              : "auto",
+          ...(args.observation_mode === "adaptive" ||
+          args.observation_mode === "dom_only" ||
+          args.observation_mode === "full_visual"
+            ? { observationMode: args.observation_mode as BrowserObservationMode }
+            : {}),
+          signal,
+          ...(typeof args.expected_text === "string" ||
+          typeof args.expected_url_includes === "string"
+            ? {
+                verify: {
+                  ...(typeof args.expected_text === "string"
+                    ? { expectedText: args.expected_text }
+                    : {}),
+                  ...(typeof args.expected_url_includes === "string"
+                    ? { expectedUrlIncludes: args.expected_url_includes }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+
+        const res = await defaultCloudBrowserManager.executeAction(
+          session.ownerId,
+          browserSessionId,
+          actionReq,
+        );
+        if (res.observation?.screenshotId) {
+          const shot = await defaultCloudBrowserManager.getScreenshot(
+            session.ownerId,
+            browserSessionId,
+            res.observation.screenshotId,
+          );
+          if (shot) {
+            mediaAttachments.push({
+              mimeType: shot.mimeType,
+              data: shot.base64Data,
+              label: `cloud-browser:${browserSessionId}:${res.actionType}`,
+              width: shot.width,
+              height: shot.height,
+              byteLength: shot.byteLength,
+            });
+          }
+        }
+        const detailAfter = await defaultCloudBrowserManager
+          .getSessionDetail(session.ownerId, browserSessionId)
+          .catch(() => null);
+        output = {
+          ok: res.ok,
+          browserSessionId: res.browserSessionId,
+          url: res.url,
+          tabId: res.tabId,
+          activeTabId: res.tabId,
+          tabCount: detailAfter?.tabs.length,
+          tabTitle: res.tabTitle,
+          action: res.actionType,
+          actionType: res.actionType,
+          targetDescription: res.targetDescription,
+          status: res.status,
+          durationMs: res.durationMs,
+          verificationStatus: res.verification.status,
+          verification: res.verification,
+          ...(res.grounding
+            ? {
+                grounding: {
+                  method: res.grounding.method,
+                  confidence: res.grounding.confidence,
+                  ...(res.grounding.modelUsed
+                    ? { modelUsed: res.grounding.modelUsed }
+                    : {}),
+                },
+              }
+            : {}),
+          screenshotId: res.observation?.screenshotId ?? null,
+          ...(res.approvalRequired ? { approvalRequired: res.approvalRequired } : {}),
+          ...(res.handoffRequired ? { handoffRequired: res.handoffRequired } : {}),
+          ...(res.error ? { error: res.error } : {}),
+          interactiveElements:
+            res.observation?.dom.interactiveElements.slice(0, 30).map((el) => ({
+              elementId: el.elementId,
+              role: el.role,
+              accessibleName: el.accessibleName,
+              disabled: el.disabled,
+              visible: el.visible,
+            })) ?? [],
+          ...(res.observation
+            ? { untrustedPageContext: res.observation.untrustedPageContext }
+            : {}),
+        };
         break;
       }
 

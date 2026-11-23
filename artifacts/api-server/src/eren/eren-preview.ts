@@ -669,14 +669,93 @@ function serializeParsedBodyFallback(req: IncomingMessage | Request): Buffer | n
   return Buffer.from(JSON.stringify(expressReq.body), "utf8");
 }
 
+function rewriteRootRelativePreviewUrlsInHtml(
+  html: string,
+  baseTokenPrefix: string,
+): string {
+  const normalizedPrefix = baseTokenPrefix.replace(/\/+$/, "");
+  if (!normalizedPrefix || normalizedPrefix === "/") return html;
+  const escapedPrefix = normalizedPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const alreadyPrefixedRe = new RegExp(`^${escapedPrefix}(?:/|$)`);
+
+  // Rewrite root-relative src/href/action/poster="/..." (skip protocol-relative "//..." and already prefixed).
+  let out = html.replace(
+    /(\b(?:src|href|action|poster)\s*=\s*["'])\/(?!\/)([^"']*["'])/gi,
+    (full, attrHead: string, rest: string) => {
+      const candidate = `/${rest.slice(0, -1)}`;
+      if (alreadyPrefixedRe.test(candidate)) return full;
+      return `${attrHead}${normalizedPrefix}/${rest}`;
+    },
+  );
+
+  // Rewrite inline module imports like `import RefreshRuntime from "/@react-refresh"`
+  out = out.replace(
+    /(\b(?:from|import)\s*\(?\s*["'])\/(?!\/)([^"']*["'])/g,
+    (full, head: string, rest: string) => {
+      const candidate = `/${rest.slice(0, -1)}`;
+      if (alreadyPrefixedRe.test(candidate)) return full;
+      return `${head}${normalizedPrefix}/${rest}`;
+    },
+  );
+
+  return out;
+}
+
+function rewriteRootRelativePreviewUrlsInJs(
+  js: string,
+  baseTokenPrefix: string,
+): string {
+  const normalizedPrefix = baseTokenPrefix.replace(/\/+$/, "");
+  if (!normalizedPrefix || normalizedPrefix === "/") return js;
+  const escapedPrefix = normalizedPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const alreadyPrefixedRe = new RegExp(`^${escapedPrefix}(?:/|$)`);
+
+  // Rewrite Vite / ESM root-relative imports & exports (`from "/..."`, `import "/..."`, `import("/...")`)
+  let out = js.replace(
+    /(\b(?:from|import)\s*\(?\s*["'])\/(?!\/)([^"'\n]*["'])/g,
+    (full, head: string, rest: string) => {
+      const candidate = `/${rest.slice(0, -1)}`;
+      if (alreadyPrefixedRe.test(candidate)) return full;
+      return `${head}${normalizedPrefix}/${rest}`;
+    },
+  );
+
+  // Rewrite Vite client internal ping / base path constants if present
+  out = out.replace(
+    /(["'])\/__vite_ping\1/g,
+    `$1${normalizedPrefix}/__vite_ping$1`,
+  );
+  return out;
+}
+
+function rewriteRootRelativePreviewUrlsInCss(
+  css: string,
+  baseTokenPrefix: string,
+): string {
+  const normalizedPrefix = baseTokenPrefix.replace(/\/+$/, "");
+  if (!normalizedPrefix || normalizedPrefix === "/") return css;
+  const escapedPrefix = normalizedPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const alreadyPrefixedRe = new RegExp(`^${escapedPrefix}(?:/|$)`);
+
+  return css.replace(
+    /(\burl\(\s*["']?)\/(?!\/)([^"')]+["']?\s*\))/gi,
+    (full, head: string, rest: string) => {
+      const candidate = `/${rest}`;
+      if (alreadyPrefixedRe.test(candidate)) return full;
+      return `${head}${normalizedPrefix}/${rest}`;
+    },
+  );
+}
+
 async function proxyToLocalDevServer(input: {
   req: IncomingMessage | Request;
   res: ServerResponse | Response;
   port: number;
   subpathWithQuery: string;
   baseTokenPrefix: string;
+  processStartedAt?: number;
 }): Promise<void> {
-  const { req, res, port, subpathWithQuery, baseTokenPrefix } = input;
+  const { req, res, port, subpathWithQuery, baseTokenPrefix, processStartedAt } = input;
   const method = (req.method || "GET").toUpperCase();
   const targetUrl = new URL(
     subpathWithQuery.startsWith("/") ? subpathWithQuery : `/${subpathWithQuery}`,
@@ -743,137 +822,185 @@ async function proxyToLocalDevServer(input: {
     forwardHeaders["content-length"] = String(parsedFallbackBody.byteLength);
   }
 
-  await new Promise<void>((resolve) => {
-    const upstreamReq = http.request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        method,
-        path: `${targetUrl.pathname}${targetUrl.search}`,
-        headers: forwardHeaders,
-        timeout: 30_000,
-      },
-      (upstreamRes) => {
-        const statusCode = upstreamRes.statusCode ?? 200;
-        const contentType = String(upstreamRes.headers["content-type"] ?? "");
-        const isHtml = contentType.toLowerCase().includes("text/html");
-        const sanitizedSetCookies = sanitizePreviewSetCookie(
-          upstreamRes.headers["set-cookie"],
-          baseTokenPrefix,
-        );
+  const canRetryConnection =
+    (method === "GET" || method === "HEAD") &&
+    typeof processStartedAt === "number" &&
+    Date.now() - processStartedAt < 10_000;
+  const maxAttempts = canRetryConnection ? 12 : 1;
 
-        for (const [k, v] of Object.entries(upstreamRes.headers)) {
-          const lower = k.toLowerCase();
-          if (
-            v === undefined ||
-            lower === "set-cookie" ||
-            lower === "content-security-policy" ||
-            lower === "content-security-policy-report-only" ||
-            lower === "x-frame-options" ||
-            lower === "x-content-type-options" ||
-            lower === "cache-control" ||
-            lower === "content-length" ||
-            lower === "transfer-encoding" ||
-            lower === "connection"
-          ) {
-            continue;
-          }
-          if (lower === "location" && typeof v === "string") {
-            const normalizedPrefix = baseTokenPrefix.replace(/\/+$/, "");
-            if (v.startsWith("/") && !v.startsWith("//") && !v.startsWith(`${normalizedPrefix}/`) && v !== normalizedPrefix) {
-              res.setHeader("Location", `${normalizedPrefix}${v}`);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const outcome = await new Promise<"done" | "retry_connrefused">((resolve) => {
+      const upstreamReq = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          method,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          headers: forwardHeaders,
+          timeout: 30_000,
+        },
+        (upstreamRes) => {
+          const statusCode = upstreamRes.statusCode ?? 200;
+          const contentType = String(upstreamRes.headers["content-type"] ?? "");
+          const lowerCt = contentType.toLowerCase();
+          const isHtml = lowerCt.includes("text/html");
+          const isJs =
+            lowerCt.includes("javascript") ||
+            lowerCt.includes("ecmascript") ||
+            /\.(?:[mc]?js|tsx?|jsx)(\?|$)/i.test(targetUrl.pathname);
+          const isCss =
+            lowerCt.includes("text/css") ||
+            /\.css(\?|$)/i.test(targetUrl.pathname);
+          const shouldRewriteText = method !== "HEAD" && (isHtml || isJs || isCss);
+
+          const sanitizedSetCookies = sanitizePreviewSetCookie(
+            upstreamRes.headers["set-cookie"],
+            baseTokenPrefix,
+          );
+
+          for (const [k, v] of Object.entries(upstreamRes.headers)) {
+            const lower = k.toLowerCase();
+            if (
+              v === undefined ||
+              lower === "set-cookie" ||
+              lower === "content-security-policy" ||
+              lower === "content-security-policy-report-only" ||
+              lower === "x-frame-options" ||
+              lower === "x-content-type-options" ||
+              lower === "cache-control" ||
+              lower === "content-length" ||
+              lower === "transfer-encoding" ||
+              lower === "connection"
+            ) {
               continue;
             }
+            if (lower === "location" && typeof v === "string") {
+              const normalizedPrefix = baseTokenPrefix.replace(/\/+$/, "");
+              if (v.startsWith("/") && !v.startsWith("//") && !v.startsWith(`${normalizedPrefix}/`) && v !== normalizedPrefix) {
+                res.setHeader("Location", `${normalizedPrefix}${v}`);
+                continue;
+              }
+            }
+            res.setHeader(k, v);
           }
-          res.setHeader(k, v);
-        }
 
-        if (sanitizedSetCookies.length > 0) {
-          res.setHeader("Set-Cookie", sanitizedSetCookies);
-        }
-        applyPreviewSecurityHeaders(res, {
-          preserveScopedSetCookie: sanitizedSetCookies.length > 0,
-        });
+          if (sanitizedSetCookies.length > 0) {
+            res.setHeader("Set-Cookie", sanitizedSetCookies);
+          }
+          applyPreviewSecurityHeaders(res, {
+            preserveScopedSetCookie: sanitizedSetCookies.length > 0,
+          });
 
-        if (isHtml && method !== "HEAD") {
-          const chunks: Buffer[] = [];
-          let total = 0;
-          upstreamRes.on("data", (chunk: Buffer) => {
-            total += chunk.length;
-            if (total <= 5 * 1024 * 1024) {
-              chunks.push(chunk);
-            }
-          });
-          upstreamRes.on("end", () => {
-            const html = Buffer.concat(chunks).toString("utf8");
-            const bridged = injectPreviewConsoleBridge(html);
-            const buf = Buffer.from(bridged, "utf8");
-            res.setHeader("Content-Type", contentType || "text/html; charset=utf-8");
-            res.setHeader("Content-Length", String(buf.byteLength));
-            res.statusCode = statusCode;
-            res.end(buf);
-            resolve();
-          });
-          upstreamRes.on("error", () => {
-            if (!res.headersSent) {
-              res.statusCode = 502;
-              applyPreviewSecurityHeaders(res);
-              res.setHeader("Content-Type", "text/html; charset=utf-8");
-            }
-            res.end("Bad Gateway from local preview dev server.");
-            resolve();
-          });
+          if (shouldRewriteText) {
+            const chunks: Buffer[] = [];
+            let total = 0;
+            upstreamRes.on("data", (chunk: Buffer) => {
+              total += chunk.length;
+              if (total <= 5 * 1024 * 1024) {
+                chunks.push(chunk);
+              }
+            });
+            upstreamRes.on("end", () => {
+              const rawText = Buffer.concat(chunks).toString("utf8");
+              let transformed = rawText;
+              if (isHtml) {
+                transformed = injectPreviewConsoleBridge(
+                  rewriteRootRelativePreviewUrlsInHtml(rawText, baseTokenPrefix),
+                );
+              } else if (isJs) {
+                transformed = rewriteRootRelativePreviewUrlsInJs(rawText, baseTokenPrefix);
+              } else if (isCss) {
+                transformed = rewriteRootRelativePreviewUrlsInCss(rawText, baseTokenPrefix);
+              }
+              const buf = Buffer.from(transformed, "utf8");
+              res.setHeader(
+                "Content-Type",
+                contentType ||
+                  (isHtml
+                    ? "text/html; charset=utf-8"
+                    : isJs
+                      ? "application/javascript; charset=utf-8"
+                      : "text/css; charset=utf-8"),
+              );
+              res.setHeader("Content-Length", String(buf.byteLength));
+              res.statusCode = statusCode;
+              res.end(buf);
+              resolve("done");
+            });
+            upstreamRes.on("error", () => {
+              if (!res.headersSent) {
+                res.statusCode = 502;
+                applyPreviewSecurityHeaders(res);
+                res.setHeader("Content-Type", "text/html; charset=utf-8");
+              }
+              res.end("Bad Gateway from local preview dev server.");
+              resolve("done");
+            });
+            return;
+          }
+
+          const rawLen = upstreamRes.headers["content-length"];
+          if (rawLen) res.setHeader("Content-Length", rawLen);
+          res.statusCode = statusCode;
+          if (method === "HEAD") {
+            upstreamRes.resume();
+            res.end();
+            resolve("done");
+            return;
+          }
+          upstreamRes.pipe(res);
+          upstreamRes.on("end", () => resolve("done"));
+          upstreamRes.on("error", () => resolve("done"));
+        },
+      );
+
+      upstreamReq.on("timeout", () => {
+        upstreamReq.destroy(new Error("Dev server proxy timeout"));
+      });
+
+      upstreamReq.on("error", (err: NodeJS.ErrnoException) => {
+        if (
+          err?.code === "ECONNREFUSED" &&
+          attempt + 1 < maxAttempts &&
+          !res.headersSent
+        ) {
+          resolve("retry_connrefused");
           return;
         }
-
-        const rawLen = upstreamRes.headers["content-length"];
-        if (rawLen) res.setHeader("Content-Length", rawLen);
-        res.statusCode = statusCode;
-        if (method === "HEAD") {
-          upstreamRes.resume();
-          res.end();
-          resolve();
-          return;
+        if (!res.headersSent) {
+          res.statusCode = 502;
+          applyPreviewSecurityHeaders(res);
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.end(
+            injectPreviewConsoleBridge(
+              `<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;padding:24px;"><h2>Dev server unreachable</h2><p>Waiting for local dev server on 127.0.0.1:${port}…</p></body></html>`,
+            ),
+          );
         }
-        upstreamRes.pipe(res);
-        upstreamRes.on("end", resolve);
-        upstreamRes.on("error", () => resolve());
-      },
-    );
+        resolve("done");
+      });
 
-    upstreamReq.on("timeout", () => {
-      upstreamReq.destroy(new Error("Dev server proxy timeout"));
-    });
-
-    upstreamReq.on("error", () => {
-      if (!res.headersSent) {
-        res.statusCode = 502;
-        applyPreviewSecurityHeaders(res);
-        res.setHeader("Content-Type", "text/html; charset=utf-8");
-        res.end(
-          injectPreviewConsoleBridge(
-            `<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;padding:24px;"><h2>Dev server unreachable</h2><p>Waiting for local dev server on 127.0.0.1:${port}…</p></body></html>`,
-          ),
-        );
-      }
-      resolve();
-    });
-
-    if (hasBody) {
-      if (parsedFallbackBody) {
-        upstreamReq.end(parsedFallbackBody);
-      } else if (!req.readableEnded) {
-        const onAborted = () => upstreamReq.destroy();
-        req.once("aborted", onAborted);
-        upstreamReq.once("close", () => req.removeListener("aborted", onAborted));
-        req.pipe(upstreamReq);
+      if (hasBody) {
+        if (parsedFallbackBody) {
+          upstreamReq.end(parsedFallbackBody);
+        } else if (!req.readableEnded) {
+          const onAborted = () => upstreamReq.destroy();
+          req.once("aborted", onAborted);
+          upstreamReq.once("close", () => req.removeListener("aborted", onAborted));
+          req.pipe(upstreamReq);
+        } else {
+          upstreamReq.end();
+        }
       } else {
         upstreamReq.end();
       }
-    } else {
-      upstreamReq.end();
+    });
+
+    if (outcome === "done") {
+      return;
     }
-  });
+    await new Promise((r) => setTimeout(r, 150));
+  }
 }
 
 /**
@@ -1098,6 +1225,7 @@ export async function serveErenPreviewRequest(input: {
       port: runningProc.port,
       subpathWithQuery: `${pathnamePart.startsWith("/") ? pathnamePart : `/${pathnamePart}`}${cleanedQuery}`,
       baseTokenPrefix,
+      processStartedAt: runningProc.startedAt,
     });
     return;
   }
@@ -1540,9 +1668,11 @@ export interface ErenPreviewFileNode {
 
 export interface ErenPreviewProjectInfo {
   projectId: string;
+  hasEntryFile: boolean;
   entryFiles: string[];
   defaultEntryPath: string;
   hasDevScript: boolean;
+  hasStartScript: boolean;
   devScriptName: "dev" | "start" | null;
   devScriptCommand: string | null;
   terminalMode: "shell" | "checks";
@@ -1550,6 +1680,7 @@ export interface ErenPreviewProjectInfo {
     running: boolean;
     name?: string;
     port?: number;
+    startedAt?: number;
     logs: string[];
   };
   processes?: Array<{
@@ -1676,6 +1807,7 @@ export async function getErenPreviewProjectInfo(
   ];
 
   let hasDevScript = false;
+  let hasStartScript = false;
   let devScriptName: "dev" | "start" | null = null;
   let devScriptCommand: string | null = null;
 
@@ -1688,14 +1820,15 @@ export async function getErenPreviewProjectInfo(
       };
       const devCmd = pkg?.scripts?.dev;
       const startCmd = pkg?.scripts?.start;
+      hasStartScript = typeof startCmd === "string" && startCmd.trim().length > 0;
       if (typeof devCmd === "string" && devCmd.trim()) {
         hasDevScript = true;
         devScriptName = "dev";
         devScriptCommand = devCmd.trim();
-      } else if (typeof startCmd === "string" && startCmd.trim()) {
+      } else if (hasStartScript) {
         hasDevScript = true;
         devScriptName = "start";
-        devScriptCommand = startCmd.trim();
+        devScriptCommand = startCmd!.trim();
       }
     } catch {
       // ignore invalid package.json
@@ -1710,6 +1843,7 @@ export async function getErenPreviewProjectInfo(
           running: true,
           name: runningProc.name,
           port: runningProc.port,
+          startedAt: runningProc.startedAt,
           logs: runningProc.logs.slice(-200),
         }
       : {
@@ -1719,9 +1853,11 @@ export async function getErenPreviewProjectInfo(
 
   return {
     projectId,
+    hasEntryFile: entryFiles.length > 0,
     entryFiles,
     defaultEntryPath: entryFiles[0] ?? "",
     hasDevScript,
+    hasStartScript,
     devScriptName,
     devScriptCommand,
     terminalMode: isShellTerminalMode() ? "shell" : "checks",

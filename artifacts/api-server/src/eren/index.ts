@@ -6,11 +6,14 @@ export * from "./eren-undo";
 export * from "./eren-terminal";
 export * from "./eren-preview";
 export * from "./eren-browser";
+export * from "./eren-visual-qa";
+export * from "./eren-functional-qa";
 export * from "./eren-web";
 export * from "./eren-titans";
 export * from "./eren-tools-7b";
 export * from "./eren-tools";
 export * from "./eren-gemini-client";
+export * from "./model-router";
 export * from "./eren-service";
 export * from "./eren-benchmark";
 export {
@@ -21,4 +24,17 @@ export {
   persistDurableUndoManifest,
   restoreWorkspaceFromDurableStoreIfNeeded,
 } from "../workspace/durable-workspace-store";
+export {
+  JAILED_EREN_HOME,
+  JAILED_WORKSPACE_ROOT,
+  SandboxUnavailableError,
+  assertOsSandboxAvailable,
+  resetOsSandboxCapabilityCache,
+  verifyOsSandboxCapabilities,
+} from "../lib/sandbox/os-jail";
+export * from "./browser";
+export * from "./workflows";
 export { default as erenRouter } from "../routes/eren";
+export { default as cloudBrowserRouter } from "../routes/cloud-browser";
+export { default as visualFoundryRouter } from "../routes/visual-foundry";
+export * from "../visual-foundry";
