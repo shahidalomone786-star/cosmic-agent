@@ -12,6 +12,7 @@ import {
   startEphemeralErenPreviewServer,
   type ErenBrowserInteractWorkerResult,
 } from "./eren-browser";
+import { getRunningProcessForProject } from "./eren-terminal";
 import {
   findSemanticReferences,
   getWarmTypeScriptDiagnostics,
@@ -232,11 +233,13 @@ export const EREN_7B_FUNCTION_DECLARATIONS = [
   },
   {
     name: "preview_interact",
-    description: "Drive local preview UI in headless browser (max 15 steps: click, type, press, wait_for, assert_text, set_viewport, screenshot).",
+    description:
+      "Drive live app or preview UI in headless Chromium (max 15 steps: navigate, click, type, fill, select, submit, press, scroll, wait_for, assert_text, assert_url, assert_visible, assert_dom_changed, set_viewport, screenshot) using CSS or semantic/role/label/testId targets.",
     parameters: {
       type: "OBJECT",
       properties: {
-        path: { type: "STRING", description: "Entry HTML path (default index.html)." },
+        path: { type: "STRING", description: "Entry HTML path or URL route path (default index.html or / on running dev server)." },
+        viewport: { type: "STRING", enum: ["mobile", "tablet", "desktop"], description: "Initial viewport preset." },
         steps: {
           type: "ARRAY",
           description: "Ordered browser steps (max 15).",
@@ -245,13 +248,39 @@ export const EREN_7B_FUNCTION_DECLARATIONS = [
             properties: {
               action: {
                 type: "STRING",
-                enum: ["click", "type", "press", "wait_for", "assert_text", "set_viewport", "screenshot"],
+                enum: [
+                  "navigate",
+                  "goto",
+                  "click",
+                  "type",
+                  "fill",
+                  "select",
+                  "submit",
+                  "press",
+                  "scroll",
+                  "wait_for",
+                  "assert_text",
+                  "assert_url",
+                  "assert_visible",
+                  "assert_dom_changed",
+                  "set_viewport",
+                  "screenshot",
+                ],
                 description: "Step action.",
               },
-              selector: { type: "STRING", description: "CSS selector." },
-              text: { type: "STRING", description: "Text to type/assert." },
+              selector: { type: "STRING", description: "CSS selector fallback." },
+              role: { type: "STRING", description: "Accessible ARIA role (button, link, textbox, etc.)." },
+              name: { type: "STRING", description: "Accessible name paired with role." },
+              label: { type: "STRING", description: "Form control label text." },
+              testId: { type: "STRING", description: "data-testid attribute value." },
+              placeholder: { type: "STRING", description: "Input placeholder text." },
+              semantic: { type: "STRING", description: "Semantic button/link/label/placeholder fallback." },
+              text: { type: "STRING", description: "Text to type/select/assert." },
+              value: { type: "STRING", description: "Form input or select value." },
+              url: { type: "STRING", description: "URL or path for navigate/wait_for/assert_url." },
               key: { type: "STRING", description: "Key for press." },
               ms: { type: "INTEGER", description: "Wait duration ms." },
+              wait_state: { type: "STRING", description: "wait_for mode: visible, hidden, networkidle, url, loading_done." },
               preset: {
                 type: "STRING",
                 enum: ["mobile", "tablet", "desktop"],
@@ -1390,11 +1419,20 @@ export async function executePreviewInteract(input: {
   }
 
   const allowedActions = new Set([
+    "navigate",
+    "goto",
     "click",
     "type",
+    "fill",
+    "select",
+    "submit",
     "press",
+    "scroll",
     "wait_for",
     "assert_text",
+    "assert_url",
+    "assert_visible",
+    "assert_dom_changed",
     "set_viewport",
     "screenshot",
   ]);
@@ -1412,37 +1450,61 @@ export async function executePreviewInteract(input: {
     steps.push({ ...rec, action });
   }
 
-  const safeRel =
-    typeof input.args.path === "string" && input.args.path.trim()
-      ? input.helpers.assertErenSafePath(input.args.path)
-      : "index.html";
+  const rawPathInput = typeof input.args.path === "string" ? input.args.path.trim() : "";
+  const runningProc = getRunningProcessForProject(
+    input.session.projectId,
+    input.session.workspaceOwnerId,
+  );
 
-  const standardDir = workspacePath(input.session.workspaceOwnerId, input.session.projectId);
-  const testDir = path.join(tmpdir(), "eren-test-workspaces", input.session.workspaceOwnerId, input.session.projectId);
-  const rootDir = existsSync(standardDir)
-    ? standardDir
-    : existsSync(testDir)
-      ? testDir
-      : await ensureWorkspace(input.session.workspaceOwnerId, input.session.projectId);
+  let targetUrl = "";
+  let targetOrigin = "";
+  let previewServerUsed = true;
+  let safeRel = "index.html";
+  let closePreviewServer: (() => Promise<void>) | undefined;
 
-  const absEntry = path.join(rootDir, safeRel);
-  if (!existsSync(absEntry)) {
-    return {
-      ok: false,
-      available: true,
-      entryPath: safeRel,
-      previewServerUsed: true,
-      error: `Entry file '${safeRel}' not found in project workspace.`,
-    };
+  if (runningProc && runningProc.running && runningProc.port > 0) {
+    const routeSuffix = rawPathInput
+      ? rawPathInput.startsWith("/")
+        ? rawPathInput
+        : `/${rawPathInput.replace(/^index\.html?$/i, "")}`
+      : "/";
+    targetOrigin = `http://127.0.0.1:${runningProc.port}`;
+    targetUrl = `${targetOrigin}${routeSuffix}`;
+    safeRel = routeSuffix;
+    previewServerUsed = false;
+  } else {
+    safeRel = rawPathInput ? input.helpers.assertErenSafePath(rawPathInput) : "index.html";
+
+    const standardDir = workspacePath(input.session.workspaceOwnerId, input.session.projectId);
+    const testDir = path.join(tmpdir(), "eren-test-workspaces", input.session.workspaceOwnerId, input.session.projectId);
+    const rootDir = existsSync(standardDir)
+      ? standardDir
+      : existsSync(testDir)
+        ? testDir
+        : await ensureWorkspace(input.session.workspaceOwnerId, input.session.projectId);
+
+    const absEntry = path.join(rootDir, safeRel);
+    if (!existsSync(absEntry)) {
+      return {
+        ok: false,
+        available: true,
+        entryPath: safeRel,
+        previewServerUsed: true,
+        error: `Entry file '${safeRel}' not found in project workspace.`,
+      };
+    }
+    await assertWorkspacePath(rootDir, safeRel, false);
+
+    const previewSrv = await startEphemeralErenPreviewServer({
+      ownerId: input.session.workspaceOwnerId,
+      projectId: input.session.projectId,
+      rootDir,
+      entryRelPath: safeRel,
+    });
+    targetUrl = previewSrv.url;
+    targetOrigin = previewSrv.origin;
+    closePreviewServer = previewSrv.close;
   }
-  await assertWorkspacePath(rootDir, safeRel, false);
-
-  const previewSrv = await startEphemeralErenPreviewServer({
-    ownerId: input.session.workspaceOwnerId,
-    projectId: input.session.projectId,
-    rootDir,
-    entryRelPath: safeRel,
-  });
 
   const timeoutMs =
     typeof input.args.timeout_ms === "number" && Number.isFinite(input.args.timeout_ms)
@@ -1452,15 +1514,15 @@ export async function executePreviewInteract(input: {
   try {
     if (input.config?.previewInteractRunner) {
       const customOut = await input.config.previewInteractRunner({
-        url: previewSrv.url,
+        url: targetUrl,
         steps,
         timeoutMs,
         signal: input.signal,
       });
       return {
         entryPath: safeRel,
-        previewServerUsed: true,
-        origin: previewSrv.origin,
+        previewServerUsed,
+        origin: targetOrigin,
         stepCount: steps.length,
         ...customOut,
       };
@@ -1476,7 +1538,7 @@ export async function executePreviewInteract(input: {
     const workerOut = await runErenBrowserWorker<ErenBrowserInteractWorkerResult>(
       {
         mode: "interact",
-        url: previewSrv.url,
+        url: targetUrl,
         timeoutMs,
         initialViewport,
         steps,
@@ -1502,8 +1564,8 @@ export async function executePreviewInteract(input: {
         available: false,
         skipped: true,
         entryPath: safeRel,
-        previewServerUsed: true,
-        origin: previewSrv.origin,
+        previewServerUsed,
+        origin: targetOrigin,
         stepCount: steps.length,
         consoleErrors: [],
         consoleErrorCount: 0,
@@ -1511,6 +1573,7 @@ export async function executePreviewInteract(input: {
         pageErrorCount: 0,
         failedRequests: [],
         failedRequestCount: 0,
+        networkEvents: [],
         reason:
           workerOut.resolution.reason ||
           "NOT VERIFIED: Headless browser / Playwright is not available in this container environment.",
@@ -1523,8 +1586,8 @@ export async function executePreviewInteract(input: {
         available: true,
         timedOut: workerOut.timedOut,
         entryPath: safeRel,
-        previewServerUsed: true,
-        origin: previewSrv.origin,
+        previewServerUsed,
+        origin: targetOrigin,
         stepCount: steps.length,
         consoleErrors: [],
         consoleErrorCount: 0,
@@ -1532,6 +1595,7 @@ export async function executePreviewInteract(input: {
         pageErrorCount: 0,
         failedRequests: [],
         failedRequestCount: 0,
+        networkEvents: [],
         executablePath: workerOut.resolution.executablePath,
         durationMs: workerOut.durationMs,
         error:
@@ -1558,13 +1622,14 @@ export async function executePreviewInteract(input: {
     const consoleErrors = Array.isArray(parsed.consoleErrors) ? parsed.consoleErrors : [];
     const pageErrors = Array.isArray(parsed.pageErrors) ? parsed.pageErrors : [];
     const failedRequests = Array.isArray(parsed.failedRequests) ? parsed.failedRequests : [];
+    const networkEvents = Array.isArray(parsed.networkEvents) ? parsed.networkEvents : [];
 
     return {
       ok: Boolean(parsed.ok),
       available: true,
       entryPath: safeRel,
-      previewServerUsed: true,
-      origin: previewSrv.origin,
+      previewServerUsed,
+      origin: targetOrigin,
       stepCount: steps.length,
       stepResults: Array.isArray(parsed.stepResults) ? parsed.stepResults : [],
       consoleErrors,
@@ -1573,8 +1638,11 @@ export async function executePreviewInteract(input: {
       pageErrorCount: pageErrors.length,
       failedRequests,
       failedRequestCount: failedRequests.length,
+      networkEvents,
       screenshots: screenshotsMeta,
       bodyTextSnapshot: parsed.bodyTextSnapshot,
+      finalUrl: parsed.finalUrl,
+      domChanged: Boolean(parsed.domChanged),
       horizontalOverflow: Boolean(parsed.horizontalOverflow),
       executablePath: workerOut.resolution.executablePath,
       durationMs: workerOut.durationMs,
@@ -1582,6 +1650,8 @@ export async function executePreviewInteract(input: {
       ...(mediaAttachments.length > 0 ? { _mediaAttachments: mediaAttachments } : {}),
     };
   } finally {
-    await previewSrv.close();
+    if (closePreviewServer) {
+      await closePreviewServer().catch(() => undefined);
+    }
   }
 }

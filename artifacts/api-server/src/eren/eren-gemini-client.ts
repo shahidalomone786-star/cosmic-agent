@@ -78,6 +78,14 @@ export interface PreparedErenModelRequest {
   escalation?: ErenModelTransition;
 }
 
+export function isGemmaModel(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower.includes("gemma")) return true;
+  const spec = getFreeCodingModel(modelId);
+  return spec?.family === "gemma-4";
+}
+
 export function compactContentsForTpmLimit(contents: GeminiContent[]): GeminiContent[] {
   const cloned = structuredClone(contents);
   const preserveFromIdx = Math.max(0, cloned.length - 1);
@@ -130,6 +138,8 @@ export function prepareErenModelRequest(input: {
   tools: Array<{ functionDeclarations: unknown[] }>;
   contents: GeminiContent[];
   thinkingOptions?: GeminiThinkingOptions;
+  responseMimeType?: string;
+  temperature?: number;
 }): PreparedErenModelRequest {
   const spec = getFreeCodingModel(input.model);
   const requestedModel = spec?.id ?? input.model;
@@ -174,9 +184,20 @@ export function prepareErenModelRequest(input: {
 
   const effectiveSpec = getFreeCodingModel(effectiveModel);
   const apiModelId = effectiveSpec?.apiModelId ?? effectiveModel;
+  const rawGenConfig: Record<string, unknown> | undefined =
+    input.responseMimeType || typeof input.temperature === "number"
+      ? {
+          ...(input.responseMimeType && !isGemmaModel(effectiveModel)
+            ? { responseMimeType: input.responseMimeType }
+            : {}),
+          ...(typeof input.temperature === "number"
+            ? { temperature: input.temperature }
+            : {}),
+        }
+      : undefined;
   const generationConfig = sanitizeGenerationConfigForModel(
     effectiveModel,
-    undefined,
+    rawGenConfig,
     input.thinkingOptions,
   );
 
@@ -234,12 +255,15 @@ export class ErenGeminiClient implements ErenModelClient {
     contents: GeminiContent[];
     deadlineAt: number;
     ownerId?: string;
+    userId?: string;
     signal?: AbortSignal;
     thinkingOptions?: GeminiThinkingOptions;
+    responseMimeType?: string;
+    temperature?: number;
     onNarrationChunk?: (chunk: string) => void;
   }): Promise<ErenModelTurnResponse> {
     const keyManager = await resolveActiveKeyManager(
-      input.ownerId,
+      input.ownerId ?? input.userId,
       this.customKeyManager,
     );
     const configured = keyManager.getStatus().configured;
@@ -259,6 +283,8 @@ export class ErenGeminiClient implements ErenModelClient {
       tools: input.tools,
       contents: input.contents,
       thinkingOptions: input.thinkingOptions,
+      responseMimeType: input.responseMimeType,
+      temperature: input.temperature,
     });
 
     const candidateModels = [
@@ -274,9 +300,20 @@ export class ErenGeminiClient implements ErenModelClient {
       const candidateModelId = candidateModels[modelIdx]!;
       const candidateSpec = getFreeCodingModel(candidateModelId);
       const apiModelId = candidateSpec?.apiModelId ?? candidateModelId;
+      const rawGenConfig: Record<string, unknown> | undefined =
+        input.responseMimeType || typeof input.temperature === "number"
+          ? {
+              ...(input.responseMimeType && !isGemmaModel(candidateModelId)
+                ? { responseMimeType: input.responseMimeType }
+                : {}),
+              ...(typeof input.temperature === "number"
+                ? { temperature: input.temperature }
+                : {}),
+            }
+          : undefined;
       const generationConfig = sanitizeGenerationConfigForModel(
         candidateModelId,
-        undefined,
+        rawGenConfig,
         input.thinkingOptions,
       );
 

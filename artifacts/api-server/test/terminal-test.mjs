@@ -42,7 +42,7 @@ async function withTerminalMode(mode, fn) {
   }
 }
 
-test('REAL checks mode (default): omits shell tools from declarations and refuses run_command', async () => {
+test('REAL default terminal mode is shell (with safety guards), while explicit checks mode omits shell tools and refuses run_command', async () => {
   const ownerId = `term-chk-${randomUUID().slice(0, 8)}`;
   const projectId = `term-chk-proj-${randomUUID().slice(0, 6)}`;
   const rootDir = await ensureWorkspace(ownerId, projectId);
@@ -50,6 +50,18 @@ test('REAL checks mode (default): omits shell tools from declarations and refuse
 
   try {
     await withTerminalMode(undefined, async () => {
+      assert.equal(getTerminalMode(), 'shell');
+      assert.equal(isShellTerminalMode(), true);
+
+      const defaultNames = getErenFunctionDeclarations().map((d) => d.name);
+      assert.ok(defaultNames.includes('run_check'));
+      assert.ok(defaultNames.includes('run_command'));
+      assert.ok(defaultNames.includes('start_process'));
+      assert.ok(defaultNames.includes('read_process_logs'));
+      assert.ok(defaultNames.includes('stop_process'));
+    });
+
+    await withTerminalMode('checks', async () => {
       assert.equal(getTerminalMode(), 'checks');
       assert.equal(isShellTerminalMode(), false);
 
@@ -104,9 +116,11 @@ test('FIXTURE provider + REAL shell execution: scrubbed env (only PATH/HOME/LANG
       assert.equal(getTerminalMode(), 'shell');
       assert.equal(isShellTerminalMode(), true);
       const sysPrompt = getErenSystemPrompt();
+      assert.match(sysPrompt, /TERMINAL EXECUTION MODE/);
+      assert.match(sysPrompt, /Execution mode: shell/);
       assert.match(sysPrompt, /run_command/);
       assert.match(sysPrompt, /start_process/);
-      assert.match(sysPrompt, /never use the terminal to read other projects/i);
+      assert.match(sysPrompt, /never use shell commands to .*inspect unrelated projects/i);
 
       const seenRequests = [];
       let step = 0;
@@ -266,8 +280,8 @@ test('FIXTURE provider + REAL shell execution: timeout kills whole process tree 
                       id: 'kill-call',
                       name: 'run_command',
                       args: {
-                        timeout_ms: 300,
-                        command: 'node -e "const {spawn}=require(\'child_process\'); const c=spawn(process.execPath,[\'-e\',\'setInterval(()=>{},1000)\']); console.log(\'GC:\'+c.pid); setInterval(()=>{},1000);"',
+                        timeout_ms: 1200,
+                        command: 'node -e "const {spawn}=require(\'child_process\'); const c=spawn(process.execPath,[\'-e\',\'const fs=require(\\\"fs\\\"); setInterval(()=>{fs.appendFileSync(\\\"/workspace/gc-ticks.log\\\",\\\"x\\n\\\");},40);\']); console.log(\'GC:\'+c.pid); setInterval(()=>{},1000);"',
                       },
                     },
                   },
@@ -298,20 +312,24 @@ test('FIXTURE provider + REAL shell execution: timeout kills whole process tree 
       assert.equal(completed.output.timedOut, true);
       assert.equal(completed.output.ok, false);
       assert.equal(completed.output.exitCode, 124);
+      assert.equal(completed.output.sandboxed, true);
 
       const gcMatch = completed.output.stdout.match(/GC:(\d+)/);
       assert.ok(gcMatch, 'Expected grandchild pid to be logged');
-      const gcPid = Number.parseInt(gcMatch[1], 10);
 
-      // Wait briefly for SIGTERM -> SIGKILL if needed
-      await new Promise((r) => setTimeout(r, 700));
-      let alive = true;
-      try {
-        process.kill(gcPid, 0);
-      } catch {
-        alive = false;
-      }
-      assert.equal(alive, false, `Grandchild PID ${gcPid} must be killed with the process tree`);
+      // Wait briefly for SIGTERM -> SIGKILL + PID namespace teardown, then verify grandchild stopped ticking
+      await new Promise((r) => setTimeout(r, 600));
+      const { existsSync, readFileSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      const tickFile = join(rootDir, 'gc-ticks.log');
+      const countAfterKill = existsSync(tickFile) ? readFileSync(tickFile, 'utf8').length : 0;
+      await new Promise((r) => setTimeout(r, 250));
+      const countLater = existsSync(tickFile) ? readFileSync(tickFile, 'utf8').length : 0;
+      assert.equal(
+        countLater,
+        countAfterKill,
+        `Grandchild must be killed with the PID namespace (ticks grew from ${countAfterKill} to ${countLater})`,
+      );
     });
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
@@ -352,9 +370,16 @@ test('REAL shell process lifecycle: start_process picks free PORT, read_process_
         /max 3 running processes per project/i,
       );
 
-      // Wait briefly for server stdout to flush into logs
-      await new Promise((r) => setTimeout(r, 300));
-      const logsRes = readProcessLogs({ userId: ownerId, projectId, name: 'dev', tail: 20 });
+      // Poll briefly for jailed server stdout to flush into logs
+      let logsRes;
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        logsRes = readProcessLogs({ userId: ownerId, projectId, name: 'dev', tail: 20 });
+        if (logsRes?.logs?.some((line) => line.includes(`PORT_BOUND:${started.port}`))) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
       assert.ok(logsRes);
       assert.ok(logsRes.logs.some((line) => line.includes(`PORT_BOUND:${started.port}`)));
 

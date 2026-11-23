@@ -124,10 +124,14 @@ const isErenPreviewProxyPath = (reqPath: string): boolean => {
 };
 const isRawProxyPath = (reqPath: string): boolean =>
   isWorkbenchProxyPath(reqPath) || isErenPreviewProxyPath(reqPath);
+const isMobileAutonomyUploadPath = (reqPath: string): boolean =>
+  /^\/api\/mobile-autonomy\/tasks\/[^/]+\/(?:handoff\/resume|artifacts)$/.test(
+    reqPath,
+  );
 
 app.use(cookieParser());
 app.use((req, res, next) => {
-  if (isRawProxyPath(req.path)) {
+  if (isRawProxyPath(req.path) || isMobileAutonomyUploadPath(req.path)) {
     next();
     return;
   }

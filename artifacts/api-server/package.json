@@ -37,6 +37,7 @@
     "test:phase14-reliability-e2e": "node scripts/phase14-reliability-e2e.mjs",
     "test:phase14-load": "node scripts/phase14-load-check.mjs",
     "test:secrets-project-isolation": "node scripts/secrets-project-isolation-regression.mjs",
+    "test:mobile-autonomy": "rm -f test-dist/mobile-autonomy.mjs test-dist/mobile-autonomy-routes.mjs test-dist/local-workspace.mjs test-dist/eren.mjs && npx esbuild src/mobile-autonomy/index.ts --bundle --platform=node --format=esm --external:pino --external:pino-pretty --external:pg --external:pg-native --external:express --external:playwright-core --outfile=test-dist/mobile-autonomy.mjs && npx esbuild src/routes/mobile-autonomy.ts --bundle --platform=node --format=esm --external:pino --external:pino-pretty --external:pg --external:pg-native --external:express --external:playwright-core --external:cookie-parser --external:bcryptjs --outfile=test-dist/mobile-autonomy-routes.mjs && npx esbuild src/workspace/local-workspace.ts --bundle --platform=node --format=esm --outfile=test-dist/local-workspace.mjs && npx esbuild src/eren/index.ts --bundle --platform=node --format=esm --external:pino --external:pino-pretty --external:pg --external:pg-native --external:express --external:playwright-core --outfile=test-dist/eren.mjs && NODE_PATH=../../lib/db/node_modules node --test test/mobile-autonomy.test.mjs",
     "test:full": "node scripts/run-api-tests.mjs",
     "test": "node scripts/run-api-tests.mjs"
   },

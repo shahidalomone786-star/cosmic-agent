@@ -55,10 +55,28 @@ export function erenDbRoot(): string {
   return path.join(dataDir, "dbs");
 }
 
+export function getProjectDatabaseDir(ownerId: string, projectId: string): string {
+  const safeOwner = cleanSegment(ownerId);
+  const safeProject = cleanSegment(projectId);
+  return path.join(erenDbRoot(), `${safeOwner}__${safeProject}`);
+}
+
 export function getProjectDatabaseFilePath(ownerId: string, projectId: string): string {
   const safeOwner = cleanSegment(ownerId);
   const safeProject = cleanSegment(projectId);
-  return path.join(erenDbRoot(), `${safeOwner}__${safeProject}.db`);
+  return path.join(getProjectDatabaseDir(ownerId, projectId), `${safeOwner}__${safeProject}.db`);
+}
+
+export function getJailedProjectDatabaseDir(ownerId: string, projectId: string): string {
+  const safeOwner = cleanSegment(ownerId);
+  const safeProject = cleanSegment(projectId);
+  return `/.cosmic-data/dbs/${safeOwner}__${safeProject}`;
+}
+
+export function getJailedProjectDatabaseUrl(ownerId: string, projectId: string): string {
+  const safeOwner = cleanSegment(ownerId);
+  const safeProject = cleanSegment(projectId);
+  return `file:${getJailedProjectDatabaseDir(ownerId, projectId)}/${safeOwner}__${safeProject}.db`;
 }
 
 export function formatSqliteDatabaseUrl(dbPath: string): string {
@@ -595,11 +613,13 @@ export async function destroyProjectDatabaseAndEnv(
   projectId: string,
 ): Promise<void> {
   closeProjectDatabase(ownerId, projectId);
+  const dbDir = getProjectDatabaseDir(ownerId, projectId);
   const dbPath = getProjectDatabaseFilePath(ownerId, projectId);
   await Promise.all([
     fs.rm(dbPath, { force: true }).catch(() => undefined),
     fs.rm(`${dbPath}-wal`, { force: true }).catch(() => undefined),
     fs.rm(`${dbPath}-shm`, { force: true }).catch(() => undefined),
+    fs.rm(dbDir, { recursive: true, force: true }).catch(() => undefined),
     clearProjectEnv(ownerId, projectId),
   ]);
 }

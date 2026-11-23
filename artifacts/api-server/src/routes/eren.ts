@@ -398,6 +398,8 @@ router.get("/eren/sessions/:sessionId", async (req, res) => {
       events: session.events,
       narrationLog: session.narrationLog,
       changedFiles: session.changedFiles,
+      visualQaRuns: session.visualQaRuns ?? [],
+      functionalQaRuns: session.functionalQaRuns ?? [],
       usage: session.usage,
     }),
   );
@@ -438,6 +440,8 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
       narrationLog: session.narrationLog,
       summary: session.summary,
       changedFiles: session.changedFiles,
+      visualQaRuns: session.visualQaRuns ?? [],
+      functionalQaRuns: session.functionalQaRuns ?? [],
       trace: session.events,
       events: session.events,
       error: session.error,

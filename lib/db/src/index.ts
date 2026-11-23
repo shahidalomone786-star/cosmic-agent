@@ -220,14 +220,24 @@ function evalWhere(
       if (op === "is_not_null") return left !== null && left !== undefined;
       if (params.length >= 1) {
         const right = params[0];
-        if (op === "=") return left === right;
-        if (op === "!=") return left !== right;
-        if (op === "<") return left < right;
-        if (op === "<=") return left <= right;
-        if (op === ">") return left > right;
-        if (op === ">=") return left >= right;
+        const toComparable = (val: unknown, peer: unknown): unknown => {
+          if (val instanceof Date) return val.getTime();
+          if (peer instanceof Date && typeof val === "string") {
+            const ms = Date.parse(val);
+            if (Number.isFinite(ms)) return ms;
+          }
+          return val;
+        };
+        const normLeft = toComparable(left, right);
+        const normRight = toComparable(right, left);
+        if (op === "=") return normLeft === normRight;
+        if (op === "!=") return normLeft !== normRight;
+        if (op === "<") return normLeft !== null && normLeft !== undefined && (normLeft as any) < (normRight as any);
+        if (op === "<=") return normLeft !== null && normLeft !== undefined && (normLeft as any) <= (normRight as any);
+        if (op === ">") return normLeft !== null && normLeft !== undefined && (normLeft as any) > (normRight as any);
+        if (op === ">=") return normLeft !== null && normLeft !== undefined && (normLeft as any) >= (normRight as any);
         if (op === "in") {
-          const arr = Array.isArray(right) ? right : params;
+          const arr = Array.isArray(right) ? right : params.flat();
           return arr.includes(left);
         }
       }
@@ -566,7 +576,58 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 item.keyId &&
                 item.day &&
                 r.keyId === item.keyId &&
-                r.day === item.day),
+                r.day === item.day) ||
+              (tableName === "visual_asset_metadata" && item.assetId && r.assetId === item.assetId) ||
+              (tableName === "visual_license_records" && item.assetId && r.assetId === item.assetId) ||
+              (tableName === "visual_user_favorites" &&
+                item.userId &&
+                item.assetId &&
+                r.userId === item.userId &&
+                r.assetId === item.assetId) ||
+              (tableName === "visual_collection_items" &&
+                item.collectionId &&
+                item.assetId &&
+                r.collectionId === item.collectionId &&
+                r.assetId === item.assetId) ||
+              (tableName === "visual_project_design_briefs" &&
+                item.userId &&
+                item.projectId &&
+                r.userId === item.userId &&
+                r.projectId === item.projectId) ||
+              (tableName === "visual_install_plans" && item.planId && r.planId === item.planId) ||
+              (tableName === "mobile_autonomy_tasks" &&
+                item.userId &&
+                item.idempotencyKey &&
+                r.userId === item.userId &&
+                r.idempotencyKey === item.idempotencyKey) ||
+              (tableName === "mobile_autonomy_checkpoints" &&
+                item.taskId &&
+                item.sequence !== undefined &&
+                r.taskId === item.taskId &&
+                r.sequence === item.sequence) ||
+              (tableName === "mobile_autonomy_events" &&
+                item.taskId &&
+                item.sequence !== undefined &&
+                r.taskId === item.taskId &&
+                r.sequence === item.sequence) ||
+              (tableName === "mobile_autonomy_integrations" &&
+                item.userId &&
+                item.provider &&
+                r.userId === item.userId &&
+                r.provider === item.provider) ||
+              (tableName === "mobile_autonomy_journal_steps" &&
+                item.taskId &&
+                item.idempotencyKey &&
+                r.taskId === item.taskId &&
+                r.idempotencyKey === item.idempotencyKey) ||
+              (tableName === "eren_workflows" &&
+                item.taskId &&
+                r.taskId === item.taskId) ||
+              (tableName === "eren_workflow_steps" &&
+                item.workflowId &&
+                item.stepKey &&
+                r.workflowId === item.workflowId &&
+                r.stepKey === item.stepKey),
           );
           if (existingIdx >= 0) {
             if (conflictSet) {
@@ -682,6 +743,20 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 "user_key_settings",
                 "user_key_events",
                 "user_key_daily_usage",
+                "cloud_browser_observations",
+                "cloud_browser_tabs",
+                "cloud_browser_sessions",
+                "mobile_autonomy_model_decisions",
+                "mobile_autonomy_journal_steps",
+                "mobile_autonomy_artifacts",
+                "mobile_autonomy_events",
+                "mobile_autonomy_checkpoints",
+                "mobile_autonomy_tasks",
+                "mobile_autonomy_integrations",
+                "mobile_autonomy_web_sessions",
+                "eren_action_approvals",
+                "eren_workflow_steps",
+                "eren_workflows",
               ]) {
                 const childRows = tables.get(childTableName);
                 if (!childRows) continue;
@@ -689,6 +764,44 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                   if (childRows[j]?.ownerId === del.id || childRows[j]?.userId === del.id) {
                     childRows.splice(j, 1);
                   }
+                }
+              }
+            }
+            if (tableName === "mobile_autonomy_tasks" && del?.id) {
+              for (const childTableName of [
+                "mobile_autonomy_checkpoints",
+                "mobile_autonomy_events",
+                "mobile_autonomy_artifacts",
+                "mobile_autonomy_journal_steps",
+                "mobile_autonomy_model_decisions",
+                "eren_workflows",
+                "eren_action_approvals",
+              ]) {
+                const childRows = tables.get(childTableName);
+                if (!childRows) continue;
+                for (let j = childRows.length - 1; j >= 0; j -= 1) {
+                  if (childRows[j]?.taskId === del.id) childRows.splice(j, 1);
+                }
+              }
+            }
+            if (tableName === "eren_workflows" && del?.id) {
+              for (const childTableName of [
+                "eren_workflow_steps",
+                "eren_action_approvals",
+              ]) {
+                const childRows = tables.get(childTableName);
+                if (!childRows) continue;
+                for (let j = childRows.length - 1; j >= 0; j -= 1) {
+                  if (childRows[j]?.workflowId === del.id) childRows.splice(j, 1);
+                }
+              }
+            }
+            if (tableName === "cloud_browser_sessions" && del?.id) {
+              for (const childTableName of ["cloud_browser_tabs", "cloud_browser_observations"]) {
+                const childRows = tables.get(childTableName);
+                if (!childRows) continue;
+                for (let j = childRows.length - 1; j >= 0; j -= 1) {
+                  if (childRows[j]?.browserSessionId === del.id) childRows.splice(j, 1);
                 }
               }
             }
@@ -703,6 +816,14 @@ function createMockDb(): NodePgDatabase<typeof schema> {
               if (eventRows) {
                 for (const ev of eventRows) {
                   if (ev.keyId === del.id) ev.keyId = null;
+                }
+              }
+            }
+            if (tableName === "visual_collections" && del?.id) {
+              const colItems = tables.get("visual_collection_items");
+              if (colItems) {
+                for (let j = colItems.length - 1; j >= 0; j -= 1) {
+                  if (colItems[j]?.collectionId === del.id) colItems.splice(j, 1);
                 }
               }
             }
@@ -788,4 +909,4 @@ export function isTemporaryDbFallback(): boolean {
 export { pool, db };
 export * from "./schema/index";
 export * from "./schema/independent-agent";
-export { and, asc, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
+export { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";

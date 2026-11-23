@@ -61,6 +61,10 @@ const builds = [
   ["src/lib/redact-secrets.ts", "redact-secrets.mjs", "esm"],
   ["src/lib/logger.ts", "logger.mjs", "esm"],
   ["src/ruflo/phase13-governance.ts", "phase13-governance.mjs", "esm"],
+  ["src/mobile-autonomy/index.ts", "mobile-autonomy.mjs", "esm"],
+  ["src/routes/mobile-autonomy.ts", "mobile-autonomy-routes.mjs", "esm"],
+  ["src/eren/browser/index.ts", "cloud-browser.mjs", "esm"],
+  ["src/routes/cloud-browser.ts", "cloud-browser-routes.mjs", "esm"],
   ["../../lib/db/src/index.ts", "db.mjs", "esm"],
   ["src/app.ts", "app.mjs", "esm"],
 ];
@@ -68,12 +72,12 @@ const builds = [
 for (const [entry, output, format] of builds) {
   const esbuildArgs = [entry, "--bundle", "--platform=node", `--format=${format}`, `--outfile=test-dist/${output}`];
   if (entry.includes("independent-agent/runtime-core")) esbuildArgs.push("--packages=external");
-  if ((format === "cjs" && (entry.includes("ruflo-runtime") || entry.includes("ruflo-workflow") || entry.includes("ruflo-proposal") || entry.includes("proposal-apply") || entry.includes("local-proposal"))) || entry.includes("gemini-provider") || entry.includes("gemini-key-manager") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("gateway-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("src/eren/") || entry.includes("src/keys/") || entry.includes("src/lib/logger") || entry.includes("phase13-governance") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
+  if ((format === "cjs" && (entry.includes("ruflo-runtime") || entry.includes("ruflo-workflow") || entry.includes("ruflo-proposal") || entry.includes("proposal-apply") || entry.includes("local-proposal"))) || entry.includes("gemini-provider") || entry.includes("gemini-key-manager") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("gateway-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("src/eren/") || entry.includes("src/keys/") || entry.includes("src/lib/logger") || entry.includes("phase13-governance") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
     esbuildArgs.push("--external:pino", "--external:pino-pretty");
-    if (entry.includes("local-proposal") || entry.includes("ruflo-proposal") || entry.includes("src/eren/") || entry.includes("src/keys/") || entry.includes("gemini-provider") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("phase13-governance") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
-      esbuildArgs.push("--external:pg", "--external:pg-native", "--external:express");
+    if (entry.includes("local-proposal") || entry.includes("ruflo-proposal") || entry.includes("src/eren/") || entry.includes("src/keys/") || entry.includes("gemini-provider") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("phase13-governance") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
+      esbuildArgs.push("--external:pg", "--external:pg-native", "--external:express", "--external:cookie-parser", "--external:bcryptjs");
     }
-    if (entry.includes("src/eren/") || entry.includes("src/app.ts")) esbuildArgs.push("--external:playwright-core");
+    if (entry.includes("src/eren/") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts")) esbuildArgs.push("--external:playwright-core");
     if (entry.includes("src/app.ts")) {
       esbuildArgs.push(
         "--external:bcryptjs",

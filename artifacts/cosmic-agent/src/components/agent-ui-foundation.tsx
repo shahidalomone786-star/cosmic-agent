@@ -226,7 +226,14 @@ export function iconKindForTool(tool: string): IconKind | undefined {
   if (name === 'web_search') return 'search';
   if (name === 'ask_user') return 'time';
   if (name === 'update_project_notes') return 'plan';
-  if (name === 'preview_interact') return 'preview';
+  if (name === 'preview_interact' || name === 'cloud_browser') return 'preview';
+  if (name === 'mobile_autonomy_task') return 'plan';
+  if (name === 'get_design_dna' || name === 'get_visual_asset' || name === 'list_attached_assets') return 'read';
+  if (name === 'establish_design_dna' || name === 'plan_visual_install') return 'plan';
+  if (name === 'run_visual_qa') return 'preview';
+  if (name === 'run_functional_qa') return 'test';
+  if (name === 'search_visual_assets') return 'search';
+  if (name === 'apply_visual_install') return 'create';
   if (name.includes('read') || name === 'read_file') return 'read';
   if (name.includes('list') || name.includes('ls')) return 'list';
   if (name.includes('search') || name.includes('grep')) return 'search';
@@ -331,6 +338,50 @@ export function toolCallHumanLine(call: ToolCall): string {
 
   const toolNameLower = (call.tool ?? '').toLowerCase();
   const isErrored = Boolean(error || call.status === 'failed' || call.kind === 'error');
+  if (toolNameLower === 'run_functional_qa' && (!isErrored || Boolean(resultRec?.functionalQaReport) || typeof resultRec?.status === 'string')) {
+    const scopeTarget =
+      (typeof argsRec?.target === 'string' && argsRec.target.trim()) ||
+      (typeof argsRec?.scope === 'string' && argsRec.scope.trim() !== 'full_app' ? argsRec.scope.trim() : '') ||
+      target ||
+      '';
+    const head = scopeTarget ? `Functional QA ${scopeTarget}` : 'Functional QA';
+    if (call.status === 'running' && !isErrored) {
+      return withDur(summary ? `Running ${head} · ${summary}` : `Running ${head}`);
+    }
+    const reportRec = asRecord(resultRec?.functionalQaReport) ?? resultRec;
+    const verStatus =
+      typeof reportRec?.verification_status === 'string' ? reportRec.verification_status : undefined;
+    const reportStatus = typeof reportRec?.status === 'string' ? reportRec.status : undefined;
+    if (verStatus === 'NOT_VERIFIED') {
+      return withDur(`${head} (not verified)`);
+    }
+    const suites = Array.isArray(reportRec?.test_suites) ? reportRec.test_suites : [];
+    let totalPassed = 0;
+    let totalFailed = 0;
+    for (const s of suites) {
+      const sRec = asRecord(s);
+      if (typeof sRec?.passed_count === 'number') totalPassed += sRec.passed_count;
+      if (typeof sRec?.failed_count === 'number') totalFailed += sRec.failed_count;
+    }
+    const failureCount = Array.isArray(reportRec?.failures) ? reportRec.failures.length : totalFailed;
+    if (reportStatus === 'passed') {
+      const total = totalPassed + totalFailed;
+      return withDur(
+        total > 0
+          ? `${head} (passed · ${total} ${total === 1 ? 'test' : 'tests'} · ${verStatus ?? 'REAL'})`
+          : `${head} (passed · ${verStatus ?? 'REAL'})`,
+      );
+    }
+    if (reportStatus === 'failed' || reportStatus === 'partial' || reportStatus === 'blocked') {
+      const parts: string[] = [reportStatus];
+      if (failureCount > 0) parts.push(`${failureCount} ${failureCount === 1 ? 'failure' : 'failures'}`);
+      if (verStatus) parts.push(verStatus);
+      return withDur(`${head} (${parts.join(' · ')})`);
+    }
+    if (!isErrored) {
+      return withDur(head);
+    }
+  }
   if (!isErrored) {
     if (toolNameLower === 'multi_edit') {
       const filesArr = Array.isArray(resultRec?.editedFiles)
@@ -432,7 +483,11 @@ export function toolCallHumanLine(call: ToolCall): string {
         : Array.isArray(argsRec?.steps)
           ? argsRec.steps.length
           : undefined;
-      return withDur(stepCount != null ? `Preview interact (${stepCount} steps)` : 'Preview interact');
+      const netCount = Array.isArray(resultRec?.networkEvents) ? resultRec.networkEvents.length : 0;
+      const suffixParts: string[] = [];
+      if (stepCount != null) suffixParts.push(`${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`);
+      if (netCount > 0) suffixParts.push(`${netCount} network`);
+      return withDur(suffixParts.length > 0 ? `Preview interact (${suffixParts.join(' · ')})` : 'Preview interact');
     }
     if (toolNameLower === 'summon_titan') {
       const titanName =
@@ -450,6 +505,85 @@ export function toolCallHumanLine(call: ToolCall): string {
           ? `${titanName} reported (${reportStatus})`
           : `${titanName} reported back`,
       );
+    }
+    if (toolNameLower === 'get_design_dna') {
+      return withDur(call.status === 'running' ? 'Inspecting Project Design DNA' : 'Inspected Project Design DNA');
+    }
+    if (toolNameLower === 'establish_design_dna') {
+      return withDur(call.status === 'running' ? 'Establishing Project Design DNA' : 'Established Project Design DNA');
+    }
+    if (toolNameLower === 'run_visual_qa') {
+      const entry = target || (typeof argsRec?.path === 'string' ? argsRec.path.trim() : '');
+      const head = entry ? `Visual QA ${entry}` : 'Visual QA';
+      if (call.status === 'running') return withDur(`Running ${head}`);
+      const scoresRec = asRecord(resultRec?.scores);
+      const score = typeof scoresRec?.overall_score === 'number' ? scoresRec.overall_score : undefined;
+      const verStatus = typeof resultRec?.verification_status === 'string' ? resultRec.verification_status : undefined;
+      if (verStatus === 'NOT_VERIFIED') return withDur(`${head} (not verified)`);
+      if (score != null) {
+        const passedFlag = resultRec?.passed === true ? 'Passed' : 'Needs attention';
+        return withDur(`${head} (${score}/100 · ${passedFlag})`);
+      }
+      return withDur(head);
+    }
+    if (toolNameLower === 'search_visual_assets') {
+      const q = typeof argsRec?.query === 'string' ? argsRec.query.trim() : '';
+      return withDur(q ? `Searched Visual Foundry ${quoteSearchQuery(q)}` : 'Searched Visual Foundry');
+    }
+    if (toolNameLower === 'get_visual_asset') {
+      return withDur('Inspected visual asset');
+    }
+    if (toolNameLower === 'list_attached_assets') {
+      const count = Array.isArray(resultRec?.attachments) ? resultRec.attachments.length : undefined;
+      return withDur(count != null ? `Listed attached assets (${count})` : 'Listed attached assets');
+    }
+    if (toolNameLower === 'plan_visual_install') {
+      return withDur('Planned visual asset install');
+    }
+    if (toolNameLower === 'apply_visual_install') {
+      return withDur('Installed visual assets');
+    }
+    if (toolNameLower === 'cloud_browser') {
+      const cbAction =
+        (typeof argsRec?.action === 'string' && argsRec.action.trim()) ||
+        (typeof resultRec?.actionType === 'string' && resultRec.actionType.trim()) ||
+        (typeof resultRec?.action === 'string' && resultRec.action.trim()) ||
+        'observe';
+      const cbUrl =
+        (typeof resultRec?.url === 'string' && resultRec.url.trim()) ||
+        (typeof argsRec?.url === 'string' && argsRec.url.trim()) ||
+        '';
+      const cbStatus = typeof resultRec?.status === 'string' ? resultRec.status : '';
+      const head = cbUrl ? `Cloud Browser (${cbAction}) → ${cbUrl}` : `Cloud Browser (${cbAction})`;
+      if (call.status === 'running') {
+        return withDur(`Running ${head}`);
+      }
+      if (cbStatus === 'waiting_for_approval') {
+        return withDur(`${head} · Approval required`);
+      }
+      if (cbStatus === 'waiting_for_user') {
+        return withDur(`${head} · Human handoff`);
+      }
+      return withDur(head);
+    }
+    if (toolNameLower === 'mobile_autonomy_task') {
+      const maAction =
+        (typeof argsRec?.action === 'string' && argsRec.action.trim()) ||
+        (typeof resultRec?.action === 'string' && resultRec.action.trim()) ||
+        'status';
+      const objective =
+        (typeof argsRec?.objective === 'string' && argsRec.objective.trim()) ||
+        (typeof argsRec?.goal === 'string' && argsRec.goal.trim()) ||
+        (typeof resultRec?.workflowId === 'string' && resultRec.workflowId) ||
+        (typeof resultRec?.taskId === 'string' && resultRec.taskId) ||
+        '';
+      const prefix =
+        maAction === 'create_workflow'
+          ? 'Autonomous workflow'
+          : maAction === 'approve_workflow_action'
+            ? 'Workflow approval'
+            : `Autonomy (${maAction})`;
+      return withDur(objective ? `${prefix} · ${objective.slice(0, 72)}` : prefix);
     }
   }
 
@@ -930,6 +1064,109 @@ export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetail
                   <li key={idx}>{`${sr.ok ? '✓' : '✗'} ${sr.action ?? sr.type ?? 'step'}${sr.detail ? `: ${sr.detail}` : ''}`}</li>
                 ))}
               </ul>
+            </div>
+          )}
+        </>
+      )}
+      {call.tool === 'cloud_browser' && (
+        <>
+          {typeof resultRec?.browserSessionId === 'string' && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Session</span>
+              <code>{resultRec.browserSessionId}</code>
+            </div>
+          )}
+          {(typeof resultRec?.actionType === 'string' || typeof resultRec?.action === 'string' || typeof argsRec?.action === 'string') && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Action</span>
+              <span>{String(resultRec?.actionType ?? resultRec?.action ?? argsRec?.action)}</span>
+            </div>
+          )}
+          {(typeof resultRec?.targetDescription === 'string' || typeof argsRec?.target === 'string') && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Target</span>
+              <span>{String(resultRec?.targetDescription ?? argsRec?.target)}</span>
+            </div>
+          )}
+          {(typeof resultRec?.url === 'string' || typeof argsRec?.url === 'string') && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">URL</span>
+              <span>{String(resultRec?.url ?? argsRec?.url)}</span>
+            </div>
+          )}
+          {(typeof resultRec?.activeTabId === 'string' || typeof resultRec?.tabId === 'string' || typeof resultRec?.tabTitle === 'string') && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Active tab</span>
+              <span>
+                {typeof resultRec?.tabTitle === 'string' && resultRec.tabTitle
+                  ? `${resultRec.tabTitle} (${String(resultRec?.activeTabId ?? resultRec?.tabId ?? '')})`
+                  : String(resultRec?.activeTabId ?? resultRec?.tabId ?? '')}
+                {typeof resultRec?.tabCount === 'number' ? ` · ${resultRec.tabCount} open` : ''}
+              </span>
+            </div>
+          )}
+          {typeof resultRec?.status === 'string' && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">State</span>
+              <span>{resultRec.status}</span>
+            </div>
+          )}
+          {(typeof durationMs === 'number' || typeof resultRec?.durationMs === 'number') && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Duration</span>
+              <span className="tabular-nums">
+                {formatDurationMs(typeof durationMs === 'number' ? durationMs : (resultRec?.durationMs as number))}
+              </span>
+            </div>
+          )}
+          {(() => {
+            const verRec = asRecord(resultRec?.verification);
+            const verStatus =
+              typeof verRec?.status === 'string'
+                ? verRec.status
+                : typeof resultRec?.verificationStatus === 'string'
+                  ? resultRec.verificationStatus
+                  : undefined;
+            const verNote =
+              typeof verRec?.reason === 'string'
+                ? verRec.reason
+                : typeof verRec?.summary === 'string'
+                  ? verRec.summary
+                  : undefined;
+            if (!verStatus) return null;
+            return (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Verification</span>
+                <span>
+                  {verStatus}
+                  {verNote ? ` · ${verNote}` : ''}
+                </span>
+              </div>
+            );
+          })()}
+          {(() => {
+            const gRec = asRecord(resultRec?.grounding);
+            if (!gRec) return null;
+            const parts: string[] = [];
+            if (typeof gRec.method === 'string') parts.push(gRec.method);
+            if (typeof gRec.modelUsed === 'string') parts.push(gRec.modelUsed);
+            if (typeof gRec.confidence === 'number') parts.push(`${Math.round(gRec.confidence * 100)}%`);
+            if (parts.length === 0) return null;
+            return (
+              <div className="agent-tool-call-field">
+                <span className="agent-tool-call-label">Grounding</span>
+                <span className="tabular-nums">{parts.join(' · ')}</span>
+              </div>
+            );
+          })()}
+          {previewThumb && (
+            <div className="agent-tool-call-field">
+              <span className="agent-tool-call-label">Screenshot</span>
+              <img
+                src={`data:${previewThumbMime};base64,${previewThumb}`}
+                alt={`Cloud Browser ${String(resultRec?.actionType ?? 'view')}`}
+                style={{ maxWidth: 240, borderRadius: 6, border: '1px solid var(--line)' }}
+              />
             </div>
           )}
         </>

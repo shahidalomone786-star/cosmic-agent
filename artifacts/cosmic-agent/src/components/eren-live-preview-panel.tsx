@@ -256,6 +256,7 @@ export function ErenLivePreviewPanel({
   const hasLoadErrorRef = useRef<boolean>(false);
   const tokenExpiryRef = useRef<number>(0);
   const pagePathRef = useRef<string>(pagePath);
+  const autoStartAttemptedRef = useRef<string | null>(null);
   pagePathRef.current = pagePath;
 
   // Reset persisted view when project/user switches
@@ -269,6 +270,7 @@ export function ErenLivePreviewPanel({
     setSelectedFile(null);
     setLiveChangedPaths({});
     setConsoleEntries([]);
+    autoStartAttemptedRef.current = null;
   }, [projectId, userId, testInitialState]);
 
   // Persist tab / device / pagePath
@@ -562,7 +564,7 @@ export function ErenLivePreviewPanel({
     setReloadNonce((n) => n + 1);
   };
 
-  const handleStartDevServer = async () => {
+  const handleStartDevServer = useCallback(async () => {
     if (devServerBusy) return;
     setDevServerBusy(true);
     setDevServerError(null);
@@ -589,7 +591,15 @@ export function ErenLivePreviewPanel({
     } finally {
       setDevServerBusy(false);
     }
-  };
+  }, [devServerBusy, fetchInfoAndFiles, projectId]);
+
+  useEffect(() => {
+    if (!open || testInitialState || !info) return;
+    if (!info.hasDevScript || info.terminalMode !== 'shell' || info.devServer.running) return;
+    if (autoStartAttemptedRef.current === projectId) return;
+    autoStartAttemptedRef.current = projectId;
+    void handleStartDevServer();
+  }, [open, testInitialState, info, projectId, handleStartDevServer]);
 
   const handleStopDevServer = async () => {
     if (devServerBusy) return;

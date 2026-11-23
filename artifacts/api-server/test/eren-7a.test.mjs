@@ -218,10 +218,10 @@ test("EREN 7A: fallback dedup returns existing session for same conversationId a
 
 test("EREN 7A: ErenGeminiClient parses cachedContentTokenCount, runErenLoop accumulates cachedTokens, and getErenSystemPrompt enforces identity & summary rules", async () => {
   const prompt = getErenSystemPrompt("gemini-3.5-flash");
-  assert.match(prompt, /Eren, the coding agent inside Cosmic Agent/);
+  assert.match(prompt, /Eren, the primary AI engineering agent inside Cosmic Agent/);
   assert.match(prompt, /Selected model: gemini-3\.5-flash/);
-  assert.match(prompt, /never say 'no risks'/i);
-  assert.match(prompt, /written, not run/);
+  assert.match(prompt, /claim "no risks" without evidence/i);
+  assert.match(prompt, /Never say "verified" when an operation was only written, mocked, assumed or described/);
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>

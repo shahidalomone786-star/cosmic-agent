@@ -9,12 +9,12 @@ import {
   releaseProjectLock,
 } from "../test-dist/eren.mjs";
 
-test("EREN_SYSTEM_PROMPT includes compact UI craft rules and reports token size", () => {
-  assert.match(EREN_SYSTEM_PROMPT, /hero = headline \+ subheadline \+ call-to-action \+ visual element/);
-  assert.match(EREN_SYSTEM_PROMPT, /portfolio\/gallery needs at least 3 items/);
-  assert.match(EREN_SYSTEM_PROMPT, /no lorem ipsum/);
-  assert.match(EREN_SYSTEM_PROMPT, /glassmorphism requires a gradient or image behind the glass/);
-  assert.match(EREN_SYSTEM_PROMPT, /responsive at 390px/);
+test("EREN_SYSTEM_PROMPT includes UI product design, responsive viewports, and EREN.md rules", () => {
+  assert.match(EREN_SYSTEM_PROMPT, /Preserve semantic HTML/);
+  assert.match(EREN_SYSTEM_PROMPT, /clear page landmarks/);
+  assert.match(EREN_SYSTEM_PROMPT, /lorem ipsum/i);
+  assert.match(EREN_SYSTEM_PROMPT, /glassmorphism/i);
+  assert.match(EREN_SYSTEM_PROMPT, /Mobile: 390/);
   assert.match(EREN_SYSTEM_PROMPT, /prefers-reduced-motion/);
   assert.match(EREN_SYSTEM_PROMPT, /EREN\.md/);
 });

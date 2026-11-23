@@ -185,7 +185,13 @@ test("STEP 2 & 6: Eren loop uses native functionDeclarations, preserves model pa
 
     // Verify systemInstruction and tools are identical across all 4 requests & no maxOutputTokens exists
     for (const req of capturedRequests) {
-      assert.equal(req.systemInstruction, getErenSystemPrompt(EREN_DEFAULT_MODEL));
+      assert.equal(
+        req.systemInstruction,
+        getErenSystemPrompt(EREN_DEFAULT_MODEL, {
+          workspaceId: finished.workspaceId,
+          projectId: finished.projectId,
+        }),
+      );
       assert.deepEqual(req.tools, getErenToolsSpec());
       assert.equal("maxOutputTokens" in req, false);
       assert.equal(typeof req.deadlineAt, "number");

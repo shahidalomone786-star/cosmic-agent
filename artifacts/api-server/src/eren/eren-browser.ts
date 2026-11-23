@@ -7,6 +7,7 @@ import {
   createErenPreviewHttpHandler,
   createErenPreviewToken,
 } from "./eren-preview";
+import type { VisualQaViewportWorkerCapture } from "./eren-visual-qa";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -551,6 +552,100 @@ export interface ErenBrowserScreenshotWorkerResult {
   error?: string;
 }
 
+export interface ErenBrowserNetworkEvent {
+  method: string;
+  url: string;
+  status: number | null;
+  ok: boolean;
+  resourceType: string;
+  failureText?: string;
+  responseSnippet?: string;
+}
+
+export interface ErenBrowserFunctionalQaStepInput {
+  action: string;
+  selector?: string;
+  role?: string;
+  name?: string;
+  label?: string;
+  testId?: string;
+  placeholder?: string;
+  semantic?: string;
+  target?: {
+    selector?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    testId?: string;
+    placeholder?: string;
+    text?: string;
+    semantic?: string;
+  };
+  text?: string;
+  value?: string;
+  url?: string;
+  key?: string;
+  ms?: number;
+  clear?: boolean;
+  wait_state?: "visible" | "hidden" | "attached" | "detached" | "networkidle" | "load" | "url" | "loading_done";
+  loading_selector?: string;
+  direction?: "up" | "down" | "top" | "bottom";
+  amount?: number;
+  preset?: string;
+  width?: number;
+  height?: number;
+  expected?: boolean | string;
+}
+
+export interface ErenBrowserFunctionalQaScenarioInput {
+  id: string;
+  suite: string;
+  title: string;
+  route?: string;
+  viewport?: ErenViewportSpec;
+  steps: ErenBrowserFunctionalQaStepInput[];
+  captureScreenshotOnFailure?: boolean;
+}
+
+export interface ErenBrowserFunctionalQaScenarioResult {
+  id: string;
+  suite: string;
+  title: string;
+  ok: boolean;
+  viewport: string;
+  routeUrl: string;
+  finalUrl: string;
+  durationMs: number;
+  stepResults: Array<{
+    step: number;
+    action: string;
+    target?: string;
+    ok: boolean;
+    durationMs: number;
+    urlBefore?: string;
+    urlAfter?: string;
+    domChanged?: boolean;
+    error?: string;
+    detail?: string;
+  }>;
+  consoleErrors: string[];
+  pageErrors: string[];
+  failedRequests: string[];
+  networkEvents: ErenBrowserNetworkEvent[];
+  domSummary: {
+    title: string;
+    bodyTextLength: number;
+    bodyTextSnapshot: string;
+    interactiveCount: number;
+    formCount: number;
+    horizontalOverflow: boolean;
+    scrollWidth: number;
+    innerWidth: number;
+  };
+  screenshot?: ErenBrowserScreenshotCapture;
+  error?: string;
+}
+
 export interface ErenBrowserInteractWorkerResult {
   ok: boolean;
   available: boolean;
@@ -558,9 +653,31 @@ export interface ErenBrowserInteractWorkerResult {
   consoleErrors: string[];
   pageErrors: string[];
   failedRequests: string[];
+  networkEvents?: ErenBrowserNetworkEvent[];
   screenshots: ErenBrowserScreenshotCapture[];
   bodyTextSnapshot?: string;
+  finalUrl?: string;
+  domChanged?: boolean;
   horizontalOverflow?: boolean;
+  error?: string;
+}
+
+export interface ErenBrowserVisualQaWorkerResult {
+  ok: boolean;
+  available: boolean;
+  pageTitle?: string;
+  captures: VisualQaViewportWorkerCapture[];
+  error?: string;
+}
+
+export interface ErenBrowserFunctionalQaWorkerResult {
+  ok: boolean;
+  available: boolean;
+  scenarioResults: ErenBrowserFunctionalQaScenarioResult[];
+  consoleErrors: string[];
+  pageErrors: string[];
+  failedRequests: string[];
+  networkEvents: ErenBrowserNetworkEvent[];
   error?: string;
 }
 
@@ -585,6 +702,22 @@ export type ErenBrowserWorkerTask =
       timeoutMs: number;
       initialViewport: ErenViewportSpec;
       steps: Array<Record<string, unknown>>;
+      format: "jpeg" | "png";
+      quality: number;
+    }
+  | {
+      mode: "visual_qa";
+      url: string;
+      timeoutMs: number;
+      viewports: ErenViewportSpec[];
+      format: "jpeg" | "png";
+      quality: number;
+    }
+  | {
+      mode: "functional_qa";
+      baseUrl: string;
+      timeoutMs: number;
+      scenarios: ErenBrowserFunctionalQaScenarioInput[];
       format: "jpeg" | "png";
       quality: number;
     };
@@ -646,28 +779,87 @@ async function readStdinJson() {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function attachPageMonitors(page, consoleErrors, pageErrors, failedRequests) {
+function sanitizeObservedUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ""));
+    if (parsed.searchParams && parsed.searchParams.has("token")) {
+      parsed.searchParams.set("token", "[REDACTED]");
+    }
+    return parsed.toString().slice(0, 260);
+  } catch {
+    return String(rawUrl || "").slice(0, 260);
+  }
+}
+
+function redactWorkerText(input) {
+  return String(input || "")
+    .replace(/(bearer\\s+)[A-Za-z0-9._-]+/gi, "$1[REDACTED]")
+    .replace(/("(?:password|token|secret|apiKey|authorization|cookie)"\\s*:\\s*")([^"]+)(")/gi, "$1[REDACTED]$3")
+    .slice(0, 320);
+}
+
+function attachPageMonitors(page, consoleErrors, pageErrors, failedRequests, networkEvents) {
   page.on("console", (msg) => {
     if (msg.type() === "error" && consoleErrors.length < 50) {
-      consoleErrors.push(String(msg.text() || "").slice(0, 300));
+      consoleErrors.push(redactWorkerText(msg.text() || ""));
     }
   });
   page.on("pageerror", (err) => {
     if (pageErrors.length < 50) {
       const text = err && err.message ? err.message : String(err);
-      pageErrors.push(String(text).slice(0, 300));
+      pageErrors.push(redactWorkerText(text));
     }
   });
   page.on("requestfailed", (req) => {
+    const failure = req.failure();
+    const errText = failure && failure.errorText ? failure.errorText : "failed";
+    const safeUrl = sanitizeObservedUrl(req.url());
     if (failedRequests.length < 50) {
-      const failure = req.failure();
-      const errText = failure && failure.errorText ? failure.errorText : "failed";
-      failedRequests.push(req.url() + " (" + errText + ")");
+      failedRequests.push(safeUrl + " (" + errText + ")");
+    }
+    if (Array.isArray(networkEvents) && networkEvents.length < 150) {
+      networkEvents.push({
+        method: req.method(),
+        url: safeUrl,
+        status: null,
+        ok: false,
+        resourceType: req.resourceType(),
+        failureText: redactWorkerText(errText),
+      });
     }
   });
-  page.on("response", (res) => {
-    if (res.status() >= 400 && isAllowedPreviewUrl(res.url()) && failedRequests.length < 50) {
-      failedRequests.push(res.url() + " (HTTP " + res.status() + ")");
+  page.on("response", async (res) => {
+    const resUrl = res.url();
+    const safeUrl = sanitizeObservedUrl(resUrl);
+    const status = res.status();
+    const rType = res.request().resourceType();
+    if (status >= 400 && isAllowedPreviewUrl(resUrl) && failedRequests.length < 50) {
+      failedRequests.push(safeUrl + " (HTTP " + status + ")");
+    }
+    if (Array.isArray(networkEvents) && isAllowedPreviewUrl(resUrl) && networkEvents.length < 150) {
+      const isInteresting = status >= 400 || rType === "xhr" || rType === "fetch" || rType === "document";
+      if (isInteresting) {
+        let snippet;
+        if (status >= 400) {
+          try {
+            const ct = String(res.headers()["content-type"] || "");
+            if (/json|text/i.test(ct)) {
+              const txt = await res.text();
+              snippet = redactWorkerText(txt).slice(0, 200);
+            }
+          } catch {
+            // ignore response body read errors
+          }
+        }
+        networkEvents.push({
+          method: res.request().method(),
+          url: safeUrl,
+          status,
+          ok: status >= 200 && status < 400,
+          resourceType: rType,
+          ...(snippet ? { responseSnippet: snippet } : {}),
+        });
+      }
     }
   });
 }
@@ -873,106 +1065,790 @@ async function main() {
       return;
     }
 
+    function describeStepTarget(st) {
+      const t = (st && st.target && typeof st.target === "object") ? st.target : st;
+      if (!t) return undefined;
+      if (t.selector) return String(t.selector);
+      if (t.testId) return "testId=" + String(t.testId);
+      if (t.label) return "label=" + String(t.label);
+      if (t.role) return "role=" + String(t.role) + (t.name ? "[" + String(t.name) + "]" : "");
+      if (t.placeholder) return "placeholder=" + String(t.placeholder);
+      if (t.semantic) return "semantic=" + String(t.semantic);
+      if (t.text && (st.action === "click" || st.action === "submit" || st.action === "assert_visible")) return "text=" + String(t.text);
+      if (st.url) return String(st.url);
+      return undefined;
+    }
+
+    async function resolveLocator(page, st) {
+      const t = (st && st.target && typeof st.target === "object") ? st.target : st;
+      if (!t) throw new Error("Missing target specification.");
+      if (t.selector && typeof t.selector === "string") {
+        return page.locator(t.selector).first();
+      }
+      if (t.testId && typeof t.testId === "string") {
+        return page.getByTestId(t.testId).first();
+      }
+      if (t.role && typeof t.role === "string") {
+        const opts = t.name ? { name: String(t.name) } : undefined;
+        return page.getByRole(t.role, opts).first();
+      }
+      if (t.label && typeof t.label === "string") {
+        return page.getByLabel(t.label).first();
+      }
+      if (t.placeholder && typeof t.placeholder === "string") {
+        return page.getByPlaceholder(t.placeholder).first();
+      }
+      if (t.semantic && typeof t.semantic === "string") {
+        const q = String(t.semantic).trim();
+        const roleBtn = page.getByRole("button", { name: q }).first();
+        if (await roleBtn.count().catch(() => 0)) return roleBtn;
+        const roleLink = page.getByRole("link", { name: q }).first();
+        if (await roleLink.count().catch(() => 0)) return roleLink;
+        const byLbl = page.getByLabel(q).first();
+        if (await byLbl.count().catch(() => 0)) return byLbl;
+        const byPh = page.getByPlaceholder(q).first();
+        if (await byPh.count().catch(() => 0)) return byPh;
+        return page.getByText(q).first();
+      }
+      if (t.text && typeof t.text === "string" && st.action !== "type" && st.action !== "fill" && st.action !== "assert_text") {
+        return page.getByText(t.text).first();
+      }
+      throw new Error("Target locator is missing selector/testId/role/label/placeholder/semantic.");
+    }
+
+    async function captureDomFingerprint(page) {
+      return page.evaluate(() => {
+        const htmlLen = document.body ? document.body.innerHTML.length : 0;
+        const text = document.body ? (document.body.innerText || "").slice(0, 600) : "";
+        return {
+          url: window.location.href,
+          title: document.title || "",
+          htmlLen,
+          textHash: htmlLen + ":" + text.length + ":" + text.slice(0, 120),
+          interactiveCount: document.querySelectorAll("button, a[href], input, select, textarea").length,
+          formCount: document.querySelectorAll("form").length,
+        };
+      }).catch(() => ({ url: "", title: "", htmlLen: 0, textHash: "", interactiveCount: 0, formCount: 0 }));
+    }
+
+    function resolveStepUrl(baseUrl, rawUrl) {
+      const u = String(rawUrl || "").trim();
+      if (!u) return baseUrl;
+      if (u.startsWith("http://") || u.startsWith("https://")) {
+        if (!isAllowedPreviewUrl(u)) {
+          throw new Error("Disallowed non-loopback navigation URL: " + u);
+        }
+        return u;
+      }
+      const parsed = new URL(u, baseUrl);
+      if (!isAllowedPreviewUrl(parsed.toString())) {
+        throw new Error("Disallowed navigation target: " + parsed.toString());
+      }
+      return parsed.toString();
+    }
+
+    async function executeInteractionStep(page, st, idx, state, format, quality, baseUrl, maxTimeoutMs) {
+      const stepStarted = Date.now();
+      const act = String(st.action || "").trim();
+      const stepTimeout = Math.min(8000, Math.max(500, Number(st.ms) || 5000));
+      const beforeFp = await captureDomFingerprint(page);
+      let detail;
+
+      if (act === "navigate" || act === "goto") {
+        const targetUrl = resolveStepUrl(baseUrl || page.url(), st.url || st.text || "/");
+        await page.goto(targetUrl, { waitUntil: "load", timeout: Math.min(maxTimeoutMs, 12000) });
+        await settleNetwork(page, 1800);
+        detail = "Navigated to " + page.url();
+      } else if (act === "click") {
+        const loc = await resolveLocator(page, st);
+        await loc.waitFor({ state: "visible", timeout: stepTimeout });
+        await loc.click({ timeout: stepTimeout });
+        await page.waitForTimeout(80);
+      } else if (act === "type" || act === "fill") {
+        const loc = await resolveLocator(page, st);
+        await loc.waitFor({ state: "visible", timeout: stepTimeout });
+        const val = String(st.value !== undefined ? st.value : (st.text ?? ""));
+        if (st.clear !== false) {
+          await loc.fill("", { timeout: stepTimeout });
+        }
+        await loc.fill(val, { timeout: stepTimeout });
+      } else if (act === "select") {
+        const loc = await resolveLocator(page, st);
+        await loc.waitFor({ state: "visible", timeout: stepTimeout });
+        const opt = st.value !== undefined ? String(st.value) : String(st.text ?? "");
+        await loc.selectOption(opt, { timeout: stepTimeout });
+      } else if (act === "submit") {
+        const t = (st && st.target && typeof st.target === "object") ? st.target : st;
+        if (t.selector || t.testId || t.role || t.label || t.semantic || t.text) {
+          const loc = await resolveLocator(page, st);
+          const tagName = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => "");
+          if (tagName === "form") {
+            await loc.evaluate((form) => {
+              if (typeof form.requestSubmit === "function") form.requestSubmit();
+              else form.submit();
+            });
+          } else {
+            await loc.click({ timeout: stepTimeout });
+          }
+        } else {
+          const submitBtn = page.locator("button[type='submit'], input[type='submit']").first();
+          if (await submitBtn.count().catch(() => 0)) {
+            await submitBtn.click({ timeout: stepTimeout });
+          } else {
+            await page.locator("form").first().evaluate((form) => {
+              if (typeof form.requestSubmit === "function") form.requestSubmit();
+              else form.submit();
+            });
+          }
+        }
+        await page.waitForTimeout(120);
+      } else if (act === "press") {
+        const t = (st && st.target && typeof st.target === "object") ? st.target : st;
+        if (t.selector || t.testId || t.role || t.label || t.semantic) {
+          const loc = await resolveLocator(page, st);
+          await loc.press(String(st.key || "Enter"), { timeout: stepTimeout });
+        } else {
+          await page.keyboard.press(String(st.key || "Enter"));
+        }
+      } else if (act === "scroll") {
+        const dir = String(st.direction || "down").toLowerCase();
+        const amt = Number.isFinite(Number(st.amount)) ? Number(st.amount) : 500;
+        const t = (st && st.target && typeof st.target === "object") ? st.target : st;
+        if (t.selector || t.testId || t.role || t.label || t.semantic) {
+          const loc = await resolveLocator(page, st);
+          await loc.scrollIntoViewIfNeeded({ timeout: stepTimeout });
+        } else if (dir === "top") {
+          await page.evaluate(() => window.scrollTo(0, 0));
+        } else if (dir === "bottom") {
+          await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+        } else {
+          await page.evaluate((delta) => window.scrollBy(0, delta), dir === "up" ? -amt : amt);
+        }
+      } else if (act === "wait_for") {
+        const waitState = String(st.wait_state || "").toLowerCase();
+        const ms = Math.min(8000, Math.max(50, Number(st.ms) || 4000));
+        if (waitState === "networkidle") {
+          await settleNetwork(page, ms);
+        } else if (waitState === "url" && (st.url || st.text)) {
+          const fragment = String(st.url || st.text);
+          await page.waitForURL((u) => u.toString().includes(fragment), { timeout: ms });
+        } else if (waitState === "loading_done") {
+          const loadSel = st.loading_selector || st.selector || "[aria-busy='true'], .loading, [data-loading='true']";
+          const loadLoc = page.locator(String(loadSel)).first();
+          await loadLoc.waitFor({ state: "hidden", timeout: ms }).catch(() => undefined);
+          await settleNetwork(page, 1200);
+        } else {
+          const t = (st && st.target && typeof st.target === "object") ? st.target : st;
+          if (t.selector || t.testId || t.role || t.label || t.placeholder || t.semantic) {
+            const loc = await resolveLocator(page, st);
+            const targetState = (waitState === "hidden" || waitState === "detached" || waitState === "attached") ? waitState : "visible";
+            await loc.waitFor({ state: targetState, timeout: ms });
+          } else if (st.text) {
+            await page.getByText(String(st.text)).first().waitFor({ state: "visible", timeout: ms });
+          } else {
+            await page.waitForTimeout(Math.min(5000, Number(st.ms) || 300));
+          }
+        }
+      } else if (act === "assert_text") {
+        const expected = String(st.text !== undefined ? st.text : (st.value ?? ""));
+        const t = (st && st.target && typeof st.target === "object") ? st.target : st;
+        const deadline = Date.now() + Math.min(3500, stepTimeout);
+        let txt = "";
+        while (true) {
+          if (t.selector || t.testId || t.role || t.label || t.semantic) {
+            const loc = await resolveLocator(page, st);
+            txt = await loc.innerText({ timeout: stepTimeout }).catch(() => "");
+          } else {
+            txt = await page.innerText("body", { timeout: stepTimeout }).catch(() => "");
+          }
+          if (txt.includes(expected) || Date.now() >= deadline) {
+            break;
+          }
+          await page.waitForTimeout(60);
+        }
+        if (!txt.includes(expected)) {
+          throw new Error("Expected text " + JSON.stringify(expected) + " not found (observed: " + JSON.stringify(txt.slice(0, 140)) + ")");
+        }
+      } else if (act === "assert_url") {
+        const expectedUrlPart = String(st.url || st.text || "");
+        const currentUrl = page.url();
+        if (!currentUrl.includes(expectedUrlPart)) {
+          throw new Error("Expected URL to include " + JSON.stringify(expectedUrlPart) + ", got " + JSON.stringify(currentUrl));
+        }
+      } else if (act === "assert_visible") {
+        const loc = await resolveLocator(page, st);
+        const expectedVis = st.expected !== false;
+        if (expectedVis) {
+          await loc.waitFor({ state: "visible", timeout: stepTimeout });
+        } else {
+          await loc.waitFor({ state: "hidden", timeout: stepTimeout });
+        }
+      } else if (act === "assert_dom_changed") {
+        if (!state.hadDomChange && !state.lastStepDomChanged) {
+          throw new Error("Expected DOM or route change after interaction, but state remained unchanged.");
+        }
+      } else if (act === "set_viewport") {
+        const presets = {
+          mobile: { preset: "mobile", width: 390, height: 844, deviceScaleFactor: 1, label: "mobile-390x844" },
+          tablet: { preset: "tablet", width: 768, height: 1024, deviceScaleFactor: 1, label: "tablet-768x1024" },
+          desktop: { preset: "desktop", width: 1440, height: 900, deviceScaleFactor: MAX_WIDTH / 1440, label: "desktop-1440x900" },
+        };
+        const presetName = typeof st.preset === "string" ? st.preset.trim().toLowerCase() : "";
+        if (presets[presetName]) {
+          state.activeVp = presets[presetName];
+        } else {
+          const w = Math.max(320, Math.min(1920, Math.round(Number(st.width) || 390)));
+          const h = Math.max(320, Math.min(1920, Math.round(Number(st.height) || 844)));
+          state.activeVp = {
+            preset: "custom",
+            width: w,
+            height: h,
+            deviceScaleFactor: w > MAX_WIDTH ? MAX_WIDTH / w : 1,
+            label: "custom-" + w + "x" + h,
+          };
+        }
+        await page.setViewportSize({ width: state.activeVp.width, height: state.activeVp.height });
+      } else if (act === "screenshot") {
+        if (state.screenshots.length < 3) {
+          const shot = await capturePageImage(
+            page,
+            state.activeVp,
+            format,
+            quality,
+            "step-" + idx + "-" + state.activeVp.label
+          );
+          state.screenshots.push(shot);
+        }
+      } else {
+        throw new Error("Unsupported browser action: " + act);
+      }
+
+      const afterFp = await captureDomFingerprint(page);
+      const changed = beforeFp.textHash !== afterFp.textHash || beforeFp.url !== afterFp.url || beforeFp.htmlLen !== afterFp.htmlLen;
+      if (act !== "assert_dom_changed") {
+        state.lastStepDomChanged = changed;
+        if (changed) state.hadDomChange = true;
+      }
+
+      return {
+        step: idx,
+        action: act,
+        ...(describeStepTarget(st) ? { target: describeStepTarget(st) } : {}),
+        ok: true,
+        durationMs: Date.now() - stepStarted,
+        urlBefore: beforeFp.url,
+        urlAfter: afterFp.url,
+        domChanged: changed,
+        ...(detail ? { detail } : {}),
+      };
+    }
+
     if (task.mode === "interact") {
       const consoleErrors = [];
       const pageErrors = [];
       const failedRequests = [];
+      const networkEvents = [];
       const stepResults = [];
-      const screenshots = [];
-
-      const presets = {
-        mobile: { preset: "mobile", width: 390, height: 844, deviceScaleFactor: 1, label: "mobile-390x844" },
-        tablet: { preset: "tablet", width: 768, height: 1024, deviceScaleFactor: 1, label: "tablet-768x1024" },
-        desktop: { preset: "desktop", width: 1440, height: 900, deviceScaleFactor: MAX_WIDTH / 1440, label: "desktop-1440x900" },
+      const initialVp = task.initialViewport || { preset: "desktop", width: 1440, height: 900, deviceScaleFactor: MAX_WIDTH / 1440, label: "desktop-1440x900" };
+      const state = {
+        activeVp: initialVp,
+        screenshots: [],
+        hadDomChange: false,
+        lastStepDomChanged: false,
       };
 
-      let activeVp = task.initialViewport || presets.desktop;
-      const context = await createGuardedContext(browser, activeVp);
-      const page = await context.newPage();
-      attachPageMonitors(page, consoleErrors, pageErrors, failedRequests);
+      const context = await createGuardedContext(browser, state.activeVp);
+      try {
+        const page = await context.newPage();
+        attachPageMonitors(page, consoleErrors, pageErrors, failedRequests, networkEvents);
 
-      await page.goto(task.url, { waitUntil: "load", timeout: task.timeoutMs });
-      await settleNetwork(page, Math.min(2000, task.timeoutMs));
+        await page.goto(task.url, { waitUntil: "load", timeout: task.timeoutMs });
+        await settleNetwork(page, Math.min(2000, task.timeoutMs));
 
-      let shotCount = 0;
-      for (let idx = 0; idx < task.steps.length; idx += 1) {
-        const st = task.steps[idx];
-        const act = st.action;
-        if (act === "click") {
-          await page.click(String(st.selector), { timeout: 5000 });
-        } else if (act === "type") {
-          if (st.clear) {
-            await page.fill(String(st.selector), "", { timeout: 5000 });
-          }
-          await page.fill(String(st.selector), String(st.text ?? ""), { timeout: 5000 });
-        } else if (act === "press") {
-          if (st.selector) {
-            await page.press(String(st.selector), String(st.key), { timeout: 5000 });
-          } else {
-            await page.keyboard.press(String(st.key));
-          }
-        } else if (act === "wait_for") {
-          if (st.selector) {
-            await page.waitForSelector(String(st.selector), {
-              timeout: Math.min(5000, Number(st.ms) || 5000),
-            });
-          } else {
-            await page.waitForTimeout(Math.min(5000, Math.max(50, Number(st.ms) || 300)));
-          }
-        } else if (act === "assert_text") {
-          const expected = String(st.text ?? "");
-          const txt = st.selector
-            ? await page.innerText(String(st.selector), { timeout: 5000 })
-            : await page.innerText("body", { timeout: 5000 });
-          if (!txt.includes(expected)) {
-            throw new Error("Expected text " + JSON.stringify(expected) + " not found in " + (st.selector || "body"));
-          }
-        } else if (act === "set_viewport") {
-          const presetName = typeof st.preset === "string" ? st.preset.trim().toLowerCase() : "";
-          if (presets[presetName]) {
-            activeVp = presets[presetName];
-          } else {
-            const w = Math.max(320, Math.min(1920, Math.round(Number(st.width) || 390)));
-            const h = Math.max(320, Math.min(1920, Math.round(Number(st.height) || 844)));
-            activeVp = {
-              preset: "custom",
-              width: w,
-              height: h,
-              deviceScaleFactor: w > MAX_WIDTH ? MAX_WIDTH / w : 1,
-              label: "custom-" + w + "x" + h,
-            };
-          }
-          await page.setViewportSize({ width: activeVp.width, height: activeVp.height });
-        } else if (act === "screenshot") {
-          if (shotCount < 2) {
-            shotCount += 1;
-            const shot = await capturePageImage(
-              page,
-              activeVp,
-              task.format,
-              task.quality,
-              "step-" + idx + "-" + activeVp.label
-            );
-            screenshots.push(shot);
-          }
+        for (let idx = 0; idx < task.steps.length; idx += 1) {
+          const st = task.steps[idx];
+          const stepRes = await executeInteractionStep(
+            page,
+            st,
+            idx,
+            state,
+            task.format,
+            task.quality,
+            task.url,
+            task.timeoutMs
+          );
+          stepResults.push(stepRes);
         }
-        stepResults.push({ step: idx, action: act, ok: true });
+
+        const bodyText = await page.innerText("body").catch(() => "");
+        const layout = await readLayoutMetrics(page);
+
+        process.stdout.write(RESULT_PREFIX + JSON.stringify({
+          ok: true,
+          available: true,
+          stepResults,
+          consoleErrors,
+          pageErrors,
+          failedRequests,
+          networkEvents,
+          screenshots: state.screenshots,
+          bodyTextSnapshot: String(bodyText || "").slice(0, 1500),
+          finalUrl: page.url(),
+          domChanged: state.hadDomChange,
+          horizontalOverflow: Boolean(layout.horizontalOverflow),
+        }) + "\\n");
+        return;
+      } finally {
+        await context.close().catch(() => undefined);
+      }
+    }
+
+    if (task.mode === "functional_qa") {
+      const scenarioResults = [];
+      const allConsoleErrors = [];
+      const allPageErrors = [];
+      const allFailedRequests = [];
+      const allNetworkEvents = [];
+      const defaultDesktop = { preset: "desktop", width: 1440, height: 900, deviceScaleFactor: MAX_WIDTH / 1440, label: "desktop-1440x900" };
+
+      for (const sc of (Array.isArray(task.scenarios) ? task.scenarios : [])) {
+        const scStarted = Date.now();
+        const scConsole = [];
+        const scPageErr = [];
+        const scFailedReq = [];
+        const scNetwork = [];
+        const stepResults = [];
+        const vpSpec = sc.viewport || defaultDesktop;
+        const routeUrl = resolveStepUrl(task.baseUrl, sc.route || task.baseUrl);
+        const state = {
+          activeVp: vpSpec,
+          screenshots: [],
+          hadDomChange: false,
+          lastStepDomChanged: false,
+        };
+
+        const context = await createGuardedContext(browser, vpSpec);
+        let scOk = true;
+        let scError;
+        let finalUrl = routeUrl;
+        let domSummary = {
+          title: "",
+          bodyTextLength: 0,
+          bodyTextSnapshot: "",
+          interactiveCount: 0,
+          formCount: 0,
+          horizontalOverflow: false,
+          scrollWidth: 0,
+          innerWidth: vpSpec.width,
+        };
+        let failureScreenshot;
+
+        try {
+          const page = await context.newPage();
+          attachPageMonitors(page, scConsole, scPageErr, scFailedReq, scNetwork);
+          await page.goto(routeUrl, { waitUntil: "load", timeout: Math.min(task.timeoutMs, 15000) });
+          await settleNetwork(page, 1800);
+
+          const steps = Array.isArray(sc.steps) ? sc.steps : [];
+          for (let idx = 0; idx < steps.length; idx += 1) {
+            const st = steps[idx];
+            try {
+              const stepRes = await executeInteractionStep(
+                page,
+                st,
+                idx,
+                state,
+                task.format,
+                task.quality,
+                routeUrl,
+                task.timeoutMs
+              );
+              stepResults.push(stepRes);
+            } catch (stepErr) {
+              const msg = redactWorkerText(stepErr && stepErr.message ? stepErr.message : String(stepErr));
+              stepResults.push({
+                step: idx,
+                action: String(st && st.action ? st.action : "unknown"),
+                ...(describeStepTarget(st) ? { target: describeStepTarget(st) } : {}),
+                ok: false,
+                durationMs: 0,
+                urlBefore: page.url(),
+                urlAfter: page.url(),
+                error: msg,
+              });
+              scOk = false;
+              scError = msg;
+              break;
+            }
+          }
+
+          finalUrl = page.url();
+          const metrics = await readLayoutMetrics(page);
+          const pageStats = await page.evaluate(() => {
+            const txt = document.body ? (document.body.innerText || "").trim() : "";
+            return {
+              title: document.title || "",
+              bodyTextLength: txt.length,
+              bodyTextSnapshot: txt.slice(0, 600),
+              interactiveCount: document.querySelectorAll("button, a[href], input, select, textarea, [role='button']").length,
+              formCount: document.querySelectorAll("form").length,
+            };
+          }).catch(() => ({ title: "", bodyTextLength: 0, bodyTextSnapshot: "", interactiveCount: 0, formCount: 0 }));
+          domSummary = {
+            ...pageStats,
+            horizontalOverflow: Boolean(metrics.horizontalOverflow),
+            scrollWidth: metrics.scrollWidth,
+            innerWidth: metrics.innerWidth,
+          };
+
+          if ((!scOk || sc.captureScreenshotOnFailure) && !failureScreenshot && state.screenshots.length === 0) {
+            failureScreenshot = await capturePageImage(page, state.activeVp, task.format, task.quality, "fqa-" + sc.id).catch(() => undefined);
+          } else if (state.screenshots.length > 0) {
+            failureScreenshot = state.screenshots[0];
+          }
+        } catch (err) {
+          scOk = false;
+          scError = redactWorkerText(err && err.message ? err.message : String(err));
+        } finally {
+          await context.close().catch(() => undefined);
+        }
+
+        if (scPageErr.length > 0 && scOk) {
+          scOk = false;
+          scError = "Uncaught page error: " + scPageErr[0];
+        }
+
+        for (const e of scConsole) if (allConsoleErrors.length < 50 && !allConsoleErrors.includes(e)) allConsoleErrors.push(e);
+        for (const e of scPageErr) if (allPageErrors.length < 50 && !allPageErrors.includes(e)) allPageErrors.push(e);
+        for (const e of scFailedReq) if (allFailedRequests.length < 50 && !allFailedRequests.includes(e)) allFailedRequests.push(e);
+        for (const ev of scNetwork) if (allNetworkEvents.length < 200) allNetworkEvents.push(ev);
+
+        scenarioResults.push({
+          id: String(sc.id),
+          suite: String(sc.suite || "workflows"),
+          title: String(sc.title || sc.id),
+          ok: scOk,
+          viewport: state.activeVp.label,
+          routeUrl: sanitizeObservedUrl(routeUrl),
+          finalUrl: sanitizeObservedUrl(finalUrl),
+          durationMs: Date.now() - scStarted,
+          stepResults,
+          consoleErrors: scConsole,
+          pageErrors: scPageErr,
+          failedRequests: scFailedReq,
+          networkEvents: scNetwork,
+          domSummary,
+          ...(failureScreenshot ? { screenshot: failureScreenshot } : {}),
+          ...(scError ? { error: scError } : {}),
+        });
       }
 
-      const bodyText = await page.innerText("body").catch(() => "");
-      const layout = await readLayoutMetrics(page);
-      await context.close();
+      process.stdout.write(RESULT_PREFIX + JSON.stringify({
+        ok: scenarioResults.every((r) => r.ok),
+        available: true,
+        scenarioResults,
+        consoleErrors: allConsoleErrors,
+        pageErrors: allPageErrors,
+        failedRequests: allFailedRequests,
+        networkEvents: allNetworkEvents,
+      }) + "\\n");
+      return;
+    }
+
+    if (task.mode === "visual_qa") {
+      const captures = [];
+      let pageTitle = "";
+
+      for (const vp of task.viewports) {
+        const vpConsoleErrors = [];
+        const vpPageErrors = [];
+        const vpFailedRequests = [];
+        const context = await createGuardedContext(browser, vp);
+        const page = await context.newPage();
+        attachPageMonitors(page, vpConsoleErrors, vpPageErrors, vpFailedRequests);
+
+        await page.goto(task.url, { waitUntil: "load", timeout: task.timeoutMs });
+        await settleNetwork(page, Math.min(2000, task.timeoutMs));
+        await page.waitForTimeout(160);
+
+        if (!pageTitle) {
+          pageTitle = await page.title();
+        }
+
+        const metrics = await page.evaluate(async (isMobile) => {
+          function parseCssColor(str) {
+            if (!str || typeof str !== "string") return null;
+            const m = str.match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)[,\\s]+(\\d+(?:\\.\\d+)?)[,\\s]+(\\d+(?:\\.\\d+)?)(?:[,\\s/]+(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+            if (!m) return null;
+            return {
+              r: Number(m[1]),
+              g: Number(m[2]),
+              b: Number(m[3]),
+              a: m[4] !== undefined ? Number(m[4]) : 1,
+            };
+          }
+          function relLuminance(c) {
+            const chan = [c.r, c.g, c.b].map((v) => {
+              const s = v / 255;
+              return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            });
+            return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
+          }
+          function contrastRatio(c1, c2) {
+            const l1 = relLuminance(c1);
+            const l2 = relLuminance(c2);
+            const hi = Math.max(l1, l2);
+            const lo = Math.min(l1, l2);
+            return (hi + 0.05) / (lo + 0.05);
+          }
+          function effectiveBg(el) {
+            let cur = el;
+            while (cur) {
+              const bg = parseCssColor(getComputedStyle(cur).backgroundColor);
+              if (bg && bg.a > 0.15) return bg;
+              cur = cur.parentElement;
+            }
+            return { r: 255, g: 255, b: 255, a: 1 };
+          }
+          function describeSelector(el) {
+            const tag = el.tagName.toLowerCase();
+            if (el.id) return tag + "#" + el.id;
+            const cls = typeof el.className === "string"
+              ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join(".")
+              : "";
+            return cls ? tag + "." + cls : tag;
+          }
+          function isVisible(el) {
+            const st = getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0.5 && r.height > 0.5;
+          }
+
+          const mainCount = document.querySelectorAll("main, [role='main']").length;
+          const navCount = document.querySelectorAll("nav, [role='navigation']").length;
+          const headerCount = document.querySelectorAll("header").length;
+          const footerCount = document.querySelectorAll("footer").length;
+          const h1s = Array.from(document.querySelectorAll("h1"));
+          const h1Count = h1s.length;
+
+          const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6"));
+          let headingOrderSkips = 0;
+          let prevLevel = 0;
+          for (const h of headings) {
+            const lvl = Number(h.tagName.slice(1));
+            if (prevLevel > 0 && lvl - prevLevel > 1) headingOrderSkips += 1;
+            prevLevel = lvl;
+          }
+
+          const buttons = Array.from(document.querySelectorAll("button, [role='button'], input[type='submit'], input[type='button']"));
+          let unlabeledButtons = 0;
+          for (const b of buttons) {
+            if (!isVisible(b)) continue;
+            const label = (b.innerText || b.getAttribute("aria-label") || b.getAttribute("title") || b.getAttribute("value") || "").trim();
+            if (!label) unlabeledButtons += 1;
+          }
+
+          const links = Array.from(document.querySelectorAll("a[href]"));
+          let unlabeledLinks = 0;
+          for (const a of links) {
+            if (!isVisible(a)) continue;
+            const imgAlt = Array.from(a.querySelectorAll("img[alt]")).map((im) => im.getAttribute("alt") || "").join("").trim();
+            const label = (a.innerText || a.getAttribute("aria-label") || a.getAttribute("title") || imgAlt || "").trim();
+            if (!label) unlabeledLinks += 1;
+          }
+
+          const inputs = Array.from(document.querySelectorAll("input:not([type='hidden']):not([type='submit']):not([type='button']), textarea, select"));
+          let unlabeledInputs = 0;
+          for (const inp of inputs) {
+            if (!isVisible(inp)) continue;
+            const id = inp.id;
+            const hasFor = id ? Boolean(document.querySelector("label[for='" + CSS.escape(id) + "']")) : false;
+            const insideLabel = Boolean(inp.closest("label"));
+            const aria = (inp.getAttribute("aria-label") || inp.getAttribute("aria-labelledby") || inp.getAttribute("placeholder") || "").trim();
+            if (!hasFor && !insideLabel && !aria) unlabeledInputs += 1;
+          }
+
+          const imgs = Array.from(document.querySelectorAll("img"));
+          let brokenImages = 0;
+          let missingAltImages = 0;
+          for (const im of imgs) {
+            if (!im.complete || im.naturalWidth === 0) brokenImages += 1;
+            if (!im.hasAttribute("alt")) missingAltImages += 1;
+          }
+
+          let smallMobileTapTargets = 0;
+          if (isMobile) {
+            const interactive = Array.from(document.querySelectorAll("button, a[href], input:not([type='hidden']), select, textarea, [role='button']"));
+            for (const el of interactive) {
+              if (!isVisible(el)) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width < 40 && r.height < 40) {
+                smallMobileTapTargets += 1;
+              }
+            }
+          }
+
+          let emptySections = 0;
+          for (const sec of Array.from(document.querySelectorAll("section, main"))) {
+            const r = sec.getBoundingClientRect();
+            const txt = (sec.innerText || "").trim();
+            const mediaCount = sec.querySelectorAll("img, svg, canvas, video, table, form").length;
+            if ((r.height === 0 || txt.length === 0) && mediaCount === 0) {
+              emptySections += 1;
+            }
+          }
+
+          let clippedElements = 0;
+          const allTextHolders = Array.from(document.querySelectorAll("div, section, article, p, span, h1, h2, h3, a, button")).slice(0, 180);
+          for (const el of allTextHolders) {
+            if (!isVisible(el)) continue;
+            const st = getComputedStyle(el);
+            if ((st.overflowX === "hidden" || st.overflowY === "hidden") && el.scrollWidth > el.clientWidth + 4 && el.clientWidth > 20) {
+              clippedElements += 1;
+            }
+          }
+
+          let overlappingPairs = 0;
+          const blockBoxes = Array.from(document.querySelectorAll("header, nav, main section, main article, footer, button, a[href]"))
+            .filter((el) => isVisible(el))
+            .slice(0, 50)
+            .map((el) => ({ el, rect: el.getBoundingClientRect() }));
+          for (let i = 0; i < blockBoxes.length; i += 1) {
+            for (let j = i + 1; j < blockBoxes.length; j += 1) {
+              const a = blockBoxes[i];
+              const b = blockBoxes[j];
+              if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+              const xOverlap = Math.max(0, Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left));
+              const yOverlap = Math.max(0, Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top));
+              if (xOverlap > 8 && yOverlap > 8) {
+                overlappingPairs += 1;
+              }
+            }
+          }
+
+          const lowContrastSamples = [];
+          let lowContrastCount = 0;
+          const textEls = Array.from(document.querySelectorAll("h1,h2,h3,h4,p,a,button,label,li,span,td,th")).slice(0, 140);
+          for (const el of textEls) {
+            if (!isVisible(el)) continue;
+            const directText = Array.from(el.childNodes)
+              .filter((n) => n.nodeType === 3)
+              .map((n) => (n.textContent || "").trim())
+              .join(" ");
+            if (!directText) continue;
+            const st = getComputedStyle(el);
+            const fg = parseCssColor(st.color);
+            const bg = effectiveBg(el);
+            if (!fg || !bg || fg.a < 0.1) continue;
+            const fontSize = parseFloat(st.fontSize) || 16;
+            const fontWeight = parseInt(st.fontWeight, 10) || 400;
+            const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+            const required = isLarge ? 3.0 : 4.5;
+            const ratio = Math.round(contrastRatio(fg, bg) * 100) / 100;
+            if (ratio < required) {
+              lowContrastCount += 1;
+              if (lowContrastSamples.length < 6) {
+                lowContrastSamples.push({
+                  selector: describeSelector(el),
+                  ratio,
+                  required,
+                  textSample: directText.slice(0, 48),
+                });
+              }
+            }
+          }
+
+          let hasReducedMotionRule = false;
+          let hasAnimations = false;
+          for (const sheet of Array.from(document.styleSheets)) {
+            try {
+              for (const rule of Array.from(sheet.cssRules || [])) {
+                const txt = rule.cssText || "";
+                if (txt.includes("prefers-reduced-motion")) hasReducedMotionRule = true;
+                if (txt.includes("animation") || txt.includes("transition") || rule.type === 7) hasAnimations = true;
+              }
+            } catch {
+              // Cross-origin CSS rule read ignored
+            }
+          }
+
+          const loadedFonts = [];
+          if (document.fonts && typeof document.fonts.forEach === "function") {
+            document.fonts.forEach((ff) => {
+              if (ff.status === "loaded" && ff.family && !loadedFonts.includes(ff.family)) {
+                loadedFonts.push(ff.family.replace(/['"]/g, ""));
+              }
+            });
+          }
+
+          const bodyFontSizePx = document.body ? Math.round((parseFloat(getComputedStyle(document.body).fontSize) || 16) * 10) / 10 : 16;
+          const h1FontSizePx = h1s[0] ? Math.round((parseFloat(getComputedStyle(h1s[0]).fontSize) || 0) * 10) / 10 : 0;
+
+          return {
+            mainCount,
+            navCount,
+            headerCount,
+            footerCount,
+            h1Count,
+            headingOrderSkips,
+            unlabeledButtons,
+            unlabeledLinks,
+            unlabeledInputs,
+            missingFocusVisibleTargets: 0,
+            smallMobileTapTargets,
+            totalImages: imgs.length,
+            brokenImages,
+            missingAltImages,
+            emptySections,
+            clippedElements,
+            overlappingPairs,
+            lowContrastCount,
+            lowContrastSamples,
+            hasReducedMotionRule,
+            hasAnimations,
+            loadedFonts: loadedFonts.slice(0, 12),
+            bodyFontSizePx,
+            h1FontSizePx,
+            interactiveControlsCount: buttons.length + links.length + inputs.length,
+          };
+        }, vp.width <= 480);
+
+        // Quick focus-visible outline probe on first few focusable elements
+        let missingFocusVisibleTargets = 0;
+        if (metrics.interactiveControlsCount > 0) {
+          for (let t = 0; t < Math.min(3, metrics.interactiveControlsCount); t += 1) {
+            await page.keyboard.press("Tab").catch(() => undefined);
+            const hasRing = await page.evaluate(() => {
+              const ae = document.activeElement;
+              if (!ae || ae === document.body || ae === document.documentElement) return true;
+              const st = getComputedStyle(ae);
+              const outlineWidth = parseFloat(st.outlineWidth) || 0;
+              const outlineNone = st.outlineStyle === "none" || outlineWidth <= 0;
+              const hasShadow = st.boxShadow && st.boxShadow !== "none";
+              return !outlineNone || Boolean(hasShadow);
+            }).catch(() => true);
+            if (!hasRing) missingFocusVisibleTargets += 1;
+          }
+        }
+        metrics.missingFocusVisibleTargets = missingFocusVisibleTargets;
+
+        const shot = await capturePageImage(page, vp, task.format, task.quality);
+        captures.push({
+          ...shot,
+          consoleErrors: vpConsoleErrors,
+          pageErrors: vpPageErrors,
+          failedRequests: vpFailedRequests,
+          metrics,
+        });
+        await context.close();
+      }
 
       process.stdout.write(RESULT_PREFIX + JSON.stringify({
         ok: true,
         available: true,
-        stepResults,
-        consoleErrors,
-        pageErrors,
-        failedRequests,
-        screenshots,
-        bodyTextSnapshot: String(bodyText || "").slice(0, 1500),
-        horizontalOverflow: Boolean(layout.horizontalOverflow),
+        pageTitle,
+        captures,
       }) + "\\n");
       return;
     }
