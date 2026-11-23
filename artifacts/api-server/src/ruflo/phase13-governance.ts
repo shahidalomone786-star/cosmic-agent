@@ -219,6 +219,10 @@ const RATE_LIMITS: Record<string, { max: number; windowMs: number }> = {
   keys_read: { max: 120, windowMs: 60_000 },
   keys_mutate: { max: 30, windowMs: 60_000 },
   keys_test: { max: 20, windowMs: 60_000 },
+  mobile_autonomy_mutation: { max: 45, windowMs: 60_000 },
+  mobile_autonomy_upload: { max: 20, windowMs: 60_000 },
+  cloud_browser_mutation: { max: 60, windowMs: 60_000 },
+  cloud_browser_action: { max: 120, windowMs: 60_000 },
   api: { max: 600, windowMs: 60_000 },
 };
 

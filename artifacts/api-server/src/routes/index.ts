@@ -14,6 +14,9 @@ import independentAgentRouter from "./independent-agent";
 import erenRouter, { erenPreviewPublicRouter } from "./eren";
 import libraryRouter from "./library";
 import keysRouter from "./keys";
+import visualFoundryRouter from "./visual-foundry";
+import mobileAutonomyRouter from "./mobile-autonomy";
+import cloudBrowserRouter from "./cloud-browser";
 
 const router: IRouter = Router();
 
@@ -31,6 +34,9 @@ router.use(independentAgentRouter);
 router.use(erenRouter);
 router.use(chatRouter);
 router.use(libraryRouter);
+router.use(visualFoundryRouter);
+router.use(mobileAutonomyRouter);
+router.use(cloudBrowserRouter);
 
 router.use((req, res, next) => {
   if (!req.path.startsWith("/preview")) { next(); return; }

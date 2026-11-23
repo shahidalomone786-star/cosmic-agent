@@ -1,4 +1,10 @@
 import { recoverInterruptedErenSessionsOnStartup } from "./eren/eren-service";
+import { defaultCloudBrowserManager } from "./eren/browser";
+import {
+  recoverInterruptedMobileAutonomyTasks,
+  startMobileAutonomyWorker,
+  stopMobileAutonomyWorker,
+} from "./mobile-autonomy";
 import { handleErenPreviewWebSocketUpgrade } from "./eren/eren-preview";
 import { stopAllRunningProcesses } from "./eren/eren-terminal";
 import { closeAllProjectDatabases } from "./eren/eren-db";
@@ -101,6 +107,11 @@ const server = app.listen(port, "0.0.0.0", (err) => {
 
   logger.info({ port }, "Server listening");
   void recoverInterruptedErenSessionsOnStartup();
+  void recoverInterruptedMobileAutonomyTasks().then(() => {
+    if (process.env.NODE_ENV !== "test") {
+      startMobileAutonomyWorker();
+    }
+  });
 });
 
 server.on("upgrade", (req, socket, head) => {
@@ -215,6 +226,8 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 const shutdown = async () => {
+  await stopMobileAutonomyWorker().catch(() => undefined);
+  await defaultCloudBrowserManager.shutdownGracefully().catch(() => undefined);
   stopAllRunningProcesses();
   closeAllProjectDatabases();
   disposeAllLanguageServices();
