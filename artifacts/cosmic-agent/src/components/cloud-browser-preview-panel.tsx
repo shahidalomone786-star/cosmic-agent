@@ -12,6 +12,19 @@ export interface CloudBrowserPendingApproval {
   riskTier: string;
   targetDescription?: string;
   url?: string;
+  actionDetails?: {
+    recipient?: string;
+    messagePreview?: string;
+    targetAction?: string;
+    summary?: string;
+  };
+}
+
+export interface CloudBrowserHandoffCandidate {
+  id?: string;
+  label: string;
+  detail?: string;
+  url?: string;
 }
 
 export interface CloudBrowserPendingHandoff {
@@ -20,6 +33,7 @@ export interface CloudBrowserPendingHandoff {
   instruction?: string;
   message?: string;
   url: string;
+  candidates?: CloudBrowserHandoffCandidate[];
 }
 
 export interface CloudBrowserPublicSession {
@@ -342,6 +356,7 @@ export function CloudBrowserPreviewPanel({
     const meta = asRecord(activeSession?.metadata);
     const raw = asRecord(meta?.pendingApproval);
     if (!raw || typeof raw.approvalId !== 'string') return null;
+    const rawDetails = asRecord(raw.actionDetails);
     return {
       approvalId: raw.approvalId,
       action:
@@ -361,10 +376,49 @@ export function CloudBrowserPreviewPanel({
       targetDescription:
         typeof raw.targetDescription === 'string' ? raw.targetDescription : undefined,
       url: typeof raw.url === 'string' ? raw.url : undefined,
+      ...(rawDetails
+        ? {
+            actionDetails: {
+              recipient:
+                typeof rawDetails.recipient === 'string' ? rawDetails.recipient : undefined,
+              messagePreview:
+                typeof rawDetails.messagePreview === 'string'
+                  ? rawDetails.messagePreview
+                  : undefined,
+              targetAction:
+                typeof rawDetails.targetAction === 'string'
+                  ? rawDetails.targetAction
+                  : undefined,
+              summary:
+                typeof rawDetails.summary === 'string' ? rawDetails.summary : undefined,
+            },
+          }
+        : {}),
     };
   }, [activeSession?.pendingApproval, activeSession?.metadata]);
 
   const pendingHandoff = useMemo<CloudBrowserPendingHandoff | null>(() => {
+    const normalizeCandidates = (rawCandidates: unknown): CloudBrowserHandoffCandidate[] | undefined => {
+      if (!Array.isArray(rawCandidates)) return undefined;
+      const items: CloudBrowserHandoffCandidate[] = [];
+      for (const item of rawCandidates) {
+        if (typeof item === 'string' && item.trim()) {
+          items.push({ label: item.trim() });
+        } else {
+          const rec = asRecord(item);
+          if (rec && typeof rec.label === 'string' && rec.label.trim()) {
+            items.push({
+              id: typeof rec.id === 'string' ? rec.id : undefined,
+              label: rec.label.trim(),
+              detail: typeof rec.detail === 'string' ? rec.detail : undefined,
+              url: typeof rec.url === 'string' ? rec.url : undefined,
+            });
+          }
+        }
+      }
+      return items.length > 0 ? items : undefined;
+    };
+
     const direct = activeSession?.pendingHandoff;
     if (direct) {
       return {
@@ -373,6 +427,7 @@ export function CloudBrowserPreviewPanel({
           direct.instruction ||
           direct.message ||
           'Complete the login, MFA, or CAPTCHA challenge, then resume Cloud Browser.',
+        candidates: normalizeCandidates(direct.candidates),
       };
     }
     const meta = asRecord(activeSession?.metadata);
@@ -387,6 +442,7 @@ export function CloudBrowserPreviewPanel({
             ? raw.message
             : 'Complete the login, MFA, or CAPTCHA challenge, then resume Cloud Browser.',
       url: typeof raw.url === 'string' ? raw.url : activeSession?.lastUrl || '',
+      candidates: normalizeCandidates(raw.candidates),
     };
   }, [activeSession?.pendingHandoff, activeSession?.metadata, activeSession?.lastUrl]);
 
@@ -619,6 +675,15 @@ export function CloudBrowserPreviewPanel({
               ))}
             </select>
           )}
+          <a
+            href={selectedId ? `/eren/live/${encodeURIComponent(selectedId)}` : '/eren/live'}
+            className="eren-live-tool-btn"
+            title="Open Full Live Visual Cockpit"
+            aria-label="Open Live Visual Cockpit"
+            data-testid="link-cb-live-cockpit"
+          >
+            <AppIcon name="chrome.eye" size={13} />
+          </a>
           <button
             type="button"
             className="eren-live-tool-btn"
@@ -718,6 +783,16 @@ export function CloudBrowserPreviewPanel({
         <div className="cloud-browser-gate is-approval" data-testid="cb-approval-gate">
           <strong>Consequential Action Approval ({pendingApproval.riskTier})</strong>
           <p>{pendingApproval.summary}</p>
+          {pendingApproval.actionDetails?.recipient && (
+            <p data-testid="cb-approval-recipient">
+              Recipient: <strong>{pendingApproval.actionDetails.recipient}</strong>
+            </p>
+          )}
+          {pendingApproval.actionDetails?.messagePreview && (
+            <p data-testid="cb-approval-message-preview">
+              Message: &ldquo;{pendingApproval.actionDetails.messagePreview}&rdquo;
+            </p>
+          )}
           <div className="cloud-browser-gate-actions">
             <button
               type="button"
@@ -745,12 +820,32 @@ export function CloudBrowserPreviewPanel({
         <form className="cloud-browser-gate is-handoff" onSubmit={handleHandoffResume} data-testid="cb-handoff-gate">
           <strong>Human Handoff Required ({pendingHandoff.reason})</strong>
           <p>{pendingHandoff.instruction}</p>
+          {pendingHandoff.candidates && pendingHandoff.candidates.length > 0 && (
+            <div className="cloud-browser-gate-actions" data-testid="cb-handoff-candidates">
+              {pendingHandoff.candidates.map((cand, idx) => (
+                <button
+                  key={`${cand.id || cand.label}-${idx}`}
+                  type="button"
+                  className="cloud-browser-btn-secondary"
+                  disabled={actionBusy}
+                  onClick={() => setHandoffNote(cand.label)}
+                  data-testid={`button-cb-candidate-${idx}`}
+                >
+                  {cand.label}{cand.detail ? ` — ${cand.detail}` : ''}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="cloud-browser-handoff-row">
             <input
               type="text"
               value={handoffNote}
               onChange={(e) => setHandoffNote(e.target.value)}
-              placeholder="Optional note once step is finished…"
+              placeholder={
+                pendingHandoff.candidates?.length
+                  ? 'Select a candidate or clarify which one…'
+                  : 'Optional note once step is finished…'
+              }
               data-testid="input-cb-handoff-note"
             />
             <button
