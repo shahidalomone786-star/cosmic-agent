@@ -34,6 +34,7 @@ export const EXECUTION_CHANNELS = [
   "OFFICIAL_API",
   "ANDROID_WEB_BRIDGE",
   "HUMAN_HANDOFF",
+  "MCP",
 ] as const;
 
 export type ExecutionChannel = (typeof EXECUTION_CHANNELS)[number];
@@ -163,6 +164,24 @@ export const mobileAutonomyTasksTable = pgTable(
     verificationReport: jsonb("verification_report").$type<Record<string, unknown> | null>(),
     resultSummary: text("result_summary"),
     error: text("error"),
+    sourceSurface: text("source_surface").notNull().default("api"),
+    selectedEnvironment: text("selected_environment"),
+    environmentCapabilities: jsonb("environment_capabilities")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    checkpointId: text("checkpoint_id"),
+    approvalState: text("approval_state").notNull().default("none"),
+    approvalParameterHash: text("approval_parameter_hash"),
+    evidenceReferences: jsonb("evidence_references")
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default([]),
+    errorCode: text("error_code"),
+    recoveryState: jsonb("recovery_state")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
     metadata: jsonb("metadata")
       .$type<Record<string, unknown>>()
       .notNull()

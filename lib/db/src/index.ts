@@ -627,7 +627,32 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 item.workflowId &&
                 item.stepKey &&
                 r.workflowId === item.workflowId &&
-                r.stepKey === item.stepKey),
+                r.stepKey === item.stepKey) ||
+              (tableName === "eren_memory_preferences" &&
+                item.userId &&
+                r.userId === item.userId) ||
+              (tableName === "eren_project_snapshots" &&
+                item.userId &&
+                item.projectId &&
+                item.version !== undefined &&
+                r.userId === item.userId &&
+                r.projectId === item.projectId &&
+                r.version === item.version) ||
+              (tableName === "eren_memory_embeddings" &&
+                item.memoryTable &&
+                item.memoryId &&
+                r.memoryTable === item.memoryTable &&
+                r.memoryId === item.memoryId) ||
+              (tableName === "eren_mcp_servers" &&
+                item.userId &&
+                item.slug &&
+                r.userId === item.userId &&
+                r.slug === item.slug) ||
+              (tableName === "eren_mcp_tools" &&
+                item.serverId &&
+                item.toolName &&
+                r.serverId === item.serverId &&
+                r.toolName === item.toolName),
           );
           if (existingIdx >= 0) {
             if (conflictSet) {
@@ -743,6 +768,7 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 "user_key_settings",
                 "user_key_events",
                 "user_key_daily_usage",
+                "cloud_browser_timeline_events",
                 "cloud_browser_observations",
                 "cloud_browser_tabs",
                 "cloud_browser_sessions",
@@ -757,6 +783,16 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 "eren_action_approvals",
                 "eren_workflow_steps",
                 "eren_workflows",
+                "eren_memory_embeddings",
+                "eren_memory_versions",
+                "eren_memory_sources",
+                "eren_project_snapshots",
+                "eren_project_memories",
+                "eren_user_memories",
+                "eren_memory_preferences",
+                "eren_mcp_audit_logs",
+                "eren_mcp_tools",
+                "eren_mcp_servers",
               ]) {
                 const childRows = tables.get(childTableName);
                 if (!childRows) continue;
@@ -796,8 +832,26 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 }
               }
             }
+            if (tableName === "eren_mcp_servers" && del?.id) {
+              const mcpTools = tables.get("eren_mcp_tools");
+              if (mcpTools) {
+                for (let j = mcpTools.length - 1; j >= 0; j -= 1) {
+                  if (mcpTools[j]?.serverId === del.id) mcpTools.splice(j, 1);
+                }
+              }
+              const mcpLogs = tables.get("eren_mcp_audit_logs");
+              if (mcpLogs) {
+                for (const row of mcpLogs) {
+                  if (row.serverId === del.id) row.serverId = null;
+                }
+              }
+            }
             if (tableName === "cloud_browser_sessions" && del?.id) {
-              for (const childTableName of ["cloud_browser_tabs", "cloud_browser_observations"]) {
+              for (const childTableName of [
+                "cloud_browser_timeline_events",
+                "cloud_browser_tabs",
+                "cloud_browser_observations",
+              ]) {
                 const childRows = tables.get(childTableName);
                 if (!childRows) continue;
                 for (let j = childRows.length - 1; j >= 0; j -= 1) {

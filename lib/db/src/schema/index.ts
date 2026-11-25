@@ -7,3 +7,5 @@ export * from "./keys";
 export * from "./visual-foundry";
 export * from "./mobile-autonomy";
 export * from "./cloud-browser";
+export * from "./personal-memory";
+export * from "./mcp";

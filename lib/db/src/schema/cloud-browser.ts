@@ -50,6 +50,12 @@ export const cloudBrowserSessionsTable = pgTable(
     lastTitle: text("last_title"),
     lastScreenshotId: text("last_screenshot_id"),
     recoveryCount: integer("recovery_count").notNull().default(0),
+    liveObservationEnabled: boolean("live_observation_enabled")
+      .notNull()
+      .default(true),
+    screenshotRetentionMs: integer("screenshot_retention_ms")
+      .notNull()
+      .default(86400000),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     lastActivityAt: timestamp("last_activity_at", { withTimezone: true })
       .notNull()
@@ -168,3 +174,50 @@ export const cloudBrowserObservationsTable = pgTable(
     ),
   }),
 );
+
+export const cloudBrowserTimelineEventsTable = pgTable(
+  "cloud_browser_timeline_events",
+  {
+    id: text("id").primaryKey(),
+    browserSessionId: text("browser_session_id")
+      .notNull()
+      .references(() => cloudBrowserSessionsTable.id, { onDelete: "cascade" }),
+    taskId: text("task_id"),
+    tabId: text("tab_id"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => usersTable.id, { onDelete: "cascade" }),
+    sequence: integer("sequence").notNull().default(0),
+    eventType: text("event_type").notNull(),
+    target: text("target").notNull().default(""),
+    result: text("result").notNull().default(""),
+    verificationStatus: text("verification_status")
+      .notNull()
+      .default("NOT_VERIFIED"),
+    screenshotId: text("screenshot_id"),
+    durationMs: integer("duration_ms"),
+    overlay: jsonb("overlay")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    metadata: jsonb("metadata")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => ({
+    sessionSeqIdx: index("cloud_browser_timeline_session_seq_idx").on(
+      table.browserSessionId,
+      table.sequence,
+    ),
+    userSessionIdx: index("cloud_browser_timeline_user_session_idx").on(
+      table.userId,
+      table.browserSessionId,
+      table.createdAt,
+    ),
+  }),
+);
+
