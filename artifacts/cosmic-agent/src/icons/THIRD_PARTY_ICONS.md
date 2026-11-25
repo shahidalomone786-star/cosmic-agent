@@ -11,7 +11,7 @@ Generated automatically by `scripts/icons/build.mjs` (idempotent).
 
 ## Sanitization Summary
 
-- Skipped non-icon / duplicate source files from `public/assets/aistudio/`: 23
+- Skipped non-icon / duplicate source files from `public/assets/aistudio/`: 31
 - Expressions stripped: error (Stripped 1 expression(s): .layers[0].ks.p.x)
 - Multicolor assets preserved: loading-1, notification-v3, shahid
 

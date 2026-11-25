@@ -367,7 +367,20 @@ export function resolveToolSemanticIcon(toolOrKind: string): SemanticIconName {
   if (name === 'review_changes') return 'tools.diff';
   if (name === 'run_typecheck' || name === 'inspect_validation_result' || name === 'get_diagnostics' || name.includes('typecheck') || name.includes('validat') || name.includes('test')) return 'tools.test';
   if (name.includes('screenshot')) return 'tools.screenshot';
-  if (name === 'cloud_browser' || name === 'preview_interact' || name.includes('preview') || name === 'view' || name.includes('review')) return 'tools.preview';
+  if (
+    name === 'search_memory' ||
+    name === 'save_memory' ||
+    name === 'update_memory' ||
+    name === 'delete_memory' ||
+    name === 'get_project_context' ||
+    name === 'update_project_context' ||
+    name === 'get_memory_preferences' ||
+    name.includes('memory') ||
+    name.includes('remember')
+  ) {
+    return 'tools.thinking';
+  }
+  if (name === 'cloud_browser' || name === 'preview_interact' || name.includes('preview') || name === 'view' || name === 'review' || name.includes('review')) return 'tools.preview';
   if (name === 'ask_user') return 'tools.ask';
   if (name === 'update_project_notes') return 'tools.notes';
   if (name.includes('process') || name.includes('proc')) return 'tools.process';
