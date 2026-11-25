@@ -6,8 +6,11 @@ import {
   type Response,
 } from "express";
 import {
+  ANDROID_CAPABILITY_BOUNDARY_AUDIT,
   defaultCloudBrowserManager,
+  runVisualComputerUseLoop,
   type BrowserActionRequest,
+  type BrowserObservationMode,
   type BrowserViewportPreset,
   type CloudBrowserSessionManager,
 } from "../eren/browser";
@@ -223,6 +226,14 @@ export function createCloudBrowserRouter(
           typeof req.body?.viewportHeight === "number"
             ? req.body.viewportHeight
             : undefined,
+        liveObservationEnabled:
+          typeof req.body?.liveObservationEnabled === "boolean"
+            ? req.body.liveObservationEnabled
+            : undefined,
+        screenshotRetentionMs:
+          typeof req.body?.screenshotRetentionMs === "number"
+            ? req.body.screenshotRetentionMs
+            : undefined,
       });
       res.status(201).json(result);
     } catch (err) {
@@ -343,6 +354,83 @@ export function createCloudBrowserRouter(
     }
   });
 
+  router.post("/eren/browser/sessions/:id/computer-use", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    if (!enforceBrowserRateLimit(res, userId, "cloud_browser_action")) return;
+
+    try {
+      const goal = typeof req.body?.goal === "string" ? req.body.goal.trim() : "";
+      if (!goal) {
+        res.status(400).json({ error: "Request body must specify 'goal'." });
+        return;
+      }
+      const result = await runVisualComputerUseLoop({
+        userId,
+        goal,
+        url: typeof req.body?.url === "string" ? req.body.url.trim() : undefined,
+        browserManager: manager,
+        browserSessionId: req.params.id,
+        observationMode:
+          req.body?.observationMode === "adaptive" ||
+          req.body?.observationMode === "dom_only" ||
+          req.body?.observationMode === "full_visual"
+            ? (req.body.observationMode as BrowserObservationMode)
+            : "full_visual",
+        maxSteps:
+          typeof req.body?.maxSteps === "number" ? req.body.maxSteps : undefined,
+        keepLatestScreenshots:
+          typeof req.body?.keepLatestScreenshots === "number"
+            ? req.body.keepLatestScreenshots
+            : undefined,
+        useGemmaDomCompression: req.body?.useGemmaDomCompression === true,
+        userHandoffNote:
+          typeof req.body?.note === "string" ? req.body.note.trim() : undefined,
+      });
+      const detail = await manager.getSessionDetail(userId, req.params.id);
+      res.json({
+        result,
+        session: detail?.session ?? null,
+        tabs: detail?.tabs ?? [],
+      });
+    } catch (err) {
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : "Visual computer-use execution failed.",
+      );
+      const status = /not found/i.test(msg) ? 404 : /SSRF|blocked|paused|closed|expired/i.test(msg) ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  router.post("/eren/browser/sessions/:id/compact", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    if (!enforceBrowserRateLimit(res, userId, "cloud_browser_mutation")) return;
+
+    try {
+      const detail = await manager.getSessionDetail(userId, req.params.id);
+      if (!detail) {
+        res.status(404).json({ error: "Cloud Browser session not found." });
+        return;
+      }
+      const keepLatest =
+        typeof req.body?.keepLatestScreenshots === "number"
+          ? Math.max(1, Math.min(20, Math.floor(req.body.keepLatestScreenshots)))
+          : 4;
+      const compacted = manager.observations.compactSessionObservations(
+        req.params.id,
+        keepLatest,
+      );
+      res.json({ ok: true, ...compacted });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecrets(
+          err instanceof Error ? err.message : "Failed to compact observations.",
+        ),
+      });
+    }
+  });
+
   router.post("/eren/browser/sessions/:id/tabs", async (req, res) => {
     const userId = requireUserId(req, res);
     if (!userId) return;
@@ -457,6 +545,162 @@ export function createCloudBrowserRouter(
       }
     },
   );
+
+  router.get("/eren/browser/capabilities/android-boundary", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    res.json(ANDROID_CAPABILITY_BOUNDARY_AUDIT);
+  });
+
+  router.get("/eren/browser/sessions/:id/live-state", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    try {
+      const state = await manager.getLiveState(userId, req.params.id);
+      if (!state) {
+        res.status(404).json({ error: "Cloud Browser session not found." });
+        return;
+      }
+      res.json(state);
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecrets(
+          err instanceof Error
+            ? err.message
+            : "Failed to load live cockpit state.",
+        ),
+      });
+    }
+  });
+
+  router.get("/eren/browser/sessions/:id/events", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    const state = await manager.getLiveState(userId, req.params.id);
+    if (!state) {
+      res.status(404).json({ error: "Cloud Browser session not found." });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const cleanup = await manager.liveStream.registerSseClient(
+      userId,
+      req.params.id,
+      res,
+    );
+    req.on("close", () => {
+      cleanup();
+    });
+  });
+
+  router.patch("/eren/browser/sessions/:id/privacy", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    if (!enforceBrowserRateLimit(res, userId, "cloud_browser_mutation")) return;
+
+    try {
+      const updated = await manager.setPrivacySettings(userId, req.params.id, {
+        liveObservationEnabled:
+          typeof req.body?.liveObservationEnabled === "boolean"
+            ? req.body.liveObservationEnabled
+            : undefined,
+        screenshotRetentionMs:
+          typeof req.body?.screenshotRetentionMs === "number"
+            ? req.body.screenshotRetentionMs
+            : undefined,
+      });
+      res.json({ session: updated });
+    } catch (err) {
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : "Failed to update privacy settings.",
+      );
+      res.status(/not found/i.test(msg) ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  router.delete("/eren/browser/sessions/:id/evidence", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    if (!enforceBrowserRateLimit(res, userId, "cloud_browser_mutation")) return;
+
+    try {
+      const out = await manager.deleteEvidence(userId, req.params.id);
+      res.json(out);
+    } catch (err) {
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : "Failed to delete retained evidence.",
+      );
+      res.status(/not found/i.test(msg) ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  router.post("/eren/browser/sessions/:id/handoff", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    if (!enforceBrowserRateLimit(res, userId, "cloud_browser_mutation")) return;
+
+    try {
+      const message =
+        typeof req.body?.message === "string" ? req.body.message.trim() : undefined;
+      const session = await manager.requestHumanHandoff(
+        userId,
+        req.params.id,
+        message,
+      );
+      res.json({ session });
+    } catch (err) {
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : "Failed to request human handoff.",
+      );
+      res.status(/not found/i.test(msg) ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  router.post("/eren/browser/sessions/:id/task-control", async (req, res) => {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    if (!enforceBrowserRateLimit(res, userId, "cloud_browser_mutation")) return;
+
+    try {
+      const command =
+        typeof req.body?.command === "string" ? req.body.command.trim() : "";
+      if (
+        command !== "pause" &&
+        command !== "resume" &&
+        command !== "stop" &&
+        command !== "handoff" &&
+        command !== "resume_handoff" &&
+        command !== "approve" &&
+        command !== "reject"
+      ) {
+        res.status(400).json({
+          error:
+            "command must be one of pause, resume, stop, handoff, resume_handoff, approve, reject.",
+        });
+        return;
+      }
+      const out = await manager.executeSharedControl(userId, req.params.id, {
+        command,
+        note: typeof req.body?.note === "string" ? req.body.note.trim() : undefined,
+        approvalId:
+          typeof req.body?.approvalId === "string"
+            ? req.body.approvalId.trim()
+            : undefined,
+      });
+      res.json(out);
+    } catch (err) {
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : "Shared control command failed.",
+      );
+      res.status(/not found/i.test(msg) ? 404 : 400).json({ error: msg });
+    }
+  });
 
   router.delete("/eren/browser/sessions/:id", async (req, res) => {
     const userId = requireUserId(req, res);

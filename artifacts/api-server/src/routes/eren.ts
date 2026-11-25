@@ -47,6 +47,7 @@ import {
 import { getFreeCodingModel } from "@workspace/api-zod";
 import { EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
 import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
+import { createMobileAutonomyTask } from "../mobile-autonomy";
 
 const router: IRouter = Router();
 
@@ -332,6 +333,31 @@ router.post("/eren/sessions", async (req, res) => {
         })
         .catch(() => undefined);
 
+      const syncAutonomyTask = req.body?.syncAutonomyTask === true;
+      const requestedSourceSurface =
+        req.body?.sourceSurface === "pwa" ||
+        req.body?.sourceSurface === "api" ||
+        req.body?.sourceSurface === "website"
+          ? req.body.sourceSurface
+          : "website";
+      let syncedAutonomyTask = null;
+      if (syncAutonomyTask && !deduplicated) {
+        try {
+          syncedAutonomyTask = await createMobileAutonomyTask({
+            userId,
+            projectId,
+            title: task.slice(0, 120),
+            goal: task,
+            sourceSurface: requestedSourceSurface,
+            erenSessionId: session.id,
+            executionMode: "eren_loop",
+            autoExecute: false,
+          });
+        } catch {
+          // Non-fatal: Eren session still succeeds independently
+        }
+      }
+
       res.status(202).json({
         sessionId: session.id,
         id: session.id,
@@ -341,6 +367,7 @@ router.post("/eren/sessions", async (req, res) => {
         deduplicated,
         clientRequestId,
         session,
+        ...(syncedAutonomyTask ? { syncedAutonomyTask } : {}),
       });
     } catch (innerError) {
       if (conversationLockKey && lockConvId) {
@@ -400,6 +427,7 @@ router.get("/eren/sessions/:sessionId", async (req, res) => {
       changedFiles: session.changedFiles,
       visualQaRuns: session.visualQaRuns ?? [],
       functionalQaRuns: session.functionalQaRuns ?? [],
+      memoryAttribution: session.memoryAttribution,
       usage: session.usage,
     }),
   );
@@ -442,6 +470,7 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
       changedFiles: session.changedFiles,
       visualQaRuns: session.visualQaRuns ?? [],
       functionalQaRuns: session.functionalQaRuns ?? [],
+      memoryAttribution: session.memoryAttribution,
       trace: session.events,
       events: session.events,
       error: session.error,

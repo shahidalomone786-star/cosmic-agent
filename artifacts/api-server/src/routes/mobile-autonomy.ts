@@ -21,7 +21,10 @@ import {
   resumeWorkflowExecution,
   type WorkflowDomain,
 } from "../eren/workflows";
-import { listAllSupportedModelCapabilities } from "../eren/model-router";
+import {
+  checkModelRuntimeReadiness,
+  listAllSupportedModelCapabilities,
+} from "../eren/model-router";
 import { SESSION_COOKIE } from "../lib/auth";
 import { logger } from "../lib/logger";
 import {
@@ -35,6 +38,7 @@ import {
   decideTaskApproval,
   deleteVisualArtifact,
   disconnectUserIntegration,
+  discoverExecutionEnvironments,
   getCapabilityRegistrySnapshot,
   getVisualArtifactContent,
   getWorkerStatus,
@@ -43,6 +47,7 @@ import {
   listUserIntegrations,
   listUserWebSessions,
   OFFICIAL_PROVIDERS,
+  orchestrateExecutionEnvironment,
   pauseMobileAutonomyTask,
   registerOrUpdateWebSession,
   resumeHumanHandoffTask,
@@ -194,12 +199,51 @@ router.get("/mobile-autonomy/capabilities", (req, res) => {
   res.json(getCapabilityRegistrySnapshot());
 });
 
-router.get("/mobile-autonomy/models", (req, res) => {
+router.get("/mobile-autonomy/environments", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  const discovered = await discoverExecutionEnvironments(userId);
+  res.json(discovered);
+});
+
+router.post("/mobile-autonomy/orchestrate", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  const goal = typeof req.body?.goal === "string" ? req.body.goal.trim() : "";
+  if (!goal) {
+    res.status(400).json({ error: "goal is required.", code: "invalid_request" });
+    return;
+  }
+  const decision = await orchestrateExecutionEnvironment({
+    userId,
+    goal,
+    preferredChannel:
+      typeof req.body?.preferredChannel === "string"
+        ? (req.body.preferredChannel as ExecutionChannel)
+        : undefined,
+    capabilityId:
+      typeof req.body?.capabilityId === "string"
+        ? req.body.capabilityId.trim()
+        : undefined,
+    targetUrl:
+      typeof req.body?.targetUrl === "string"
+        ? req.body.targetUrl.trim()
+        : undefined,
+    sourceSurface:
+      req.body?.sourceSurface === "website" || req.body?.sourceSurface === "pwa"
+        ? req.body.sourceSurface
+        : "api",
+  });
+  res.json(decision);
+});
+
+router.get("/mobile-autonomy/models", async (req, res) => {
   const userId = requireUserId(req, res);
   if (!userId) return;
   res.json({
     models: listAllSupportedModelCapabilities(),
     worker: getWorkerStatus(),
+    readiness: await checkModelRuntimeReadiness(userId),
   });
 });
 
@@ -296,15 +340,27 @@ router.post("/mobile-autonomy/tasks", async (req, res) => {
       req.body.browserSessionId.trim()
         ? req.body.browserSessionId.trim()
         : undefined;
+    const sourceSurface =
+      req.body?.sourceSurface === "website" || req.body?.sourceSurface === "pwa"
+        ? req.body.sourceSurface
+        : undefined;
+    const provider =
+      req.body?.provider === "instagram_professional" ||
+      req.body?.provider === "google_workspace" ||
+      req.body?.provider === "webhook_official"
+        ? req.body.provider
+        : undefined;
 
     const result = await createMobileAutonomyTask({
       userId,
       projectId,
+      sourceSurface,
       title,
       goal,
       preferredChannel,
       capabilityId,
       targetUrl,
+      provider,
       actionPayload:
         req.body?.actionPayload && typeof req.body.actionPayload === "object"
           ? req.body.actionPayload

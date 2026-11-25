@@ -17,6 +17,8 @@ import keysRouter from "./keys";
 import visualFoundryRouter from "./visual-foundry";
 import mobileAutonomyRouter from "./mobile-autonomy";
 import cloudBrowserRouter from "./cloud-browser";
+import memoryRouter from "./memory";
+import mcpStoreRouter from "./mcp-store";
 
 const router: IRouter = Router();
 
@@ -37,6 +39,8 @@ router.use(libraryRouter);
 router.use(visualFoundryRouter);
 router.use(mobileAutonomyRouter);
 router.use(cloudBrowserRouter);
+router.use(memoryRouter);
+router.use(mcpStoreRouter);
 
 router.use((req, res, next) => {
   if (!req.path.startsWith("/preview")) { next(); return; }
