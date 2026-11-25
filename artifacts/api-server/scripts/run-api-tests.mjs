@@ -56,6 +56,7 @@ const builds = [
   ["test/ruflo-memory.test.mjs", "ruflo-memory.cjs", "cjs"],
   ["src/library/library-service.ts", "library-service.mjs", "esm"],
   ["src/eren/index.ts", "eren.mjs", "esm"],
+  ["src/routes/memory.ts", "memory-routes.mjs", "esm"],
   ["src/keys/index.ts", "key-vault.mjs", "esm"],
   ["src/ai/groq-provider.ts", "groq-provider.mjs", "esm"],
   ["src/lib/redact-secrets.ts", "redact-secrets.mjs", "esm"],
@@ -66,18 +67,24 @@ const builds = [
   ["src/eren/browser/index.ts", "cloud-browser.mjs", "esm"],
   ["src/routes/cloud-browser.ts", "cloud-browser-routes.mjs", "esm"],
   ["../../lib/db/src/index.ts", "db.mjs", "esm"],
+  ["src/lib/auth.ts", "auth-lib.mjs", "esm"],
+  ["src/eren/model-router.ts", "model-router.mjs", "esm"],
+  ["../cosmic-agent/src/components/live-screen-overlay.tsx", "live-screen-overlay.mjs", "esm"],
   ["src/app.ts", "app.mjs", "esm"],
 ];
 
 for (const [entry, output, format] of builds) {
   const esbuildArgs = [entry, "--bundle", "--platform=node", `--format=${format}`, `--outfile=test-dist/${output}`];
+  if (entry.includes("live-screen-overlay.tsx")) {
+    esbuildArgs.push("--jsx=automatic", "--external:react", "--external:react-dom");
+  }
   if (entry.includes("independent-agent/runtime-core")) esbuildArgs.push("--packages=external");
-  if ((format === "cjs" && (entry.includes("ruflo-runtime") || entry.includes("ruflo-workflow") || entry.includes("ruflo-proposal") || entry.includes("proposal-apply") || entry.includes("local-proposal"))) || entry.includes("gemini-provider") || entry.includes("gemini-key-manager") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("gateway-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("src/eren/") || entry.includes("src/keys/") || entry.includes("src/lib/logger") || entry.includes("phase13-governance") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
+  if ((format === "cjs" && (entry.includes("ruflo-runtime") || entry.includes("ruflo-workflow") || entry.includes("ruflo-proposal") || entry.includes("proposal-apply") || entry.includes("local-proposal"))) || entry.includes("gemini-provider") || entry.includes("gemini-key-manager") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("gateway-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("src/eren/") || entry.includes("src/routes/memory") || entry.includes("src/keys/") || entry.includes("src/lib/logger") || entry.includes("src/lib/auth") || entry.includes("phase13-governance") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
     esbuildArgs.push("--external:pino", "--external:pino-pretty");
-    if (entry.includes("local-proposal") || entry.includes("ruflo-proposal") || entry.includes("src/eren/") || entry.includes("src/keys/") || entry.includes("gemini-provider") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("phase13-governance") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
+    if (entry.includes("local-proposal") || entry.includes("ruflo-proposal") || entry.includes("src/eren/") || entry.includes("src/routes/memory") || entry.includes("src/keys/") || entry.includes("src/lib/auth") || entry.includes("gemini-provider") || entry.includes("groq-provider") || entry.includes("antigravity-provider") || entry.includes("provider-manager") || entry.includes("ruflo-provider-router") || entry.includes("phase13-governance") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts") || entry.includes("lib/db/src/index.ts")) {
       esbuildArgs.push("--external:pg", "--external:pg-native", "--external:express", "--external:cookie-parser", "--external:bcryptjs");
     }
-    if (entry.includes("src/eren/") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts")) esbuildArgs.push("--external:playwright-core");
+    if (entry.includes("src/eren/") || entry.includes("src/routes/memory") || entry.includes("mobile-autonomy") || entry.includes("cloud-browser") || entry.includes("src/app.ts")) esbuildArgs.push("--external:playwright-core", "--external:ws");
     if (entry.includes("src/app.ts")) {
       esbuildArgs.push(
         "--external:bcryptjs",
