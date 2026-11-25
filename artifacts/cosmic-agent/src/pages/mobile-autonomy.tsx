@@ -14,6 +14,7 @@ import {
   withSessionInit,
 } from '@/lib/session-token';
 import {
+  buildWebSessionCapabilitiesPayload,
   consumePendingShareTarget,
   copyToClipboard,
   readImageFileAsBase64,
@@ -142,15 +143,81 @@ export interface MobileAutonomyTaskRecord {
     requiresScreenshot?: boolean;
     requiresScreenshotEvidence?: boolean;
     reason?: string;
+    candidates?: Array<{ label: string; detail?: string; target?: string }>;
     requestedAt: string;
     suggestedPrompt?: string;
   } | null;
   outcomeSummary: Record<string, unknown> | null;
   verificationReport?: Record<string, unknown> | null;
   lastError: string | null;
+  sourceSurface?: 'website' | 'pwa' | 'api';
+  selectedEnvironment?: ExecutionChannel | null;
+  environmentCapabilities?: Record<string, unknown> | null;
+  checkpointId?: string | null;
+  approvalState?: string | null;
+  approvalParameterHash?: string | null;
+  evidenceReferences?: Array<Record<string, unknown> | string>;
+  errorCode?: string | null;
+  recoveryState?: Record<string, unknown> | null;
+  task_id?: string;
+  user_id?: string;
+  intent?: string;
+  selected_environment?: ExecutionChannel;
+  source_surface?: 'website' | 'pwa' | 'api';
+  error_code?: string | null;
   metadata?: Record<string, unknown> | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ExecutionEnvironmentDeclaration {
+  environment: ExecutionChannel;
+  label: string;
+  supportedCapabilities: string[];
+  unsupportedCapabilities: string[];
+  authRequirements: string[];
+  sessionAvailability: {
+    available: boolean;
+    activeSessionCount: number;
+    status: 'ready' | 'needs_reattach' | 'none' | 'unavailable';
+    detail: string;
+  };
+  screenshotAvailability: boolean;
+  inputActionSupport: string[];
+  executionLimitations: string[];
+  permissionRequirements: string[];
+  healthStatus: 'healthy' | 'degraded' | 'unavailable';
+}
+
+export interface ModelRuntimeReadinessReport {
+  available: boolean;
+  hasCredentials?: boolean;
+  credentialSource?: 'user_vault' | 'platform_env' | 'none' | string;
+  errorCode: string | null;
+  message?: string;
+  tiers?: Record<
+    ModelRoutingCategory,
+    {
+      modelId: string;
+      apiModelId: string;
+      supportsVision: boolean;
+      ready: boolean;
+    }
+  >;
+  // Legacy optional aliases for backwards compatibility
+  providerConfigured?: boolean;
+  keySource?: string;
+  geminiReady?: boolean;
+  gemmaReady?: boolean;
+  reason?: string;
+}
+
+export interface DiscoveredEnvironmentSnapshot {
+  discoveredAt: string;
+  environments: Record<ExecutionChannel, ExecutionEnvironmentDeclaration>;
+  environmentList: ExecutionEnvironmentDeclaration[];
+  modelReadiness: ModelRuntimeReadinessReport;
+  cloudBrowserActiveCount: number;
 }
 
 export interface MobileAutonomyCheckpoint {
@@ -583,6 +650,7 @@ export function MobileAutonomyView({
   initialCapabilities,
   initialIntegrations,
   initialSessions,
+  initialEnvironments,
 }: {
   user: MobileAutonomyUser;
   skipInitialFetch?: boolean;
@@ -591,6 +659,7 @@ export function MobileAutonomyView({
   initialCapabilities?: CapabilityRegistryResponse | null;
   initialIntegrations?: OfficialIntegrationRecord[];
   initialSessions?: ConnectedWebSessionRecord[];
+  initialEnvironments?: DiscoveredEnvironmentSnapshot | null;
 }) {
   const {
     capabilities: bridge,
@@ -612,6 +681,12 @@ export function MobileAutonomyView({
   });
   const [workerStatus, setWorkerStatus] = useState<WorkerStatusSnapshot | null>(null);
   const [supportedModels, setSupportedModels] = useState<SupportedModelCapability[]>([]);
+  const [modelReadiness, setModelReadiness] = useState<ModelRuntimeReadinessReport | null>(
+    initialEnvironments?.modelReadiness ?? null,
+  );
+  const [environments, setEnvironments] = useState<DiscoveredEnvironmentSnapshot | null>(
+    initialEnvironments ?? null,
+  );
   const [selectedTaskId, setSelectedTaskId] = useState<string>(
     initialDetail?.task.id ?? initialTasks?.[0]?.id ?? '',
   );
@@ -688,7 +763,7 @@ export function MobileAutonomyView({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [tasksRes, capRes, modelsRes, intRes, sessRes] = await Promise.all([
+      const [tasksRes, capRes, modelsRes, envRes, intRes, sessRes] = await Promise.all([
         maFetchJson<{
           tasks: MobileAutonomyTaskRecord[];
           usageSummary: {
@@ -705,8 +780,16 @@ export function MobileAutonomyView({
         maFetchJson<CapabilityRegistryResponse>('/api/mobile-autonomy/capabilities'),
         maFetchJson<{
           models: SupportedModelCapability[];
+          readiness?: ModelRuntimeReadinessReport;
           worker?: WorkerStatusSnapshot;
-        }>('/api/mobile-autonomy/models').catch(() => ({ models: [], worker: undefined })),
+        }>('/api/mobile-autonomy/models').catch(() => ({
+          models: [],
+          readiness: undefined,
+          worker: undefined,
+        })),
+        maFetchJson<DiscoveredEnvironmentSnapshot>('/api/mobile-autonomy/environments').catch(
+          () => null,
+        ),
         maFetchJson<{ integrations: OfficialIntegrationRecord[] }>(
           '/api/mobile-autonomy/integrations',
         ),
@@ -729,6 +812,12 @@ export function MobileAutonomyView({
       }
       if (modelsRes.models.length > 0) {
         setSupportedModels(modelsRes.models);
+      }
+      if (envRes) {
+        setEnvironments(envRes);
+        setModelReadiness(envRes.modelReadiness);
+      } else if (modelsRes.readiness) {
+        setModelReadiness(modelsRes.readiness);
       }
       setRegistry(capRes);
       setIntegrations(intRes.integrations);
@@ -787,14 +876,7 @@ export function MobileAutonomyView({
             platform: bridge.platform,
             pwaInstalled: bridge.isStandalonePwa,
             displayMode: bridge.displayMode,
-            capabilities: {
-              serviceWorker: bridge.supportsServiceWorker,
-              webShare: bridge.supportsWebShare,
-              notifications: bridge.notificationPermission,
-              pushManager: bridge.supportsPushManager,
-              clipboardWrite: bridge.supportsClipboardWrite,
-              online: bridge.online,
-            },
+            capabilities: buildWebSessionCapabilitiesPayload(bridge),
           }),
         },
       );
@@ -812,6 +894,27 @@ export function MobileAutonomyView({
     void refreshAll();
     void syncWebSessionHeartbeat();
   }, [refreshAll, skipInitialFetch, syncWebSessionHeartbeat]);
+
+  // Automatic background/offline reconnection resync for Android Chrome & PWA standalone tabs
+  useEffect(() => {
+    if (skipInitialFetch || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+    const handleResync = () => {
+      if (document.visibilityState === 'hidden') return;
+      void refreshAll();
+      void syncWebSessionHeartbeat();
+      if (selectedTaskId) {
+        void loadTaskDetail(selectedTaskId);
+      }
+    };
+    window.addEventListener('online', handleResync);
+    document.addEventListener('visibilitychange', handleResync);
+    return () => {
+      window.removeEventListener('online', handleResync);
+      document.removeEventListener('visibilitychange', handleResync);
+    };
+  }, [loadTaskDetail, refreshAll, selectedTaskId, skipInitialFetch, syncWebSessionHeartbeat]);
 
   // Check if Cosmic Agent received a shared screenshot or link via Android Web Share Target
   useEffect(() => {
@@ -1004,6 +1107,8 @@ export function MobileAutonomyView({
             publishRequested: workflowGatedAction && workflowDomainInput !== 'communication',
             sendRequested: workflowGatedAction && workflowDomainInput === 'communication',
             maxRuntimeMs: maxRuntimeMsInput,
+            sourceSurface:
+              bridge.isStandalonePwa || bridge.isAndroidChrome ? 'pwa' : 'website',
             autoExecute: true,
           }),
         });
@@ -1038,6 +1143,8 @@ export function MobileAutonomyView({
               modelCategory: modelCategoryInput === 'AUTO' ? undefined : modelCategoryInput,
               observationMode: observationModeInput,
               maxRuntimeMs: maxRuntimeMsInput,
+              sourceSurface:
+                bridge.isStandalonePwa || bridge.isAndroidChrome ? 'pwa' : 'website',
               autoExecute: true,
             }),
           },
@@ -1153,11 +1260,12 @@ export function MobileAutonomyView({
     }
   };
 
-  const handleResumeHandoff = async (event: FormEvent) => {
+  const handleResumeHandoff = async (event: FormEvent, explicitSelection?: string) => {
     event.preventDefault();
     if (!taskDetail) return;
-    if (!handoffNote.trim() && !handoffFile) {
-      showToast('err', 'Provide a confirmation note or attach a screenshot to resume the handoff.');
+    const chosen = explicitSelection?.trim();
+    if (!chosen && !handoffNote.trim() && !handoffFile) {
+      showToast('err', 'Provide a confirmation note, pick a candidate, or attach a screenshot to resume the handoff.');
       return;
     }
     setSubmittingHandoff(true);
@@ -1168,7 +1276,8 @@ export function MobileAutonomyView({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            note: handoffNote.trim() || undefined,
+            note: chosen || handoffNote.trim() || undefined,
+            selectedOption: chosen || undefined,
             screenshotBase64: handoffFile?.base64Data,
             screenshotMime: handoffFile?.mimeType,
             retentionPolicy,
@@ -1311,6 +1420,14 @@ export function MobileAutonomyView({
         </div>
 
         <div className="ak-header-right">
+          <Link
+            href="/eren/live"
+            className="ak-secondary-btn"
+            data-testid="link-ma-live-cockpit"
+          >
+            <AppIcon name="chrome.eye" size={14} />
+            <span>Live Cockpit</span>
+          </Link>
           {!bridge.online && (
             <span className="ma-offline-indicator" data-testid="status-offline">
               <AppIcon name="states.offline" size={14} />
@@ -1431,6 +1548,78 @@ export function MobileAutonomyView({
             </small>
           </article>
         </section>
+
+        {/* Unified Execution Environments & Model Readiness */}
+        {(environments || modelReadiness) && (
+          <section
+            className="ma-card"
+            data-testid="execution-environments-panel"
+            aria-label="Execution environments"
+          >
+            <div className="ma-card-head">
+              <div>
+                <h2>Unified Execution Environments</h2>
+                <p className="ma-muted">
+                  Capability discovery selects Cloud Browser for public web automation, Android Web Bridge only for supported PWA APIs, Official APIs when eligible, and Human Handoff for authentication or ambiguous candidates.
+                </p>
+              </div>
+              {modelReadiness && (
+                <span
+                  className={`ma-verification-tag ${modelReadiness.available ? '' : 'is-warn'}`}
+                  data-testid="model-readiness-badge"
+                >
+                  {modelReadiness.available
+                    ? `Gemini/Gemma Ready (${modelReadiness.credentialSource || modelReadiness.keySource || 'configured'})`
+                    : `${modelReadiness.errorCode || 'MISSING_MODEL_CREDENTIALS'}`}
+                </span>
+              )}
+            </div>
+            {modelReadiness && !modelReadiness.available && (
+              <p className="ma-muted" data-testid="model-readiness-notice">
+                {modelReadiness.message ||
+                  modelReadiness.reason ||
+                  'Gemini / Gemma API credentials are not configured in user vault or server environment.'}
+              </p>
+            )}
+            {modelReadiness?.tiers && (
+              <div className="ma-artifact-meta ma-tabular" data-testid="model-readiness-tiers">
+                {(['gemma', 'flash_lite', 'vision', 'advanced'] as const).map((tierKey) => {
+                  const tier = modelReadiness.tiers?.[tierKey];
+                  if (!tier) return null;
+                  return (
+                    <span key={tierKey}>
+                      {getModelCategoryLabel(tierKey)}: <strong>{tier.modelId}</strong> ({tier.ready ? 'ready' : 'credentials needed'})
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            {environments && (
+              <div className="ma-env-grid">
+                {environments.environmentList.map((env) => (
+                  <article
+                    key={env.environment}
+                    className="ma-subpanel"
+                    data-testid={`env-card-${env.environment}`}
+                  >
+                    <div className="ma-artifact-top">
+                      <strong>{env.label}</strong>
+                      <span className="ma-verification-tag">{env.healthStatus}</span>
+                    </div>
+                    <small className="ma-muted">{env.sessionAvailability.detail}</small>
+                    <div className="ma-artifact-meta ma-tabular">
+                      <span>Supported: {env.supportedCapabilities.length}</span>
+                      <span>·</span>
+                      <span>Blocked: {env.unsupportedCapabilities.length}</span>
+                      <span>·</span>
+                      <span>Screenshots: {env.screenshotAvailability ? 'Yes' : 'No'}</span>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
 
         {/* New Autonomy Task / Workflow Composer */}
         <section className="ma-card ma-composer-card">
@@ -1693,6 +1882,14 @@ export function MobileAutonomyView({
                         <div className="ma-task-top">
                           <span className={`ma-status-dot is-${tone}`} />
                           <strong className="ma-task-title">{task.title}</strong>
+                          {(task.sourceSurface || task.source_surface) && (
+                            <span
+                              className="ma-surface-tag"
+                              data-testid={`task-surface-${task.id}`}
+                            >
+                              {task.sourceSurface || task.source_surface}
+                            </span>
+                          )}
                           <span className="ma-verification-tag">
                             {task.verificationStatus}
                           </span>
@@ -1764,7 +1961,15 @@ export function MobileAutonomyView({
                 <div className="ma-detail-header">
                   <div>
                     <div className="ma-detail-kicker">
-                      <span>{getChannelLabel(activeTask.channel)}</span>
+                      <span>{getChannelLabel(activeTask.selectedEnvironment || activeTask.channel)}</span>
+                      {(activeTask.sourceSurface || activeTask.source_surface) && (
+                        <>
+                          <span>·</span>
+                          <span className="ma-surface-tag" data-testid="detail-source-surface">
+                            from {activeTask.sourceSurface || activeTask.source_surface}
+                          </span>
+                        </>
+                      )}
                       <span>·</span>
                       <span>{activeTask.capabilityId}</span>
                       {activeTask.executionId && (
@@ -1875,6 +2080,16 @@ export function MobileAutonomyView({
                   <span className="ma-tabular">
                     Deadline: <strong>{formatCompactTime(activeTask.deadlineAt)}</strong>
                   </span>
+                  {activeTask.checkpointId && (
+                    <span className="ma-tabular">
+                      Checkpoint: <strong>{activeTask.checkpointId}</strong>
+                    </span>
+                  )}
+                  {(activeTask.errorCode || activeTask.error_code) && (
+                    <span className="ma-tabular">
+                      Error Code: <strong>{activeTask.errorCode || activeTask.error_code}</strong>
+                    </span>
+                  )}
                 </div>
 
                 {activeTask.resourceUsage && activeTask.resourceBudgets && (
@@ -2192,6 +2407,35 @@ export function MobileAutonomyView({
                       </div>
                     )}
 
+                    {activeTask.handoffRequest.candidates &&
+                      activeTask.handoffRequest.candidates.length > 0 && (
+                        <div className="ma-handoff-candidates" data-testid="handoff-candidates">
+                          <small className="ma-muted">
+                            Multiple candidates matched — choose the exact target to continue:
+                          </small>
+                          <div className="ma-callout-actions">
+                            {activeTask.handoffRequest.candidates.map((cand) => (
+                              <button
+                                key={`${cand.label}-${cand.target ?? ''}`}
+                                type="button"
+                                className="ak-secondary-btn"
+                                disabled={submittingHandoff}
+                                onClick={(e) =>
+                                  void handleResumeHandoff(
+                                    e as unknown as FormEvent,
+                                    cand.target || cand.label,
+                                  )
+                                }
+                                data-testid={`button-handoff-candidate-${cand.label}`}
+                              >
+                                <span>{cand.label}</span>
+                                {cand.detail && <small className="ma-muted"> ({cand.detail})</small>}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                     <form className="ma-handoff-form" onSubmit={handleResumeHandoff}>
                       <textarea
                         rows={2}
@@ -2263,16 +2507,29 @@ export function MobileAutonomyView({
                       </div>
                       {(activeTask.browserSessionId ||
                         typeof activeTask.metadata?.browserSessionId === 'string') && (
-                        <button
-                          type="button"
-                          className="ma-ghost-btn"
-                          disabled={reattachingBrowser}
-                          onClick={() => void handleReattachBrowser(activeTask.id)}
-                          data-testid="button-reattach-browser"
-                        >
-                          <AppIcon name="chrome.refresh" size={13} />
-                          <span>{reattachingBrowser ? 'Reattaching…' : 'Reattach Session'}</span>
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <Link
+                            href={`/eren/live/${encodeURIComponent(
+                              activeTask.browserSessionId ||
+                                (activeTask.metadata?.browserSessionId as string),
+                            )}`}
+                            className="ma-ghost-btn"
+                            data-testid="link-task-live-screen"
+                          >
+                            <AppIcon name="chrome.eye" size={13} />
+                            <span>Live Screen</span>
+                          </Link>
+                          <button
+                            type="button"
+                            className="ma-ghost-btn"
+                            disabled={reattachingBrowser}
+                            onClick={() => void handleReattachBrowser(activeTask.id)}
+                            data-testid="button-reattach-browser"
+                          >
+                            <AppIcon name="chrome.refresh" size={13} />
+                            <span>{reattachingBrowser ? 'Reattaching…' : 'Reattach Session'}</span>
+                          </button>
+                        </div>
                       )}
                     </div>
                     <CloudBrowserPreviewPanel
@@ -2347,6 +2604,19 @@ export function MobileAutonomyView({
                               </>
                             )}
                           </div>
+                          {art.mimeType.startsWith('image/') &&
+                            art.retentionPolicy !== 'ephemeral_context_only' && (
+                              <img
+                                className="ma-artifact-preview"
+                                src={`/api/mobile-autonomy/artifacts/${encodeURIComponent(art.id)}?raw=1`}
+                                alt={`${art.kind} evidence ${art.id}`}
+                                loading="lazy"
+                                data-testid={`artifact-preview-${art.id}`}
+                                onError={(e) => {
+                                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                                }}
+                              />
+                            )}
                           {art.redactedText && (
                             <pre className="ma-artifact-text">{art.redactedText}</pre>
                           )}
@@ -2365,7 +2635,9 @@ export function MobileAutonomyView({
                 {(taskDetail?.workflow?.evidenceReport ||
                   activeTask.verificationReport ||
                   activeTask.outcomeSummary ||
-                  activeTask.lastError) && (
+                  activeTask.lastError ||
+                  (activeTask.evidenceReferences && activeTask.evidenceReferences.length > 0) ||
+                  activeTask.recoveryState) && (
                   <section className="ma-subpanel" data-testid="verification-report">
                     <div className="ma-subpanel-head">
                       <h4>Evidence &amp; Verification Report</h4>
@@ -2377,6 +2649,43 @@ export function MobileAutonomyView({
                     </div>
                     {activeTask.lastError && (
                       <p className="ma-error-text">{activeTask.lastError}</p>
+                    )}
+                    {activeTask.recoveryState && Object.keys(activeTask.recoveryState).length > 0 && (
+                      <div className="ma-artifact-meta ma-tabular" data-testid="task-recovery-state">
+                        <span>
+                          Recovery:{' '}
+                          <strong>
+                            {activeTask.recoveryState.recoverable ? 'Recoverable' : 'Halted'}
+                          </strong>
+                        </span>
+                        {typeof activeTask.recoveryState.errorCode === 'string' && (
+                          <span>· Code: {activeTask.recoveryState.errorCode}</span>
+                        )}
+                        {typeof activeTask.recoveryState.recoveryAction === 'string' && (
+                          <span>· Next: {activeTask.recoveryState.recoveryAction}</span>
+                        )}
+                      </div>
+                    )}
+                    {activeTask.evidenceReferences && activeTask.evidenceReferences.length > 0 && (
+                      <div className="ma-evidence-group" data-testid="task-evidence-references">
+                        <strong>Execution Evidence References ({activeTask.evidenceReferences.length})</strong>
+                        <ul className="ma-timeline-list">
+                          {activeTask.evidenceReferences.map((ref, idx) => {
+                            const obj = typeof ref === 'string' ? { label: ref } : ref;
+                            const label =
+                              (typeof obj.type === 'string' ? obj.type : 'evidence') +
+                              (typeof obj.url === 'string' ? ` · ${obj.url}` : '') +
+                              (typeof obj.screenshotId === 'string' ? ` · ${obj.screenshotId}` : '') +
+                              (typeof obj.artifactId === 'string' ? ` · ${obj.artifactId}` : '') +
+                              (typeof obj.label === 'string' ? ` · ${obj.label}` : '');
+                            return (
+                              <li key={`${idx}-${label}`} className="ma-timeline-row">
+                                <span className="ma-event-copy ma-tabular">{label}</span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
                     )}
                     {taskDetail?.workflow?.evidenceReport ? (() => {
                       const rep = taskDetail.workflow.evidenceReport;
@@ -2658,6 +2967,14 @@ export function MobileAutonomyView({
                   <div>
                     <dt>PushManager</dt>
                     <dd>{bridge.supportsPushManager ? 'Supported' : 'Unavailable'}</dd>
+                  </div>
+                  <div>
+                    <dt>File Picker</dt>
+                    <dd>{bridge.supportsFileSelection ? 'Supported' : 'Unavailable'}</dd>
+                  </div>
+                  <div>
+                    <dt>External Handoff</dt>
+                    <dd>{bridge.supportsAuthorizedExternalLink ? 'User-Gesture Only' : 'Unavailable'}</dd>
                   </div>
                 </dl>
 

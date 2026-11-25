@@ -15,6 +15,11 @@ import {
   type SecretMetadata,
 } from '@workspace/api-client-react';
 import { AnimatedIcon, AppIcon, type SemanticIconName } from '../icons';
+import {
+  COMPOSER_GLASS_MODES,
+  useComposerAppearance,
+  type ComposerGlassStyle,
+} from '@/lib/composer-appearance';
 
 const DISABLED_CLASSIFICATION = 'DISABLED — INTENTIONALLY RESTRICTED';
 
@@ -207,6 +212,8 @@ function Overview({
       <Metric value={data.activity.length} label="Recent audit signals" />
     </div>
 
+    <TextBoxAppearanceSection notify={notify} />
+
     <section className="control-section-block">
       <div className="control-block-heading"><div><span className="control-section-kicker"><AppIcon name="chrome.network" size={12} /> MODULE INVENTORY</span><h2>Bounded surfaces</h2></div><span className="control-count">{modules.length} modules</span></div>
       <div className="control-module-grid">
@@ -219,6 +226,129 @@ function Overview({
       {data.activity.length ? <div className="control-activity-list">{data.activity.map((item, index) => <ActivityRow item={item} key={`${item.timestamp}-${item.label}-${index}`} />)}</div> : <EmptyValue text="No activity or audit records are available." />}
     </section>
   </div>;
+}
+
+function TextBoxAppearanceSection({ notify }: { notify: (message: string) => void }) {
+  const { appearance, glassStyle, setAppearance, setGlassStyle } = useComposerAppearance();
+  const isGlass = appearance === 'glass';
+  const activeModeMeta = COMPOSER_GLASS_MODES.find((item) => item.id === glassStyle) ?? COMPOSER_GLASS_MODES[0];
+
+  const handleToggleGlass = () => {
+    const next = isGlass ? 'standard' : 'glass';
+    setAppearance(next);
+    notify(
+      next === 'glass'
+        ? `Text Box Appearance: Premium Glassmorphism (${activeModeMeta.label})`
+        : 'Text Box Appearance: Standard solid surface',
+    );
+  };
+
+  const handleSelectStyle = (nextStyle: ComposerGlassStyle, label: string) => {
+    if (!isGlass) {
+      setAppearance('glass');
+    }
+    setGlassStyle(nextStyle);
+    notify(`Glassmorphism mode switched to ${label}.`);
+  };
+
+  return (
+    <section className="control-section-block tb-appearance-section" data-testid="section-textbox-appearance">
+      <div className="control-block-heading">
+        <div>
+          <span className="control-section-kicker"><AppIcon name="chrome.sparkles" size={12} /> INTERFACE / APPEARANCE</span>
+          <h2>Text Box Appearance</h2>
+        </div>
+        <span className="control-count">
+          {isGlass ? `Glass · ${activeModeMeta.label}` : 'Standard'}
+        </span>
+      </div>
+
+      <div className="tb-appearance-card">
+        <div className="tb-appearance-toggle-row">
+          <div className="tb-appearance-copy">
+            <strong>Premium Glassmorphism</strong>
+            <small>
+              {isGlass
+                ? 'Translucent layered glass surface with backdrop blur and specular edges.'
+                : 'Disabled — using clean, solid-surface Standard Appearance.'}
+            </small>
+          </div>
+          <div className="tb-appearance-controls">
+            <div className="tb-appearance-segmented" role="group" aria-label="Text Box Appearance mode">
+              <button
+                type="button"
+                className={`tb-appearance-pill ${isGlass ? 'is-active' : ''}`}
+                onClick={() => {
+                  if (!isGlass) handleToggleGlass();
+                }}
+                aria-pressed={isGlass}
+                data-testid="button-appearance-glass"
+              >
+                Glassmorphism
+              </button>
+              <button
+                type="button"
+                className={`tb-appearance-pill ${!isGlass ? 'is-active' : ''}`}
+                onClick={() => {
+                  if (isGlass) handleToggleGlass();
+                }}
+                aria-pressed={!isGlass}
+                data-testid="button-appearance-standard"
+              >
+                Standard
+              </button>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={isGlass}
+              aria-label="Toggle Premium Glassmorphism"
+              className={`tb-appearance-switch ${isGlass ? 'is-on' : ''}`}
+              onClick={handleToggleGlass}
+              data-testid="toggle-textbox-glassmorphism"
+            >
+              <span className="tb-appearance-switch-thumb" />
+            </button>
+          </div>
+        </div>
+
+        <div className={`tb-glass-modes-wrap ${!isGlass ? 'is-disabled' : ''}`}>
+          <div className="tb-glass-modes-head">
+            <span>Glassmorphism Mode</span>
+            <small>{isGlass ? activeModeMeta.description : 'Switch to Glassmorphism above to customize glass style.'}</small>
+          </div>
+          <div className="tb-glass-modes-grid" role="radiogroup" aria-label="Glassmorphism style mode">
+            {COMPOSER_GLASS_MODES.map((option) => {
+              const selected = isGlass && glassStyle === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={!isGlass}
+                  className={`tb-glass-mode-card is-${option.id} ${selected ? 'is-selected' : ''}`}
+                  onClick={() => handleSelectStyle(option.id, option.label)}
+                  data-testid={`button-glass-mode-${option.id}`}
+                >
+                  <span className={`tb-glass-swatch is-${option.id}`} aria-hidden="true">
+                    <span className="tb-glass-swatch-bar" />
+                  </span>
+                  <span className="tb-glass-mode-meta">
+                    <span className="tb-glass-mode-title">
+                      <strong>{option.label}</strong>
+                      <em>{option.tag}</em>
+                    </span>
+                    <small>{option.description}</small>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
 }
 
 function ModuleSummary({ module, onSelect }: { module: ControlCenterModule; onSelect: (id: string) => void }) {
