@@ -1,5 +1,8 @@
 import { recoverInterruptedErenSessionsOnStartup } from "./eren/eren-service";
-import { defaultCloudBrowserManager } from "./eren/browser";
+import {
+  createLiveStreamWebSocketUpgradeHandler,
+  defaultCloudBrowserManager,
+} from "./eren/browser";
 import {
   recoverInterruptedMobileAutonomyTasks,
   startMobileAutonomyWorker,
@@ -71,6 +74,8 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return result;
 }
 
+let devViteServer: { close: () => Promise<void> } | null = null;
+
 if (process.env.NODE_ENV !== "production") {
   const viteModuleName = "vite";
   const vitePkg = (await import(viteModuleName)) as {
@@ -92,10 +97,12 @@ if (process.env.NODE_ENV !== "production") {
     server: {
       middlewareMode: true,
       hmr: false,
+      ws: false,
       watch: null,
     },
     appType: "spa",
   });
+  devViteServer = vite;
   setDevFrontendMiddleware(vite.middlewares);
 }
 
@@ -114,7 +121,13 @@ const server = app.listen(port, "0.0.0.0", (err) => {
   });
 });
 
+const handleCloudBrowserLiveWebSocketUpgrade =
+  createLiveStreamWebSocketUpgradeHandler(defaultCloudBrowserManager.liveStream);
+
 server.on("upgrade", (req, socket, head) => {
+  if (handleCloudBrowserLiveWebSocketUpgrade(req, socket as net.Socket, head)) {
+    return;
+  }
   if (handleErenPreviewWebSocketUpgrade(req, socket as net.Socket, head)) {
     return;
   }
@@ -225,7 +238,16 @@ server.on("upgrade", (req, socket, head) => {
   })();
 });
 
+let shuttingDown = false;
 const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const forceExitTimer = setTimeout(() => {
+    process.exit(0);
+  }, 2000);
+  forceExitTimer.unref();
+
+  await devViteServer?.close().catch(() => undefined);
   await stopMobileAutonomyWorker().catch(() => undefined);
   await defaultCloudBrowserManager.shutdownGracefully().catch(() => undefined);
   stopAllRunningProcesses();
@@ -233,8 +255,10 @@ const shutdown = async () => {
   disposeAllLanguageServices();
   await stopAllCodeServerInstances().catch(() => undefined);
   server.close(() => {
+    clearTimeout(forceExitTimer);
     process.exit(0);
   });
+  server.closeAllConnections?.();
 };
 
 process.on("SIGTERM", () => void shutdown());

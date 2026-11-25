@@ -102,6 +102,8 @@ async function buildAll() {
       "puppeteer-core",
       "electron",
       "typescript",
+      "@modelcontextprotocol/sdk",
+      "@modelcontextprotocol/sdk/*",
     ],
     sourcemap: "linked",
     plugins: [
