@@ -11,6 +11,7 @@ import {
 } from '../test-dist/mobile-autonomy-page.mjs';
 import {
   UNSUPPORTED_BROWSER_ANDROID_CAPABILITIES,
+  buildWebSessionCapabilitiesPayload,
   detectAndroidWebBridge,
 } from '../test-dist/android-web-bridge.mjs';
 
@@ -63,22 +64,118 @@ test('REAL PWA manifest & service worker meet Android Chrome installability & Sh
   const swCode = fs.readFileSync(swPath, 'utf8');
   assert.match(swCode, /cosmic-share-target-v1/);
   assert.match(swCode, /\/api\//);
+
+  const indexHtml = fs.readFileSync(path.resolve(PUBLIC_DIR, '../index.html'), 'utf8');
+  assert.match(indexHtml, /apple-mobile-web-app-capable/);
+  assert.match(indexHtml, /apple-mobile-web-app-title/);
+  assert.match(indexHtml, /rel="manifest"/);
 });
 
-test('REAL Android Web Bridge feature detection reports SSR-safe baseline and unsupported OS boundaries', () => {
+test('REAL Android Web Bridge feature detection reports SSR-safe baseline, audited flags, and unsupported OS boundaries', () => {
   const caps = detectAndroidWebBridge();
   assert.equal(caps.platform, 'other');
   assert.equal(caps.supportsServiceWorker, false);
-  assert.ok(
-    UNSUPPORTED_BROWSER_ANDROID_CAPABILITIES.some((c) => c.id === 'android_screen_capture'),
-  );
-  assert.ok(
-    UNSUPPORTED_BROWSER_ANDROID_CAPABILITIES.some((c) => c.id === 'silent_native_app_control'),
-  );
+  assert.equal(caps.supportsFileSelection, false);
+  assert.equal(caps.supportsAuthorizedExternalLink, false);
+  assert.equal(caps.supportsUserMediatedAuthHandoff, false);
+  assert.equal(caps.supportsInstallPrompt, false);
+  assert.equal(caps.supportsClipboardReadPermissionCheck, false);
+
+  const payload = buildWebSessionCapabilitiesPayload(caps);
+  assert.equal(payload.fileSelection, false);
+  assert.equal(payload.authorizedExternalLink, false);
+  assert.equal(payload.userMediatedAuthHandoff, false);
+
+  for (const requiredId of [
+    'silent_native_instagram_control',
+    'android_screen_capture',
+    'silent_native_app_control',
+    'sms_interception',
+    'notification_interception',
+    'background_webview_automation',
+    'cross_app_private_storage_access',
+  ]) {
+    assert.ok(
+      UNSUPPORTED_BROWSER_ANDROID_CAPABILITIES.some((c) => c.id === requiredId),
+      `Expected unsupported browser/Android capability '${requiredId}'`,
+    );
+  }
 });
 
-test('FIXTURE /mobile-autonomy SSR renders human handoff, visual redaction evidence, approvals, and action trace cleanly', () => {
+test('FIXTURE /mobile-autonomy SSR renders environment orchestrator, sourceSurface, inline screenshot preview, handoff, redaction, and trace', () => {
   const html = renderMobileAutonomy({
+    initialEnvironments: {
+      discoveredAt: '2026-11-24T00:00:00.000Z',
+      cloudBrowserActiveCount: 1,
+      modelReadiness: {
+        available: false,
+        hasCredentials: false,
+        credentialSource: 'none',
+        errorCode: 'MISSING_MODEL_CREDENTIALS',
+        message: 'Gemini / Gemma API credentials are not configured in user vault or server environment.',
+        tiers: {
+          gemma: { modelId: 'gemma-4-31b-it', apiModelId: 'gemma-4-31b-it', supportsVision: false, ready: false },
+          flash_lite: { modelId: 'gemini-3.5-flash-lite', apiModelId: 'gemini-2.5-flash-lite', supportsVision: true, ready: false },
+          vision: { modelId: 'gemini-4-hydrogen', apiModelId: 'gemini-2.5-flash', supportsVision: true, ready: false },
+          advanced: { modelId: 'gemini-4-hydrogen', apiModelId: 'gemini-2.5-flash', supportsVision: true, ready: false },
+        },
+      },
+      environments: {},
+      environmentList: [
+        {
+          environment: 'CLOUD_BROWSER',
+          label: 'Cloud Browser (Visual Computer Use)',
+          supportedCapabilities: ['cloud_browser.computer_use'],
+          unsupportedCapabilities: ['native_android_app_control'],
+          authRequirements: [],
+          sessionAvailability: { available: true, activeSessionCount: 1, status: 'ready', detail: 'Chromium ready' },
+          screenshotAvailability: true,
+          inputActionSupport: ['coordinate_mouse_click'],
+          executionLimitations: [],
+          permissionRequirements: [],
+          healthStatus: 'healthy',
+        },
+        {
+          environment: 'ANDROID_WEB_BRIDGE',
+          label: 'Android Chrome PWA Bridge',
+          supportedCapabilities: ['android_web_bridge.open_link'],
+          unsupportedCapabilities: ['android_screen_capture'],
+          authRequirements: [],
+          sessionAvailability: { available: true, activeSessionCount: 1, status: 'ready', detail: 'PWA connected' },
+          screenshotAvailability: false,
+          inputActionSupport: ['web_share_user_gesture'],
+          executionLimitations: [],
+          permissionRequirements: [],
+          healthStatus: 'healthy',
+        },
+        {
+          environment: 'OFFICIAL_API',
+          label: 'Official OAuth / Graph API Connectors',
+          supportedCapabilities: ['official.webhook_dispatch'],
+          unsupportedCapabilities: [],
+          authRequirements: [],
+          sessionAvailability: { available: false, activeSessionCount: 0, status: 'none', detail: 'Optional connector' },
+          screenshotAvailability: false,
+          inputActionSupport: [],
+          executionLimitations: [],
+          permissionRequirements: [],
+          healthStatus: 'degraded',
+        },
+        {
+          environment: 'HUMAN_HANDOFF',
+          label: 'Human Handoff & Evidence Collaboration',
+          supportedCapabilities: ['human_handoff.request_action'],
+          unsupportedCapabilities: [],
+          authRequirements: [],
+          sessionAvailability: { available: true, activeSessionCount: 1, status: 'ready', detail: 'Always ready' },
+          screenshotAvailability: false,
+          inputActionSupport: ['user_confirmation'],
+          executionLimitations: [],
+          permissionRequirements: [],
+          healthStatus: 'healthy',
+        },
+      ],
+    },
     initialTasks: [
       {
         id: 'task-handoff-1',
@@ -88,6 +185,8 @@ test('FIXTURE /mobile-autonomy SSR renders human handoff, visual redaction evide
         goal: 'Post update to personal IG account',
         status: 'WAITING_FOR_USER',
         channel: 'HUMAN_HANDOFF',
+        selectedEnvironment: 'HUMAN_HANDOFF',
+        sourceSurface: 'pwa',
         capabilityId: 'handoff.user_assisted',
         verificationStatus: 'NOT_VERIFIED',
         currentStep: 'Waiting for user completion',
@@ -100,6 +199,8 @@ test('FIXTURE /mobile-autonomy SSR renders human handoff, visual redaction evide
         outputTokensUsed: 50,
         tokenBudget: 25000,
         deadlineAt: '2026-11-22T18:00:00.000Z',
+        checkpointId: 'cp-1',
+        errorCode: null,
         pendingApproval: null,
         handoffRequest: {
           instruction: 'Open Instagram, post the story, and attach a confirmation screenshot.',
@@ -124,6 +225,8 @@ test('FIXTURE /mobile-autonomy SSR renders human handoff, visual redaction evide
         goal: 'Post update to personal IG account',
         status: 'WAITING_FOR_USER',
         channel: 'HUMAN_HANDOFF',
+        selectedEnvironment: 'HUMAN_HANDOFF',
+        sourceSurface: 'pwa',
         capabilityId: 'handoff.user_assisted',
         verificationStatus: 'NOT_VERIFIED',
         currentStep: 'Waiting for user completion',
@@ -136,6 +239,8 @@ test('FIXTURE /mobile-autonomy SSR renders human handoff, visual redaction evide
         outputTokensUsed: 50,
         tokenBudget: 25000,
         deadlineAt: '2026-11-22T18:00:00.000Z',
+        checkpointId: 'cp-1',
+        errorCode: null,
         pendingApproval: null,
         handoffRequest: {
           instruction: 'Open Instagram, post the story, and attach a confirmation screenshot.',
@@ -143,7 +248,19 @@ test('FIXTURE /mobile-autonomy SSR renders human handoff, visual redaction evide
           safeUriType: 'https',
           requiresScreenshot: true,
           reason: 'Personal Instagram accounts are unsupported by Meta Graph API.',
+          candidates: [
+            { label: 'Anshuu Sharma', detail: '@anshuu.sharma', target: '@anshuu.sharma' },
+            { label: 'Anshuu Verma', detail: '@anshuu.v', target: '@anshuu.v' },
+          ],
           requestedAt: '2026-11-22T12:00:00.000Z',
+        },
+        evidenceReferences: [
+          { type: 'observation', screenshotId: 'shot-live-01', url: 'https://www.instagram.com/' },
+        ],
+        recoveryState: {
+          recoverable: true,
+          errorCode: 'HUMAN_HANDOFF_REQUIRED',
+          recoveryAction: 'complete_user_handoff',
         },
         outcomeSummary: null,
         lastError: null,
@@ -244,6 +361,19 @@ test('FIXTURE /mobile-autonomy SSR renders human handoff, visual redaction evide
   });
 
   assert.match(html, /Mobile Autonomy Console/);
+  assert.match(html, /Unified Execution Environments/);
+  assert.match(html, /data-testid="env-card-CLOUD_BROWSER"/);
+  assert.match(html, /MISSING_MODEL_CREDENTIALS/);
+  assert.match(html, /Gemini \/ Gemma API credentials are not configured/);
+  assert.match(html, /data-testid="model-readiness-tiers"/);
+  assert.match(html, /data-testid="handoff-candidates"/);
+  assert.match(html, /Anshuu Sharma/);
+  assert.match(html, /data-testid="task-evidence-references"/);
+  assert.match(html, /shot-live-01/);
+  assert.match(html, /data-testid="task-recovery-state"/);
+  assert.match(html, /data-testid="task-surface-task-handoff-1"/);
+  assert.match(html, /data-testid="artifact-preview-art-1"/);
+  assert.match(html, /\/api\/mobile-autonomy\/artifacts\/art-1\?raw=1/);
   assert.match(html, /Human Handoff Step Required/);
   assert.match(html, /https:\/\/www\.instagram\.com\//);
   assert.match(html, /Redactions: 1/);
