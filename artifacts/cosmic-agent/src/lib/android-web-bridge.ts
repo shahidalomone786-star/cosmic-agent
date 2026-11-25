@@ -22,6 +22,11 @@ export interface AndroidWebBridgeCapabilities {
   notificationPermission: NotificationPermission | 'unsupported';
   supportsPushManager: boolean;
   supportsClipboardWrite: boolean;
+  supportsFileSelection: boolean;
+  supportsAuthorizedExternalLink: boolean;
+  supportsUserMediatedAuthHandoff: boolean;
+  supportsInstallPrompt: boolean;
+  supportsClipboardReadPermissionCheck: boolean;
   online: boolean;
   platform: 'android_chrome' | 'desktop_browser' | 'pwa_standalone' | 'other';
 }
@@ -38,24 +43,39 @@ export interface PendingSharedContext {
 
 export const UNSUPPORTED_BROWSER_ANDROID_CAPABILITIES = [
   {
+    id: 'silent_native_instagram_control',
+    label: 'Silent control of native Instagram app',
+    reason: 'Websites and Android Chrome PWAs cannot silently read, tap, or send messages inside the installed native Instagram app.',
+  },
+  {
     id: 'android_screen_capture',
-    label: 'Arbitrary phone screen capture (getDisplayMedia)',
-    reason: 'Android Chrome does not support capturing the device screen or external native apps via WebRTC getDisplayMedia.',
+    label: 'Unrestricted Android screen capture (getDisplayMedia)',
+    reason: 'Android Chrome does not support continuous or background capture of the device screen or external native apps via WebRTC getDisplayMedia.',
   },
   {
     id: 'silent_native_app_control',
-    label: 'Silent control of third-party Android apps',
+    label: 'Arbitrary native Android application control',
     reason: 'Web apps and PWAs run inside the browser sandbox and have zero AccessibilityService or UI injection access.',
   },
   {
-    id: 'sms_notification_interception',
-    label: 'SMS, OTP, or system notification interception',
-    reason: 'Restricted by Android OS security boundaries; Cosmic Agent never reads SMS or system notifications.',
+    id: 'sms_interception',
+    label: 'SMS interception',
+    reason: 'Restricted by Android OS security boundaries; Cosmic Agent never reads SMS messages or OTP codes.',
+  },
+  {
+    id: 'notification_interception',
+    label: 'System notification interception',
+    reason: 'Web browsers and PWAs cannot intercept or read Android system notifications from other applications.',
   },
   {
     id: 'background_webview_automation',
-    label: 'Unrestricted background native device tasks',
-    reason: 'Installing the PWA adds home-screen launch and Share Target receipt only—it never grants elevated OS permissions.',
+    label: 'Unrestricted background automation',
+    reason: 'Installing the PWA adds home-screen launch and Share Target receipt only—it never grants elevated OS permissions or silent background device automation.',
+  },
+  {
+    id: 'cross_app_private_storage_access',
+    label: "Access to another application's private session or storage",
+    reason: 'Origin and OS sandboxes prevent a PWA from reading cookies, tokens, files, or private storage from any other installed application.',
   },
 ] as const;
 
@@ -74,6 +94,11 @@ export function detectAndroidWebBridge(): AndroidWebBridgeCapabilities {
       notificationPermission: 'unsupported',
       supportsPushManager: false,
       supportsClipboardWrite: false,
+      supportsFileSelection: false,
+      supportsAuthorizedExternalLink: false,
+      supportsUserMediatedAuthHandoff: false,
+      supportsInstallPrompt: false,
+      supportsClipboardReadPermissionCheck: false,
       online: true,
       platform: 'other',
     };
@@ -105,6 +130,14 @@ export function detectAndroidWebBridge(): AndroidWebBridgeCapabilities {
     supportsNotificationApi ? Notification.permission : 'unsupported';
   const supportsPushManager = 'PushManager' in window;
   const supportsClipboardWrite = Boolean(navigator.clipboard?.writeText);
+  const supportsFileSelection = typeof document !== 'undefined';
+  const supportsAuthorizedExternalLink = true;
+  const supportsUserMediatedAuthHandoff = true;
+  const supportsInstallPrompt = 'onbeforeinstallprompt' in window && !isStandalonePwa;
+  const supportsClipboardReadPermissionCheck = Boolean(
+    typeof navigator.permissions?.query === 'function' &&
+      typeof navigator.clipboard?.readText === 'function',
+  );
   const online = typeof navigator.onLine === 'boolean' ? navigator.onLine : true;
 
   const platform: AndroidWebBridgeCapabilities['platform'] = isStandalonePwa
@@ -128,8 +161,32 @@ export function detectAndroidWebBridge(): AndroidWebBridgeCapabilities {
     notificationPermission,
     supportsPushManager,
     supportsClipboardWrite,
+    supportsFileSelection,
+    supportsAuthorizedExternalLink,
+    supportsUserMediatedAuthHandoff,
+    supportsInstallPrompt,
+    supportsClipboardReadPermissionCheck,
     online,
     platform,
+  };
+}
+
+export function buildWebSessionCapabilitiesPayload(
+  bridge: AndroidWebBridgeCapabilities,
+): Record<string, unknown> {
+  return {
+    serviceWorker: bridge.supportsServiceWorker,
+    webShare: bridge.supportsWebShare,
+    shareFiles: bridge.supportsShareFiles,
+    notifications: bridge.notificationPermission,
+    pushManager: bridge.supportsPushManager,
+    clipboardWrite: bridge.supportsClipboardWrite,
+    fileSelection: bridge.supportsFileSelection,
+    authorizedExternalLink: bridge.supportsAuthorizedExternalLink,
+    userMediatedAuthHandoff: bridge.supportsUserMediatedAuthHandoff,
+    installPrompt: bridge.supportsInstallPrompt,
+    clipboardReadPermissionCheck: bridge.supportsClipboardReadPermissionCheck,
+    online: bridge.online,
   };
 }
 
@@ -147,7 +204,7 @@ export function useAndroidWebBridge() {
     const handleBeforeInstallPrompt = (event: Event) => {
       event.preventDefault();
       setDeferredPrompt(event as BeforeInstallPromptEvent);
-      refresh();
+      setCapabilities({ ...detectAndroidWebBridge(), supportsInstallPrompt: true });
     };
     const handleAppInstalled = () => {
       setDeferredPrompt(null);
@@ -193,7 +250,10 @@ export function useAndroidWebBridge() {
   }, []);
 
   return {
-    capabilities,
+    capabilities: {
+      ...capabilities,
+      supportsInstallPrompt: Boolean(deferredPrompt) || capabilities.supportsInstallPrompt,
+    },
     canPromptInstall: Boolean(deferredPrompt) && !capabilities.isStandalonePwa,
     installing,
     promptInstall,

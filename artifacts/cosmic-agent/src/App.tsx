@@ -14,6 +14,8 @@ import {
 import { ErrorBoundary } from '@/components/error-boundary';
 import { reportBrowserError } from '@/components/browser-error-overlay';
 import { captureSessionFromResponse, getStoredSessionToken, withSessionInit } from '@/lib/session-token';
+import { useComposerAppearance } from '@/lib/composer-appearance';
+import { useAndroidWebBridge } from '@/lib/android-web-bridge';
 import { RepositoryPanel, type RepositoryRef } from '@/components/repository-panel';
 import { ResourceStatusPanel } from '@/components/resource-status-panel';
 import { Toaster } from '@/components/ui/toaster';
@@ -50,6 +52,9 @@ const NarrativeRun = lazy(() => import('@/components/narrative-run').then((modul
 const DevIconsPage = lazy(() => import('@/pages/dev-icons'));
 const VisualFoundryPage = lazy(() => import('@/pages/visual-foundry'));
 const MobileAutonomyPage = lazy(() => import('@/pages/mobile-autonomy'));
+const ErenLivePage = lazy(() => import('@/pages/eren-live'));
+const MemoryPage = lazy(() => import('@/pages/memory'));
+const McpStorePage = lazy(() => import('@/pages/mcp-store'));
 
 const queryClient = new QueryClient();
 type Role = 'user' | 'assistant';
@@ -70,6 +75,31 @@ type RuntimeSession = AgentSession & {
   workerState: { completedToolIds: Record<string, string[]> };
 };
 type ComposerMode = 'chat' | 'agent' | 'ruflo' | 'antigravity' | 'eren' | 'independent-agent';
+type SyncedAutonomyTaskSummary = {
+  id: string;
+  title: string;
+  goal: string;
+  status: string;
+  channel: string;
+  selectedEnvironment?: string | null;
+  sourceSurface?: 'website' | 'pwa' | 'api';
+  verificationStatus?: string;
+  stepCount: number;
+  maxSteps: number;
+  errorCode?: string | null;
+  lastError?: string | null;
+  pendingApproval?: {
+    summary: string;
+    paramsHash?: string;
+    riskTier?: string;
+  } | null;
+  handoffRequest?: {
+    instruction: string;
+    reason?: string;
+    targetUrl?: string | null;
+  } | null;
+  updatedAt: string;
+};
 type RufloActivity = { label: string; status: 'active' | 'complete' | 'failed'; timestamp: string };
 type RufloClientSession = {
   id: string;
@@ -293,12 +323,7 @@ function AnonymousPrompt() {
 function ComposerModePicker({ mode, open, isRunning = false, onToggle, onChange }: { mode: ComposerMode; open: boolean; isRunning?: boolean; onToggle: () => void; onChange: (mode: ComposerMode) => void }) {
   const label = mode === 'ruflo' ? 'Ruflo Mode' : mode === 'agent' ? 'Normal Agent' : mode === 'antigravity' ? 'Antigravity' : mode === 'eren' ? 'Eren' : mode === 'independent-agent' ? 'Agent Mode' : 'Chat';
   const options: Array<{ value: ComposerMode; label: string; description: string; icon: ReactNode; disabled?: boolean; badge?: string }> = [
-    { value: 'chat', label: 'Chat', description: 'Conversation and technical reasoning', icon: <AppIcon name="modes.chat" size={13} /> },
-    { value: 'agent', label: 'Normal Agent', description: 'Incomplete agent — maybe available in the future', icon: <AppIcon name="modes.agent" size={13} />, disabled: true, badge: 'Incomplete' },
-    { value: 'ruflo', label: 'Ruflo Mode', description: 'Bounded inspection, approval-gated changes', icon: <AppIcon name="modes.ruflo" size={13} /> },
-    { value: 'antigravity', label: 'Antigravity', description: 'Read your project and propose approval-gated changes', icon: <AppIcon name="modes.antigravity" size={13} /> },
     { value: 'eren', label: 'Eren', description: 'Eren: fast single agent, edits files directly, undo available', icon: <AppIcon name="modes.eren" size={13} /> },
-    { value: 'independent-agent', label: 'Agent Mode', description: 'Incomplete agent — maybe available in the future', icon: <AppIcon name="modes.independent-agent" size={13} />, disabled: true, badge: 'Incomplete' },
   ];
   const activeOption = options.find((opt) => opt.value === mode);
   const triggerIcon = isRunning
@@ -360,7 +385,7 @@ function GitHubSettings({ onClose, onBack, notify, embedded = false }: { onClose
   return <aside className={`settings-panel ${embedded ? 'control-center-embedded-settings' : ''}`}><div className="settings-head"><div><span className="repo-kicker"><AppIcon name="chrome.settings" size={12} /> {embedded ? 'Control Center / Integrations' : 'Settings'}</span><strong>Integrations</strong></div><div className="settings-head-actions">{onBack && <button className="icon-button" onClick={onBack} aria-label="Back to integrations overview"><AppIcon name="chrome.back" size={16} /></button>}<button className="icon-button" onClick={onClose} aria-label="Close settings"><AppIcon name="chrome.close" size={17} /></button></div></div><div className="settings-content"><div className="integration-title"><AppIcon name="chrome.github" size={22} /><div><strong>GitHub</strong><small>Repository access for private projects</small></div><span className={`integration-status ${status?.status ?? 'not_connected'}`}>{label}</span></div><form className="github-form" onSubmit={save}><label>GitHub Personal Access Token<input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder="ghp_••••••••••••" autoComplete="off" required /></label><small className="settings-note"><AppIcon name="chrome.key" size={13} /> Encrypted on the server. It never appears in responses, logs, or agent context.</small><div className="settings-actions"><button className="settings-primary" disabled={busy || !token.trim()}>{busy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={14} /> : null}Save</button>{status?.status !== 'not_connected' && <><button type="button" className="settings-button" onClick={() => void validate()} disabled={busy}>Validate</button><button type="button" className="settings-danger" onClick={() => void remove()} disabled={busy}>Remove</button></>}</div></form>{error && <div className="auth-error" role="alert">{error}</div>}</div></aside>;
 }
 
-function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview, onBrowseFiles, onConnectRepository, onOpenLibrary, onOpenVisualFoundry, onOpenMobileAutonomy }: {
+function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview, onBrowseFiles, onConnectRepository, onOpenLibrary, onOpenVisualFoundry, onOpenMobileAutonomy, onOpenLiveCockpit, onOpenMemory, onOpenMcpStore }: {
   open: boolean;
   repository: RepositoryRef | null;
   previewProposalId: string;
@@ -371,6 +396,9 @@ function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview
   onOpenLibrary: () => void;
   onOpenVisualFoundry: () => void;
   onOpenMobileAutonomy: () => void;
+  onOpenLiveCockpit: () => void;
+  onOpenMemory: () => void;
+  onOpenMcpStore: () => void;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -423,6 +451,21 @@ function ExploreDialog({ open, repository, previewProposalId, onClose, onPreview
           <p>Orchestrate durable multi-channel tasks across Cloud Browser, Official APIs, Android Web Bridge, and Human Handoff.</p>
           <div className="explore-source-actions">
             <button type="button" className="explore-primary" onClick={onOpenMobileAutonomy} data-testid="button-explore-mobile-autonomy"><AppIcon name="chrome.smartphone" size={14} /> Open Mobile Autonomy</button>
+            <button type="button" className="explore-secondary" onClick={onOpenLiveCockpit} data-testid="button-explore-live-cockpit"><AppIcon name="chrome.eye" size={14} /> Live Cockpit</button>
+          </div>
+        </article>
+        <article className="explore-source-card memory">
+          <div className="explore-source-heading"><div className="explore-source-mark"><AppIcon name="tools.thinking" size={15} /></div><div><strong>Memory &amp; Intelligence</strong><span>Personal Memory · Project Snapshots · Adaptive Continuity</span></div></div>
+          <p>Inspect, search, edit, or erase encrypted user preferences, project decisions, continuity snapshots, and learned workflows.</p>
+          <div className="explore-source-actions">
+            <button type="button" className="explore-primary" onClick={onOpenMemory} data-testid="button-explore-memory"><AppIcon name="tools.thinking" size={14} /> Open Memory &amp; Intelligence</button>
+          </div>
+        </article>
+        <article className="explore-source-card mcp-store">
+          <div className="explore-source-heading"><div className="explore-source-mark"><AppIcon name="chrome.plug" size={15} /></div><div><strong>MCP Marketplace</strong><span>Official &amp; Custom MCP · Per-Tool Consent · Audit Log</span></div></div>
+          <p>Discover curated and custom HTTPS MCP servers, manage KeyVault credentials, approve tool schemas, and inspect unified capabilities.</p>
+          <div className="explore-source-actions">
+            <button type="button" className="explore-primary" onClick={onOpenMcpStore} data-testid="button-explore-mcp-store"><AppIcon name="chrome.plug" size={14} /> Open MCP Marketplace</button>
           </div>
         </article>
       </div>
@@ -462,13 +505,33 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [composerMode, setComposerMode] = useState<ComposerMode>(() => {
     try {
       const saved = localStorage.getItem(composerModeKey);
-      if (saved === 'eren' || saved === 'chat' || saved === 'ruflo' || saved === 'antigravity') {
+      if (saved === 'eren') {
         return saved;
       }
     } catch { /* ignore */ }
-    return 'chat';
+    return 'eren';
   });
   const [composerMenuOpen, setComposerMenuOpen] = useState(false);
+  const { appearance: composerAppearance, glassStyle: composerGlassStyle } = useComposerAppearance();
+  const [isComposerExpanded, setIsComposerExpanded] = useState(false);
+  const [composerMenuOverflowReady, setComposerMenuOverflowReady] = useState(false);
+  const composerFormRef = useRef<HTMLFormElement>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const expandComposer = (focusInput = true) => {
+    setIsComposerExpanded(true);
+    if (focusInput) {
+      window.requestAnimationFrame(() => {
+        composerTextareaRef.current?.focus({ preventScroll: true });
+      });
+    }
+  };
+  const collapseComposer = () => {
+    setComposerMenuOpen(false);
+    setModelOpen(false);
+    setComposerMenuOverflowReady(false);
+    setIsComposerExpanded(false);
+    composerTextareaRef.current?.blur();
+  };
   const [proposal, setProposal] = useState<ChangeProposal | null>(null);
   const [proposalRequest, setProposalRequest] = useState('');
   const [isProposing, setIsProposing] = useState(false);
@@ -522,6 +585,16 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [contextPaths, setContextPaths] = useState<string[]>([]);
   const [repositoryOpen, setRepositoryOpen] = useState(false);
   const [resourceOpen, setResourceOpen] = useState(false);
+  const [syncedTasksOpen, setSyncedTasksOpen] = useState(false);
+  const [syncedTasks, setSyncedTasks] = useState<SyncedAutonomyTaskSummary[]>([]);
+  const [syncedTaskGoal, setSyncedTaskGoal] = useState('');
+  const [syncedTaskLaunching, setSyncedTaskLaunching] = useState(false);
+  const {
+    capabilities: pwaBridge,
+    canPromptInstall: canInstallApp,
+    installing: installingApp,
+    promptInstall: triggerPwaInstall,
+  } = useAndroidWebBridge();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
@@ -672,6 +745,41 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   };
 
   useEffect(() => {
+    if (!isComposerExpanded) {
+      setComposerMenuOverflowReady(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setComposerMenuOverflowReady(true), 240);
+    return () => window.clearTimeout(timer);
+  }, [isComposerExpanded]);
+
+  useEffect(() => {
+    const el = composerTextareaRef.current;
+    if (!el) return;
+    if (!isComposerExpanded) {
+      el.style.height = '';
+      return;
+    }
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(180, Math.max(52, el.scrollHeight))}px`;
+  }, [draft, isComposerExpanded]);
+
+  useEffect(() => {
+    if (!isComposerExpanded) return;
+    const onPointerDownOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (composerFormRef.current?.contains(target)) return;
+      if (target.closest('.composer-mode-menu, .model-menu')) return;
+      if (draft.trim() || composerMenuOpen || modelOpen || exploreOpen || libraryOpen || settingsOpen) return;
+      setComposerMenuOverflowReady(false);
+      setIsComposerExpanded(false);
+    };
+    window.addEventListener('mousedown', onPointerDownOutside);
+    return () => window.removeEventListener('mousedown', onPointerDownOutside);
+  }, [isComposerExpanded, draft, composerMenuOpen, modelOpen, exploreOpen, libraryOpen, settingsOpen]);
+
+  useEffect(() => {
     if (!modelOpen && !composerMenuOpen) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -726,6 +834,117 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   useEffect(() => {
     void loadVisualAttachments(projectId);
   }, [projectId, user.id]);
+
+  const loadSyncedTasks = async () => {
+    try {
+      const res = await apiJson<{ tasks: SyncedAutonomyTaskSummary[] }>('/api/mobile-autonomy/tasks');
+      setSyncedTasks(res.tasks ?? []);
+    } catch {
+      // Quiet background sync; Mobile Autonomy stays authoritative
+    }
+  };
+
+  useEffect(() => {
+    void loadSyncedTasks();
+    const onFocusOrOnline = () => {
+      void loadSyncedTasks();
+    };
+    window.addEventListener('focus', onFocusOrOnline);
+    window.addEventListener('online', onFocusOrOnline);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadSyncedTasks();
+      }
+    }, 15_000);
+    return () => {
+      window.removeEventListener('focus', onFocusOrOnline);
+      window.removeEventListener('online', onFocusOrOnline);
+      window.clearInterval(interval);
+    };
+  }, [user.id, projectId]);
+
+  useEffect(() => {
+    if (syncedTasksOpen) {
+      void loadSyncedTasks();
+    }
+  }, [syncedTasksOpen]);
+
+  const syncedNeedsActionCount = useMemo(
+    () =>
+      syncedTasks.filter(
+        (t) =>
+          t.status === 'WAITING_FOR_USER' ||
+          t.status === 'WAITING_FOR_APPROVAL' ||
+          t.status === 'RECOVERY_PENDING',
+      ).length,
+    [syncedTasks],
+  );
+  const syncedActiveCount = useMemo(
+    () =>
+      syncedTasks.filter(
+        (t) => t.status !== 'COMPLETED' && t.status !== 'FAILED' && t.status !== 'CANCELLED',
+      ).length,
+    [syncedTasks],
+  );
+
+  const launchSyncedWebsiteTask = async (event: FormEvent) => {
+    event.preventDefault();
+    const goal = syncedTaskGoal.trim();
+    if (!goal || syncedTaskLaunching) return;
+    setSyncedTaskLaunching(true);
+    try {
+      const created = await apiJson<{ task: SyncedAutonomyTaskSummary }>('/api/mobile-autonomy/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          goal,
+          projectId,
+          sourceSurface: 'website',
+          autoExecute: true,
+        }),
+      });
+      setSyncedTaskGoal('');
+      await loadSyncedTasks();
+      notify(`Synced task routed via ${created.task.selectedEnvironment || created.task.channel}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to launch synced task.');
+    } finally {
+      setSyncedTaskLaunching(false);
+    }
+  };
+
+  const actOnSyncedTask = async (taskId: string, action: 'pause' | 'resume' | 'cancel' | 'advance') => {
+    try {
+      await apiJson(`/api/mobile-autonomy/tasks/${encodeURIComponent(taskId)}/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      await loadSyncedTasks();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : `Could not ${action} task.`);
+    }
+  };
+
+  const decideSyncedApproval = async (
+    task: SyncedAutonomyTaskSummary,
+    approved: boolean,
+  ) => {
+    try {
+      await apiJson(`/api/mobile-autonomy/tasks/${encodeURIComponent(task.id)}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          approved,
+          expectedParamsHash: task.pendingApproval?.paramsHash,
+        }),
+      });
+      await loadSyncedTasks();
+      notify(approved ? 'Task approved across Website & PWA.' : 'Task approval rejected.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Approval decision failed.');
+    }
+  };
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -1200,9 +1419,11 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           projectId,
           model: selectedModel.id,
           clientRequestId,
+          sourceSurface: 'website',
           ...(targetConvId ? { conversationId: targetConvId } : {}),
         }),
       });
+      void loadSyncedTasks();
       if (!next.sessionId) throw new Error('Eren did not return a session.');
       if (executionEpoch !== executionEpochRef.current) return;
       setErenSessionId(next.sessionId);
@@ -1316,6 +1537,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       const text = effectiveTask;
       if (composerMode === 'eren') {
         setDraft('');
+        collapseComposer();
         handedOffToErenTurn = true;
         await startErenTurn(text, { alreadyLocked: true });
         return;
@@ -1324,6 +1546,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       const executionEpoch = executionEpochRef.current;
       setProposalRequest(text);
       setDraft('');
+      collapseComposer();
       setAntigravityTask(text);
       setAntigravitySessionId('');
       setAntigravityProposal(null);
@@ -1351,6 +1574,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       const executionEpoch = executionEpochRef.current;
       setProposalRequest(text);
       setDraft('');
+      collapseComposer();
       setRufloProposal(null);
       setIsStartingRuflo(true);
       try {
@@ -1403,7 +1627,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
          body: JSON.stringify({ title: titleFromMessage(displayContent), modelId: selectedModel.id }),
        }).catch((error) => notify(error instanceof Error ? error.message : 'Conversation title could not be saved.'));
      }
-    setDraft(''); setIsStreaming(true); stickToBottom.current = true;
+    setDraft(''); collapseComposer(); setIsStreaming(true); stickToBottom.current = true;
     const controller = new AbortController(); abortRef.current = controller;
      let assistantContent = '';
      let assistantUsage: ContextUsage | undefined;
@@ -1467,6 +1691,11 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     ) {
       return;
     }
+    if (event.key === 'Escape' && !composerMenuOpen && !modelOpen) {
+      event.preventDefault();
+      collapseComposer();
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       void handleSend();
@@ -1484,7 +1713,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       const bubble: NarrativeItem = {
         kind: 'custom',
         id: message.id,
-        content: <MessageBubble key={message.id} message={message} onRetry={() => retry(message)} onEdit={(text) => setDraft(text)} userEmail={user.email} />,
+        content: <MessageBubble key={message.id} message={message} onRetry={() => retry(message)} onEdit={(text) => { setDraft(text); expandComposer(true); }} userEmail={user.email} />,
       };
       const usage = message.role === 'assistant' ? message.repositoryContext : undefined;
       if (!usage) return [bubble];
@@ -1581,8 +1810,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           <h1>Incomplete agent</h1>
           <p>Incomplete agent — maybe available in the future.</p>
         </div>
-        <button type="button" className="auth-submit" onClick={() => selectComposerMode('chat')}>
-          <AppIcon name="chrome.back" size={15} /> Return to Chat
+        <button type="button" className="auth-submit" onClick={() => selectComposerMode('eren')}>
+          <AppIcon name="chrome.back" size={15} /> Return to Eren
         </button>
       </section>
     </main>;
@@ -1608,7 +1837,9 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           {repository && <button className="context-indicator" onClick={() => setRepositoryOpen(true)}><span className="status-dot" /> {repository.owner}/{repository.name}{contextPaths.length ? ` · ${contextPaths.length} files` : ''}</button>}
           {previewProposalId && <Link className="preview-toggle" href={`/preview/${encodeURIComponent(previewProposalId)}`}><AppIcon name="chrome.eye" size={14} /> Preview</Link>}
           <Link className="repo-toggle" href={`/visual-foundry?projectId=${encodeURIComponent(projectId)}`} data-testid="link-sidebar-visual-foundry"><AppIcon name="chrome.aperture" size={15} /> Visual Foundry{visualAttachments.length ? ` · ${visualAttachments.length}` : ''}</Link>
-          <Link className="repo-toggle" href="/mobile-autonomy" data-testid="link-sidebar-mobile-autonomy"><AppIcon name="chrome.smartphone" size={15} /> Mobile Autonomy</Link>
+          <Link className="repo-toggle" href="/mobile-autonomy" data-testid="link-sidebar-mobile-autonomy"><AppIcon name="chrome.smartphone" size={15} /> Mobile Autonomy{syncedNeedsActionCount > 0 ? ` · ${syncedNeedsActionCount} action` : syncedActiveCount > 0 ? ` · ${syncedActiveCount}` : ''}</Link>
+          <Link className="repo-toggle" href={`/memory?projectId=${encodeURIComponent(projectId)}`} data-testid="link-sidebar-memory"><AppIcon name="tools.thinking" size={15} /> Memory &amp; Intelligence</Link>
+          <Link className="repo-toggle" href="/mcp-store" data-testid="link-sidebar-mcp-store"><AppIcon name="chrome.plug" size={15} /> MCP Marketplace</Link>
           <button className="resource-toggle" onClick={() => setResourceOpen((open) => !open)} aria-label="Toggle resource status"><AppIcon name="chrome.activity" size={15} /> Resources</button>
           <button className="repo-toggle" onClick={() => setRepositoryOpen((open) => !open)} aria-label="Toggle repository explorer"><AppIcon name="chrome.branch" size={15} /> Repository</button>
         </div>
@@ -1718,6 +1949,23 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                   <span>{erenPreviewOpen ? 'Hide preview' : 'Live preview'}</span>
                 </button>
               )}
+              <button
+                type="button"
+                className={`preview-toggle ${syncedTasksOpen ? 'active' : ''}`}
+                onClick={() => setSyncedTasksOpen((open) => !open)}
+                aria-pressed={syncedTasksOpen}
+                data-testid="button-toggle-synced-tasks"
+              >
+                <AppIcon name="chrome.smartphone" size={14} />
+                <span>
+                  Synced Tasks
+                  {syncedNeedsActionCount > 0
+                    ? ` (${syncedNeedsActionCount} action)`
+                    : syncedActiveCount > 0
+                      ? ` (${syncedActiveCount})`
+                      : ''}
+                </span>
+              </button>
               <ThemeToggle theme={theme} onToggle={onToggleTheme} />
             </div>
           </header>
@@ -1883,99 +2131,147 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
               ))}
             </div>
           )}
-         <form className="composer" onSubmit={handleSend}>
+         <form
+           ref={composerFormRef}
+           className={`composer composer-glass-shell ${isComposerExpanded ? 'is-expanded' : 'is-collapsed'} ${(composerMenuOpen || modelOpen) ? 'has-open-menu' : ''}`}
+           data-expanded={isComposerExpanded ? 'true' : 'false'}
+           data-composer-appearance={composerAppearance}
+           data-composer-glass-style={composerGlassStyle}
+           onSubmit={handleSend}
+           onClick={(event) => {
+             if (isComposerExpanded) return;
+             const target = event.target as HTMLElement | null;
+             if (target?.closest('button')) return;
+             expandComposer(true);
+           }}
+         >
            <div className="composer-input-row">
-             <button type="button" className="explore-trigger" onClick={() => setExploreOpen(true)} aria-haspopup="dialog" aria-expanded={exploreOpen}><AppIcon name="chrome.compass" size={15} /><span>Explore</span></button>
-              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKeyDown} onCompositionStart={() => { isComposingRef.current = true; }} onCompositionEnd={() => { isComposingRef.current = false; }} placeholder={composerMode === 'ruflo' ? 'Describe what Ruflo should inspect…' : composerMode === 'antigravity' ? 'Give Antigravity a research or sandbox task…' : composerMode === 'eren' ? 'Tell Eren what to edit or build…' : repository ? 'Ask about this repository…' : 'Ask Cosmic Agent anything…'} rows={1} aria-label="Message Cosmic Agent" />
-           </div>
-           <div className="composer-bottom">
-             <div className="composer-meta">
-               <ComposerModePicker
-                 mode={composerMode}
-                 open={composerMenuOpen}
-                 isRunning={
-                   isStreaming ||
-                   isProposing ||
-                   isStartingRuflo ||
-                   isStartingAntigravity ||
-                   isStartingEren ||
-                   (composerMode === 'agent' && agentSession?.status === 'running') ||
-                   (composerMode === 'ruflo' && rufloSession?.status === 'running') ||
-                   (composerMode === 'eren' && erenStatus === 'running')
+             <button type="button" className="explore-trigger" onClick={() => setExploreOpen(true)} aria-haspopup="dialog" aria-expanded={exploreOpen} title="Explore workspace"><AppIcon name="chrome.compass" size={15} /><span>Explore</span></button>
+             <textarea
+               ref={composerTextareaRef}
+               value={draft}
+               onChange={(event) => setDraft(event.target.value)}
+               onFocus={() => {
+                 if (!isComposerExpanded) {
+                   setIsComposerExpanded(true);
                  }
-                 onToggle={() => setComposerMenuOpen((open) => !open)}
-                 onChange={selectComposerMode}
-               />
-               <div className="model-picker">
-                 <button type="button" className="model-trigger" onClick={() => setModelOpen((open) => !open)} aria-haspopup="listbox" aria-expanded={modelOpen}><ProviderIcon provider={selectedModel.provider} modelId={selectedModel.id} size={14} colored /><span>{selectedModel.displayName}</span><AppIcon name="chrome.expand" size={14} /></button>
-                 {modelOpen && <div className="model-menu">
-                   <section className="model-gateway-status" aria-label="Gateway status">
-                     <div className="model-gateway-status-heading">
-                       <strong>Gateway status</strong>
-                       <button
-                         type="button"
-                         aria-label="Refresh gateway model catalogs"
-                         title="Refresh gateway model catalogs"
-                         disabled={refreshGatewayModelsMutation.isPending}
-                         onClick={() => void refreshGatewayCatalogs()}
-                       >
-                         {refreshGatewayModelsMutation.isPending
-                           ? <AnimatedIcon name="chrome.refresh" state="running" mode="loop" size={13} />
-                           : <AppIcon name="chrome.refresh" size={13} />}
-                       </button>
-                     </div>
-                     {gatewayStatuses?.map((status) => <div className="model-gateway-row" key={status.provider}>
-                       <span className="model-gateway-row-title">
-                         <strong>{status.displayName}</strong>
-                         <em className={status.available ? 'ready' : 'unavailable'}>
-                           {status.available ? 'Ready' : status.configured ? 'Limited' : 'Not configured'}
-                         </em>
-                       </span>
-                       <small>{status.message} · {status.modelCount} {status.modelCount === 1 ? 'model' : 'models'}</small>
-                     </div>)}
-                     {gatewayStatusesLoading && <small>Checking gateway configuration…</small>}
-                     {gatewayStatusesError && <small>Gateway status is unavailable.</small>}
-                   </section>
-                   <div className="model-choice-list" role="listbox" aria-label="AI models">
-                     {models.map((model) => {
-                       const isSelected = model.id === selectedModel.id;
-                       const ctx = model.contextWindow ?? 0;
-                       const contextStr = ctx >= 1_000_000
-                         ? `${Math.round(ctx / 1000) / 1000}M ctx`
-                         : ctx > 0
-                         ? `${Math.round(ctx / 1024)}k ctx`
-                         : '';
-                       return (
-                         <button
-                           type="button"
-                           role="option"
-                           aria-selected={isSelected}
-                           className={`model-option-btn ${isSelected ? 'selected' : ''}`}
-                           key={model.id}
-                           onClick={() => changeModel(model.id)}
-                         >
-                           <span className="model-option-icon">
-                             <ProviderIcon provider={model.provider} modelId={model.id} size={15} colored />
+               }}
+               onKeyDown={onComposerKeyDown}
+               onCompositionStart={() => { isComposingRef.current = true; }}
+               onCompositionEnd={() => { isComposingRef.current = false; }}
+               placeholder={composerMode === 'ruflo' ? 'Describe what Ruflo should inspect…' : composerMode === 'antigravity' ? 'Give Antigravity a research or sandbox task…' : composerMode === 'eren' ? 'Tell Eren what to edit or build…' : repository ? 'Ask about this repository…' : 'Ask Cosmic Agent anything…'}
+               rows={1}
+               aria-label="Message Cosmic Agent"
+             />
+           </div>
+           <div
+             className={`composer-bottom-collapsible ${(composerMenuOverflowReady || composerMenuOpen || modelOpen) && isComposerExpanded ? 'allow-overflow' : ''}`}
+             aria-hidden={!isComposerExpanded}
+           >
+             <div className="composer-bottom-inner">
+               <div className="composer-bottom">
+                 <div className="composer-meta">
+                   <ComposerModePicker
+                     mode={composerMode}
+                     open={composerMenuOpen}
+                     isRunning={
+                       isStreaming ||
+                       isProposing ||
+                       isStartingRuflo ||
+                       isStartingAntigravity ||
+                       isStartingEren ||
+                       (composerMode === 'agent' && agentSession?.status === 'running') ||
+                       (composerMode === 'ruflo' && rufloSession?.status === 'running') ||
+                       (composerMode === 'eren' && erenStatus === 'running')
+                     }
+                     onToggle={() => setComposerMenuOpen((open) => !open)}
+                     onChange={selectComposerMode}
+                   />
+                   <div className="model-picker">
+                     <button type="button" className="model-trigger" onClick={() => setModelOpen((open) => !open)} aria-haspopup="listbox" aria-expanded={modelOpen}><ProviderIcon provider={selectedModel.provider} modelId={selectedModel.id} size={14} colored /><span>{selectedModel.displayName}</span><AppIcon name="chrome.expand" size={14} /></button>
+                     {modelOpen && <div className="model-menu">
+                       <section className="model-gateway-status" aria-label="Gateway status">
+                         <div className="model-gateway-status-heading">
+                           <strong>Gateway status</strong>
+                           <button
+                             type="button"
+                             aria-label="Refresh gateway model catalogs"
+                             title="Refresh gateway model catalogs"
+                             disabled={refreshGatewayModelsMutation.isPending}
+                             onClick={() => void refreshGatewayCatalogs()}
+                           >
+                             {refreshGatewayModelsMutation.isPending
+                               ? <AnimatedIcon name="chrome.refresh" state="running" mode="loop" size={13} />
+                               : <AppIcon name="chrome.refresh" size={13} />}
+                           </button>
+                         </div>
+                         {gatewayStatuses?.map((status) => <div className="model-gateway-row" key={status.provider}>
+                           <span className="model-gateway-row-title">
+                             <strong>{status.displayName}</strong>
+                             <em className={status.available ? 'ready' : 'unavailable'}>
+                               {status.available ? 'Ready' : status.configured ? 'Limited' : 'Not configured'}
+                             </em>
                            </span>
-                           <span className="model-option-info">
-                             <strong>{model.displayName}</strong>
-                             <small>{model.provider} · {contextStr} · {model.capabilities.join(', ')}</small>
-                           </span>
-                           <span className="model-option-meta">
-                             {model.id.includes('argon') || (model.provider === 'gemini' && model.displayName.toLowerCase().includes('pro')) ? (
-                               <em className="paid-slower-badge" style={{ fontSize: '10px', opacity: 0.75, marginRight: '4px' }}>paid/slower</em>
-                             ) : null}
-                             {model.releaseStage === 'preview' && <em>Preview</em>}
-                             {isSelected && <AppIcon name="chrome.check" size={14} />}
-                           </span>
-                         </button>
-                       );
-                     })}
+                           <small>{status.message} · {status.modelCount} {status.modelCount === 1 ? 'model' : 'models'}</small>
+                         </div>)}
+                         {gatewayStatusesLoading && <small>Checking gateway configuration…</small>}
+                         {gatewayStatusesError && <small>Gateway status is unavailable.</small>}
+                       </section>
+                       <div className="model-choice-list" role="listbox" aria-label="AI models">
+                         {models.map((model) => {
+                           const isSelected = model.id === selectedModel.id;
+                           const ctx = model.contextWindow ?? 0;
+                           const contextStr = ctx >= 1_000_000
+                             ? `${Math.round(ctx / 1000) / 1000}M ctx`
+                             : ctx > 0
+                             ? `${Math.round(ctx / 1024)}k ctx`
+                             : '';
+                           return (
+                             <button
+                               type="button"
+                               role="option"
+                               aria-selected={isSelected}
+                               className={`model-option-btn ${isSelected ? 'selected' : ''}`}
+                               key={model.id}
+                               onClick={() => changeModel(model.id)}
+                             >
+                               <span className="model-option-icon">
+                                 <ProviderIcon provider={model.provider} modelId={model.id} size={15} colored />
+                               </span>
+                               <span className="model-option-info">
+                                 <strong>{model.displayName}</strong>
+                                 <small>{model.provider} · {contextStr} · {model.capabilities.join(', ')}</small>
+                               </span>
+                               <span className="model-option-meta">
+                                 {model.id.includes('argon') || (model.provider === 'gemini' && model.displayName.toLowerCase().includes('pro')) ? (
+                                   <em className="paid-slower-badge" style={{ fontSize: '10px', opacity: 0.75, marginRight: '4px' }}>paid/slower</em>
+                                 ) : null}
+                                 {model.releaseStage === 'preview' && <em>Preview</em>}
+                                 {isSelected && <AppIcon name="chrome.check" size={14} />}
+                               </span>
+                             </button>
+                           );
+                         })}
+                       </div>
+                     </div>}
                    </div>
-                 </div>}
+                 </div>
                </div>
-               <span className="composer-hint">Enter to send · Shift + Enter for newline</span>
              </div>
+           </div>
+           <div className="composer-actions-slot">
+             {isComposerExpanded && (
+               <button
+                 type="button"
+                 className="composer-collapse-btn"
+                 onClick={collapseComposer}
+                 aria-label="Collapse text box"
+                 title="Collapse text box"
+                 data-testid="button-collapse-composer"
+               >
+                 <AppIcon name="chrome.expand" size={14} />
+               </button>
+             )}
              {isStreaming || isProposing
                ? <button type="button" className="stop-button" onClick={() => { abortRef.current?.abort(); setIsProposing(false); }}><AppIcon name="chrome.stop" size={13} fill="currentColor" /> Stop</button>
                 : isStartingRuflo || isStartingAntigravity || isStartingEren
@@ -1983,8 +2279,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                  : <button type="submit" className="send-button" disabled={!draft.trim() && !attachedPrompt} aria-label="Send message"><AppIcon name="chrome.send" size={16} /></button>}
            </div>
          </form>
-          <p className="composer-disclaimer">{composerMode === 'eren' ? modeDescription : `${modeDescription} · ${composerMode === 'ruflo' ? 'Changes require explicit approval.' : composerMode === 'antigravity' ? 'Antigravity can read your project and propose changes — nothing is applied without your explicit approval' : 'Approval never writes without your confirmation.'}`}</p>
-       </div>
+        </div>
     </main>
     {composerMode === 'eren' && erenPreviewOpen && (
       <>
@@ -2053,8 +2348,118 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     <RepositoryPanel open={repositoryOpen} repository={repository} onRepositoryChange={(next) => { setRepository(next); if (!next) setContextPaths([]); }} contextPaths={contextPaths} onAddContext={(path) => setContextPaths((current) => current.includes(path) ? current : [...current, path])} onRemoveContext={(path) => setContextPaths((current) => current.filter((item) => item !== path))} onClose={() => setRepositoryOpen(false)} />
      {resourceOpen && <button className="drawer-overlay resource-overlay" onClick={() => setResourceOpen(false)} aria-label="Close resource status" />}
      <ResourceStatusPanel open={resourceOpen} onClose={() => setResourceOpen(false)} />
+     {syncedTasksOpen && (
+       <>
+         <button
+           className="drawer-overlay"
+           onClick={() => setSyncedTasksOpen(false)}
+           aria-label="Close synced tasks drawer"
+         />
+         <aside className="synced-tasks-drawer" data-testid="synced-tasks-drawer" aria-label="Synced Dual-Environment Tasks">
+           <div className="synced-tasks-drawer-head">
+             <div>
+               <span className="repo-kicker">
+                 Website + Android PWA Sync{!pwaBridge.online ? ' · Offline' : ''}
+               </span>
+               <h3>Dual-Environment Tasks</h3>
+             </div>
+             <div className="synced-tasks-head-actions">
+               {!pwaBridge.isStandalonePwa && canInstallApp && (
+                 <button
+                   type="button"
+                   className="prompt-edit-save"
+                   disabled={installingApp}
+                   onClick={() => void triggerPwaInstall()}
+                   data-testid="button-website-install-pwa"
+                 >
+                   {installingApp ? 'Installing…' : 'Install App'}
+                 </button>
+               )}
+               <Link href="/mobile-autonomy" className="prompt-edit-cancel" data-testid="link-open-mobile-console">
+                 Open Console
+               </Link>
+               <button type="button" className="icon-button" onClick={() => setSyncedTasksOpen(false)} aria-label="Close drawer">
+                 <AppIcon name="chrome.close" size={16} />
+               </button>
+             </div>
+           </div>
+           <form className="synced-tasks-launch" onSubmit={(e) => void launchSyncedWebsiteTask(e)} data-testid="form-website-synced-task">
+             <input
+               type="text"
+               value={syncedTaskGoal}
+               onChange={(e) => setSyncedTaskGoal(e.target.value)}
+               placeholder="Launch web or dual-env task (e.g. Open Instagram...)"
+               data-testid="input-website-synced-goal"
+             />
+             <button type="submit" className="prompt-edit-save" disabled={syncedTaskLaunching || !syncedTaskGoal.trim()} data-testid="button-launch-website-task">
+               {syncedTaskLaunching ? 'Routing…' : 'Launch'}
+             </button>
+           </form>
+           <div className="synced-tasks-list" data-testid="synced-tasks-list">
+             {syncedTasks.length === 0 ? (
+               <p className="ma-muted">No synced dual-environment tasks yet. Tasks started here or in Android PWA appear in both places.</p>
+             ) : (
+               syncedTasks.slice(0, 20).map((t) => (
+                 <article key={t.id} className="synced-task-card" data-testid={`synced-task-${t.id}`}>
+                   <div className="synced-task-top">
+                     <strong>{t.title}</strong>
+                     <span className="ma-surface-tag">{t.sourceSurface || 'website'}</span>
+                   </div>
+                   <div className="synced-task-meta">
+                     <span>{t.status.replaceAll('_', ' ')}</span>
+                     <span>·</span>
+                     <span>{t.selectedEnvironment || t.channel}</span>
+                     <span>·</span>
+                     <span>step {t.stepCount}/{t.maxSteps}</span>
+                     {t.errorCode && (
+                       <>
+                         <span>·</span>
+                         <span>{t.errorCode}</span>
+                       </>
+                     )}
+                   </div>
+                   {t.status === 'WAITING_FOR_APPROVAL' && t.pendingApproval && (
+                     <div className="synced-task-callout">
+                       <small>{t.pendingApproval.summary}</small>
+                       <div className="synced-task-actions">
+                         <button type="button" className="prompt-edit-save" onClick={() => void decideSyncedApproval(t, true)} data-testid={`button-synced-approve-${t.id}`}>
+                           Approve
+                         </button>
+                         <button type="button" className="prompt-edit-cancel" onClick={() => void decideSyncedApproval(t, false)} data-testid={`button-synced-reject-${t.id}`}>
+                           Reject
+                         </button>
+                       </div>
+                     </div>
+                   )}
+                   {t.status === 'WAITING_FOR_USER' && t.handoffRequest && (
+                     <div className="synced-task-callout">
+                       <small>{t.handoffRequest.instruction}</small>
+                       <div className="synced-task-actions">
+                         <Link href="/mobile-autonomy" className="prompt-edit-save">
+                           Complete in Console
+                         </Link>
+                       </div>
+                     </div>
+                   )}
+                   {t.status !== 'COMPLETED' && t.status !== 'FAILED' && t.status !== 'CANCELLED' && (
+                     <div className="synced-task-actions">
+                       {t.status === 'PAUSED' ? (
+                         <button type="button" className="prompt-edit-cancel" onClick={() => void actOnSyncedTask(t.id, 'resume')}>Resume</button>
+                       ) : (
+                         <button type="button" className="prompt-edit-cancel" onClick={() => void actOnSyncedTask(t.id, 'pause')}>Pause</button>
+                       )}
+                       <button type="button" className="prompt-edit-cancel" onClick={() => void actOnSyncedTask(t.id, 'cancel')}>Cancel</button>
+                     </div>
+                   )}
+                 </article>
+               ))
+             )}
+           </div>
+         </aside>
+       </>
+     )}
        {settingsOpen && <><button className="drawer-overlay settings-overlay" onClick={() => setSettingsOpen(false)} aria-label="Close settings" /><ControlCenter projectId={projectId} onClose={() => setSettingsOpen(false)} onOpenFiles={() => { setSettingsOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onOpenApiKeys={() => { setSettingsOpen(false); setLocation('/settings/api-keys'); }} notify={notify} integrationDetail={(onBack) => <GitHubSettings embedded onBack={onBack} onClose={() => setSettingsOpen(false)} notify={notify} />} /></>}
-      <ExploreDialog open={exploreOpen} repository={repository} previewProposalId={previewProposalId} onClose={() => setExploreOpen(false)} onPreview={() => { setExploreOpen(false); setLocation(`/preview/${encodeURIComponent(previewProposalId)}`); }} onBrowseFiles={() => { setExploreOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onConnectRepository={() => { setExploreOpen(false); setRepositoryOpen(true); }} onOpenLibrary={() => { setExploreOpen(false); setLibraryOpen(true); }} onOpenVisualFoundry={() => { setExploreOpen(false); setLocation(`/visual-foundry?projectId=${encodeURIComponent(projectId)}`); }} onOpenMobileAutonomy={() => { setExploreOpen(false); setLocation('/mobile-autonomy'); }} />
+      <ExploreDialog open={exploreOpen} repository={repository} previewProposalId={previewProposalId} onClose={() => setExploreOpen(false)} onPreview={() => { setExploreOpen(false); setLocation(`/preview/${encodeURIComponent(previewProposalId)}`); }} onBrowseFiles={() => { setExploreOpen(false); setLocation(`/files?projectId=${encodeURIComponent(projectId)}`); }} onConnectRepository={() => { setExploreOpen(false); setRepositoryOpen(true); }} onOpenLibrary={() => { setExploreOpen(false); setLibraryOpen(true); }} onOpenVisualFoundry={() => { setExploreOpen(false); setLocation(`/visual-foundry?projectId=${encodeURIComponent(projectId)}`); }} onOpenMobileAutonomy={() => { setExploreOpen(false); setLocation('/mobile-autonomy'); }} onOpenLiveCockpit={() => { setExploreOpen(false); setLocation('/eren/live'); }} onOpenMemory={() => { setExploreOpen(false); setLocation(`/memory?projectId=${encodeURIComponent(projectId)}`); }} onOpenMcpStore={() => { setExploreOpen(false); setLocation('/mcp-store'); }} />
       <PromptSkillsLibrary
         open={libraryOpen}
         onClose={() => setLibraryOpen(false)}
@@ -2378,7 +2783,7 @@ function RouteLoading() {
 function Router({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onLogout: () => void; theme: ThemeMode; onToggleTheme: () => void }) {
   const projectId = new URLSearchParams(window.location.search).get('projectId') ?? 'default';
   const [location] = useLocation();
-  return <ErrorBoundary resetKey={location}><Suspense fallback={<RouteLoading />}><Switch><Route path="/">{() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />}</Route><Route path="/mobile-autonomy">{() => <MobileAutonomyPage user={user} />}</Route><Route path="/visual-foundry">{() => <VisualFoundryPage user={user} />}</Route><Route path="/files">{() => <FileExplorerPage user={user} projectId={projectId} />}</Route><Route path="/settings/api-keys">{() => <ApiKeysPage user={user} />}</Route><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run">{() => <NarrativeRun />}</Route>{import.meta.env.DEV && <Route path="/dev/icons" component={DevIconsPage} />}<Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
+  return <ErrorBoundary resetKey={location}><Suspense fallback={<RouteLoading />}><Switch><Route path="/">{() => <Home user={user} onLogout={onLogout} theme={theme} onToggleTheme={onToggleTheme} />}</Route><Route path="/eren/live">{() => <ErenLivePage user={user} />}</Route><Route path="/eren/live/:sessionId">{() => <ErenLivePage user={user} />}</Route><Route path="/memory">{() => <MemoryPage user={user} />}</Route><Route path="/mcp-store">{() => <McpStorePage user={user} />}</Route><Route path="/mobile-autonomy">{() => <MobileAutonomyPage user={user} />}</Route><Route path="/visual-foundry">{() => <VisualFoundryPage user={user} />}</Route><Route path="/files">{() => <FileExplorerPage user={user} projectId={projectId} />}</Route><Route path="/settings/api-keys">{() => <ApiKeysPage user={user} />}</Route><Route path="/preview/:proposalId" component={PreviewPage} /><Route path="/agent-ui-foundation" component={AgentUiFoundationPreview} /><Route path="/narrative-run">{() => <NarrativeRun />}</Route>{import.meta.env.DEV && <Route path="/dev/icons" component={DevIconsPage} />}<Route component={NotFound} /></Switch></Suspense>{location !== '/' && <div className="route-theme-toggle"><ThemeToggle theme={theme} onToggle={onToggleTheme} /></div>}</ErrorBoundary>;
 }
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);

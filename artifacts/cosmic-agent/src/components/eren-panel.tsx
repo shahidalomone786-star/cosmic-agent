@@ -291,6 +291,7 @@ export interface ErenEvent {
     | 'undo_completed'
     | 'process_output'
     | 'terminal_output'
+    | 'memory_retrieved'
     | 'usage_recorded';
   turn?: number;
   text?: string;
@@ -325,6 +326,31 @@ export interface ErenPendingQuestion {
   requestedAt: string;
 }
 
+export interface ErenMemoryAttributionSource {
+  id: string;
+  memoryTable: 'user' | 'project';
+  category: 'user_profile' | 'project' | 'episodic' | 'procedural';
+  memoryKind: string;
+  title: string;
+  projectId: string | null;
+  sourcePrecedence: string;
+  confidence: number;
+  importance: number;
+  relevanceScore: number;
+  updatedAt: string;
+  excerpt: string;
+}
+
+export interface ErenMemoryAttributionSummary {
+  projectMemoriesCount: number;
+  userPreferencesCount: number;
+  episodicMemoriesCount: number;
+  proceduralMemoriesCount: number;
+  snapshotVersion: number | null;
+  summaryLabel: string;
+  sources: ErenMemoryAttributionSource[];
+}
+
 export interface ErenTraceData {
   sessionId: string;
   projectId: string;
@@ -347,6 +373,7 @@ export interface ErenTraceData {
   changedFiles: ErenChangedFile[];
   visualQaRuns?: VisualQaRunRecord[];
   functionalQaRuns?: FunctionalQaRunRecord[];
+  memoryAttribution?: ErenMemoryAttributionSummary;
   usage: ErenUsageMetrics;
   undoAvailable: boolean;
   events: ErenEvent[];
@@ -761,6 +788,33 @@ export function formatErenToolLabel(
     if (action) return `Cloud Browser (${action})`;
     return url ? `Cloud Browser → ${url}` : 'Cloud Browser';
   }
+  if (name === 'search_memory') {
+    const q = typeof toolArgs?.query === 'string' ? toolArgs.query.trim() : '';
+    return q ? `Search memory "${q}"` : 'Search personal memory';
+  }
+  if (name === 'save_memory') {
+    const title = typeof toolArgs?.title === 'string' ? toolArgs.title.trim() : '';
+    return title ? `Save memory "${title}"` : 'Save memory';
+  }
+  if (name === 'update_memory') {
+    const rawId = toolArgs?.memory_id ?? toolArgs?.memoryId ?? toolArgs?.id;
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    return id ? `Update memory (${id.slice(0, 8)})` : 'Update memory';
+  }
+  if (name === 'delete_memory') {
+    const rawId = toolArgs?.memory_id ?? toolArgs?.memoryId ?? toolArgs?.id;
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    return id ? `Delete memory (${id.slice(0, 8)})` : 'Delete memory';
+  }
+  if (name === 'get_project_context') {
+    return 'Read project continuity snapshot';
+  }
+  if (name === 'update_project_context') {
+    return 'Update project continuity snapshot';
+  }
+  if (name === 'get_memory_preferences') {
+    return 'Check memory preferences';
+  }
   return toolName ?? 'Tool call';
 }
 
@@ -838,6 +892,11 @@ function resolveToolKindAndVerb(
   if (name === 'search_visual_assets') return { kind: 'search', verb: 'Search' };
   if (name === 'apply_visual_install') return { kind: 'create', verb: 'Install' };
   if (name === 'cloud_browser') return { kind: 'preview', verb: 'Browse' };
+  if (name === 'search_memory') return { kind: 'search', verb: 'Recall' };
+  if (name === 'save_memory') return { kind: 'create', verb: 'Remember' };
+  if (name === 'update_memory' || name === 'update_project_context') return { kind: 'plan', verb: 'Update' };
+  if (name === 'delete_memory') return { kind: 'delete', verb: 'Forget' };
+  if (name === 'get_project_context' || name === 'get_memory_preferences') return { kind: 'read', verb: 'Recall' };
   return { kind: nextStatus === 'failed' ? 'error' : undefined, verb: toolName || 'Run' };
 }
 
@@ -859,6 +918,69 @@ export function buildErenNarrativeRun(
       timestamp: trace.createdAt,
     },
   ];
+
+  const eventMemoryAttribution = [...trace.events]
+    .reverse()
+    .find((ev) => ev.type === 'memory_retrieved' && ev.output && typeof ev.output === 'object')
+    ?.output as ErenMemoryAttributionSummary | undefined;
+  const effectiveMemoryAttribution = trace.memoryAttribution ?? eventMemoryAttribution;
+  const hasVisibleMemoryAttribution = Boolean(
+    effectiveMemoryAttribution &&
+      (effectiveMemoryAttribution.projectMemoriesCount > 0 ||
+        effectiveMemoryAttribution.userPreferencesCount > 0 ||
+        effectiveMemoryAttribution.episodicMemoriesCount > 0 ||
+        effectiveMemoryAttribution.proceduralMemoriesCount > 0 ||
+        effectiveMemoryAttribution.snapshotVersion !== null ||
+        effectiveMemoryAttribution.sources.length > 0),
+  );
+
+  if (hasVisibleMemoryAttribution && effectiveMemoryAttribution) {
+    items.push({
+      kind: 'custom',
+      id: `eren-memory-${trace.sessionId}`,
+      content: (
+        <details className="eren-plan-disclosure" data-testid="details-eren-memory">
+          <summary className="eren-plan-summary" data-testid="summary-eren-memory">
+            <span className="eren-plan-summary-label" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <AppIcon name="tools.thinking" size={13} />
+              <span>{effectiveMemoryAttribution.summaryLabel}</span>
+            </span>
+            <AppIcon name="chrome.expand" size={13} className="eren-plan-chevron" />
+          </summary>
+          <div className="eren-qa-body" data-testid="panel-eren-memory-sources" style={{ paddingTop: '8px' }}>
+            {effectiveMemoryAttribution.snapshotVersion !== null && (
+              <div style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '6px' }}>
+                Project continuity snapshot v{effectiveMemoryAttribution.snapshotVersion} attached
+              </div>
+            )}
+            {effectiveMemoryAttribution.sources.length > 0 ? (
+              <ul className="eren-plan-list" data-testid="list-eren-memory-sources">
+                {effectiveMemoryAttribution.sources.map((src) => (
+                  <li key={src.id} className="eren-plan-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '2px' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', fontSize: '12px' }}>
+                      <strong>{src.title}</strong>
+                      <span style={{ color: 'var(--muted)', fontFamily: 'var(--font-code)', fontSize: '11px' }}>
+                        {src.category} · {src.sourcePrecedence} · {Math.round(src.confidence * 100)}% conf
+                      </span>
+                    </div>
+                    {src.excerpt ? (
+                      <small style={{ color: 'var(--muted)', fontSize: '11px', lineHeight: 1.45 }}>
+                        {src.excerpt}
+                      </small>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                Context synthesized from project snapshot state.
+              </div>
+            )}
+          </div>
+        </details>
+      ),
+    });
+  }
 
   // If plan exists on trace, insert Claude Code-style collapsible plan checklist
   if (trace.plan && trace.plan.steps && trace.plan.steps.length > 0) {
@@ -2528,6 +2650,7 @@ export function ErenPanel({
           ...data,
           narration: Array.isArray(data.narration) ? data.narration : (prev?.narration ?? []),
           changedFiles: Array.isArray(data.changedFiles) ? data.changedFiles : (prev?.changedFiles ?? []),
+          memoryAttribution: data.memoryAttribution ?? prev?.memoryAttribution,
           visualQaRuns: mergeVisualQaRuns(
             prev?.visualQaRuns,
             Array.isArray(data.visualQaRuns) ? data.visualQaRuns : [],
@@ -2745,6 +2868,10 @@ export function ErenPanel({
         const nextFunctionalQaRuns = incomingFunctionalQa
           ? mergeFunctionalQaRuns(base.functionalQaRuns, [incomingFunctionalQa])
           : base.functionalQaRuns;
+        const nextMemoryAttribution =
+          incoming.type === 'memory_retrieved' && outObj && typeof outObj.summaryLabel === 'string'
+            ? (outObj as unknown as ErenMemoryAttributionSummary)
+            : base.memoryAttribution;
 
         return {
           ...base,
@@ -2755,6 +2882,7 @@ export function ErenPanel({
           usage: nextUsage,
           undoAvailable: nextUndoAvailable,
           changedFiles: nextChangedFiles,
+          ...(nextMemoryAttribution ? { memoryAttribution: nextMemoryAttribution } : {}),
           ...(nextVisualQaRuns ? { visualQaRuns: nextVisualQaRuns } : {}),
           ...(nextFunctionalQaRuns ? { functionalQaRuns: nextFunctionalQaRuns } : {}),
           events: nextEvents,

@@ -1,4 +1,4 @@
-const CACHE_SHELL = 'cosmic-shell-v1';
+const CACHE_SHELL = 'cosmic-shell-v2';
 const SHARE_CACHE = 'cosmic-share-target-v1';
 
 self.addEventListener('install', (event) => {
