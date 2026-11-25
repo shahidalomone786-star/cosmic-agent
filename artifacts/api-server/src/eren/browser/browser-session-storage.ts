@@ -1,14 +1,17 @@
 import crypto from "node:crypto";
 import {
   and,
+  asc,
   cloudBrowserObservationsTable,
   cloudBrowserSessionsTable,
   cloudBrowserTabsTable,
+  cloudBrowserTimelineEventsTable,
   db,
   desc,
   eq,
   type CloudBrowserSessionStatus,
 } from "@workspace/db";
+import { redactSecrets } from "../../lib/redact-secrets";
 import {
   assertKeyVaultConfigured,
   deriveOwnerSubkey,
@@ -24,6 +27,10 @@ import type {
   BrowserApprovalGatePayload,
   BrowserHandoffPayload,
   BrowserObservationSnapshot,
+  BrowserOverlayState,
+  BrowserTimelineEvent,
+  BrowserTimelineEventType,
+  BrowserVerificationStatus,
   CloudBrowserSessionRecord,
   CloudBrowserTabRecord,
 } from "./browser-types";
@@ -185,6 +192,14 @@ export function toPublicSessionRecord(
     hasEncryptedStorageState: Boolean(
       row.encryptedStorageState && row.storageStateIv && row.storageStateTag,
     ),
+    liveObservationEnabled:
+      row.liveObservationEnabled !== undefined
+        ? Boolean(row.liveObservationEnabled)
+        : true,
+    screenshotRetentionMs:
+      typeof row.screenshotRetentionMs === "number" && row.screenshotRetentionMs > 0
+        ? row.screenshotRetentionMs
+        : 86_400_000,
     expiresAt: new Date(row.expiresAt).toISOString(),
     lastActivityAt: new Date(row.lastActivityAt).toISOString(),
     closedAt: row.closedAt ? new Date(row.closedAt).toISOString() : null,
@@ -229,6 +244,8 @@ export async function insertSessionRow(input: {
   viewportWidth: number;
   viewportHeight: number;
   ttlMs?: number;
+  liveObservationEnabled?: boolean;
+  screenshotRetentionMs?: number;
   metadata?: Record<string, unknown>;
 }): Promise<CloudBrowserSessionRecord> {
   const now = new Date();
@@ -248,6 +265,11 @@ export async function insertSessionRow(input: {
       viewportWidth: input.viewportWidth,
       viewportHeight: input.viewportHeight,
       recoveryCount: 0,
+      liveObservationEnabled: input.liveObservationEnabled ?? true,
+      screenshotRetentionMs: Math.max(
+        60_000,
+        Math.min(30 * 86_400_000, input.screenshotRetentionMs ?? 86_400_000),
+      ),
       expiresAt,
       lastActivityAt: now,
       metadata: input.metadata ?? {},
@@ -315,6 +337,8 @@ export async function updateSessionRow(
     lastTitle: string | null;
     lastScreenshotId: string | null;
     recoveryCount: number;
+    liveObservationEnabled: boolean;
+    screenshotRetentionMs: number;
     expiresAt: Date;
     lastActivityAt: Date;
     closedAt: Date | null;
@@ -566,3 +590,121 @@ export async function listRecentObservationsForSession(
     .orderBy(desc(cloudBrowserObservationsTable.createdAt))
     .limit(Math.min(Math.max(limit, 1), 30));
 }
+
+function sanitizeTimelineString(raw: string, maxLen = 280): string {
+  const withoutSecrets = redactSecrets(String(raw ?? ""));
+  const withoutUrlSecrets = redactUrlSecrets(withoutSecrets);
+  // Strip any cookie header/pair patterns
+  const withoutCookies = withoutUrlSecrets.replace(
+    /\b(?:set-cookie|cookie|cosmic_session|pix_studio_handoff)\s*[:=]\s*[^\s;]+/gi,
+    "[REDACTED_COOKIE]",
+  );
+  return scrubUntrustedBrowserText(withoutCookies, maxLen);
+}
+
+export function toPublicTimelineEvent(
+  row: typeof cloudBrowserTimelineEventsTable.$inferSelect,
+): BrowserTimelineEvent {
+  return {
+    id: row.id,
+    browserSessionId: row.browserSessionId,
+    taskId: row.taskId ?? null,
+    tabId: row.tabId ?? null,
+    userId: row.userId,
+    sequence: row.sequence,
+    eventType: row.eventType as BrowserTimelineEventType,
+    target: sanitizeTimelineString(row.target, 280),
+    result: sanitizeTimelineString(row.result, 360),
+    verificationStatus: (row.verificationStatus as BrowserVerificationStatus) || "NOT_VERIFIED",
+    screenshotId: row.screenshotId ?? null,
+    durationMs: row.durationMs ?? null,
+    overlay: (row.overlay ?? {}) as Partial<BrowserOverlayState>,
+    metadata: (row.metadata ?? {}) as Record<string, unknown>,
+    createdAt: new Date(row.createdAt).toISOString(),
+  };
+}
+
+export async function insertTimelineEventRow(input: {
+  id?: string;
+  browserSessionId: string;
+  taskId?: string | null;
+  tabId?: string | null;
+  userId: string;
+  sequence: number;
+  eventType: BrowserTimelineEventType;
+  target: string;
+  result: string;
+  verificationStatus: BrowserVerificationStatus;
+  screenshotId?: string | null;
+  durationMs?: number | null;
+  overlay?: Partial<BrowserOverlayState>;
+  metadata?: Record<string, unknown>;
+}): Promise<BrowserTimelineEvent> {
+  const safeMeta = input.metadata ? { ...input.metadata } : {};
+  delete safeMeta.cookies;
+  delete safeMeta.cookie;
+  delete safeMeta.storageState;
+  delete safeMeta.encryptedStorageState;
+  delete safeMeta.password;
+  delete safeMeta.secret;
+
+  const [inserted] = await db
+    .insert(cloudBrowserTimelineEventsTable)
+    .values({
+      id: input.id ?? `cbt-${crypto.randomUUID().slice(0, 12)}`,
+      browserSessionId: input.browserSessionId,
+      taskId: input.taskId ?? null,
+      tabId: input.tabId ?? null,
+      userId: input.userId,
+      sequence: input.sequence,
+      eventType: input.eventType,
+      target: sanitizeTimelineString(input.target, 280),
+      result: sanitizeTimelineString(input.result, 360),
+      verificationStatus: input.verificationStatus,
+      screenshotId: input.screenshotId ?? null,
+      durationMs:
+        typeof input.durationMs === "number"
+          ? Math.max(0, Math.round(input.durationMs))
+          : null,
+      overlay: (input.overlay ?? {}) as Record<string, unknown>,
+      metadata: safeMeta,
+      createdAt: new Date(),
+    })
+    .returning();
+  return toPublicTimelineEvent(inserted);
+}
+
+export async function listTimelineEventsForSession(
+  userId: string,
+  browserSessionId: string,
+  limit = 150,
+): Promise<BrowserTimelineEvent[]> {
+  const rows = await db
+    .select()
+    .from(cloudBrowserTimelineEventsTable)
+    .where(
+      and(
+        eq(cloudBrowserTimelineEventsTable.browserSessionId, browserSessionId),
+        eq(cloudBrowserTimelineEventsTable.userId, userId),
+      ),
+    )
+    .orderBy(asc(cloudBrowserTimelineEventsTable.sequence))
+    .limit(Math.min(Math.max(limit, 1), 300));
+  return rows.map(toPublicTimelineEvent);
+}
+
+export async function deleteTimelineScreenshotsRefsForSession(
+  userId: string,
+  browserSessionId: string,
+): Promise<void> {
+  await db
+    .update(cloudBrowserTimelineEventsTable)
+    .set({ screenshotId: null })
+    .where(
+      and(
+        eq(cloudBrowserTimelineEventsTable.browserSessionId, browserSessionId),
+        eq(cloudBrowserTimelineEventsTable.userId, userId),
+      ),
+    );
+}
+

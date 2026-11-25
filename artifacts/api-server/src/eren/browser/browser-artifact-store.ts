@@ -1,6 +1,11 @@
 import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import {
+  assertKeyVaultConfigured,
+  deriveOwnerSubkey,
+  KeyVaultDisabledError,
+} from "../../keys/key-vault-crypto";
 
 export interface StoredArtifactObject {
   backend: "local_disk" | "external_store" | "memory_fallback";
@@ -35,6 +40,11 @@ interface ArtifactMetaEntry {
   height: number;
   byteLength: number;
   sha256: string;
+  plaintextSha256?: string;
+  encrypted?: boolean;
+  iv?: string;
+  tag?: string;
+  keyVersion?: number;
   capturedAt: string;
   expiresAtMs: number;
   fullPage?: boolean;
@@ -204,28 +214,99 @@ export class DurableBrowserArtifactStore {
     ttlMs?: number;
     fullPage?: boolean;
     isElementScreenshot?: boolean;
+    encrypt?: boolean;
+    masterKeyOverride?: Buffer;
   }): Promise<{
     storageBackend: StoredArtifactObject["backend"];
     storageKey: string;
     sha256: string;
     byteLength: number;
     expiresAt: Date;
+    encrypted: boolean;
   }> {
+    const plaintextSha256 = crypto
+      .createHash("sha256")
+      .update(input.buffer)
+      .digest("hex");
+
+    let payloadBuffer = input.buffer;
+    let encryptedMeta:
+      | {
+          encrypted: true;
+          iv: string;
+          tag: string;
+          keyVersion: number;
+        }
+      | { encrypted: false } = { encrypted: false };
+
+    const shouldEncrypt = input.encrypt !== false;
+    if (shouldEncrypt) {
+      try {
+        let keyVersion = 1;
+        let subkey: Buffer;
+        if (input.masterKeyOverride) {
+          subkey = deriveOwnerSubkey(
+            `cb-evidence:${input.userId}`,
+            keyVersion,
+            input.masterKeyOverride,
+          );
+        } else {
+          const active = assertKeyVaultConfigured();
+          keyVersion = active.keyVersion;
+          subkey = deriveOwnerSubkey(
+            `cb-evidence:${input.userId}`,
+            keyVersion,
+            active.masterKey,
+          );
+        }
+        const iv = crypto.randomBytes(12);
+        const aad = Buffer.from(
+          `${input.userId}|${input.browserSessionId}|${input.screenshotId}|evidence|v${keyVersion}`,
+          "utf8",
+        );
+        const cipher = crypto.createCipheriv("aes-256-gcm", subkey, iv, {
+          authTagLength: 16,
+        });
+        cipher.setAAD(aad);
+        payloadBuffer = Buffer.concat([
+          cipher.update(input.buffer),
+          cipher.final(),
+        ]);
+        const tag = cipher.getAuthTag();
+        encryptedMeta = {
+          encrypted: true,
+          iv: iv.toString("base64"),
+          tag: tag.toString("base64"),
+          keyVersion,
+        };
+      } catch (err) {
+        if (!(err instanceof KeyVaultDisabledError) && input.encrypt === true) {
+          throw err;
+        }
+        // KeyVault disabled in minimal local test without master key: keep explicit unencrypted marker
+        encryptedMeta = { encrypted: false };
+        payloadBuffer = input.buffer;
+      }
+    }
+
     const ext =
       input.mimeType === "image/png"
         ? "png"
         : input.mimeType === "image/webp"
           ? "webp"
           : "jpg";
-    const storageKey = `${input.userId}/${input.browserSessionId}/${input.screenshotId}.${ext}`;
+    const storageKey = `${input.userId}/${input.browserSessionId}/${input.screenshotId}.${ext}${encryptedMeta.encrypted ? ".enc" : ""}`;
     const stored = await this.backend.putObject({
       storageKey,
-      buffer: input.buffer,
-      mimeType: input.mimeType,
+      buffer: payloadBuffer,
+      mimeType: encryptedMeta.encrypted
+        ? "application/octet-stream"
+        : input.mimeType,
       metadata: {
         userId: input.userId,
         browserSessionId: input.browserSessionId,
         screenshotId: input.screenshotId,
+        encrypted: String(encryptedMeta.encrypted),
       },
     });
     const ttlMs = Math.max(1_000, input.ttlMs ?? 24 * 60 * 60 * 1000);
@@ -239,8 +320,17 @@ export class DurableBrowserArtifactStore {
       mimeType: input.mimeType,
       width: input.width,
       height: input.height,
-      byteLength: stored.byteLength,
+      byteLength: input.buffer.byteLength,
       sha256: stored.sha256,
+      plaintextSha256,
+      ...(encryptedMeta.encrypted
+        ? {
+            encrypted: true,
+            iv: encryptedMeta.iv,
+            tag: encryptedMeta.tag,
+            keyVersion: encryptedMeta.keyVersion,
+          }
+        : { encrypted: false }),
       capturedAt: input.capturedAt,
       expiresAtMs,
       ...(input.fullPage ? { fullPage: true } : {}),
@@ -255,9 +345,10 @@ export class DurableBrowserArtifactStore {
     return {
       storageBackend: stored.backend,
       storageKey: stored.storageKey,
-      sha256: stored.sha256,
-      byteLength: stored.byteLength,
+      sha256: plaintextSha256,
+      byteLength: input.buffer.byteLength,
       expiresAt: new Date(expiresAtMs),
+      encrypted: encryptedMeta.encrypted,
     };
   }
 
@@ -286,13 +377,14 @@ export class DurableBrowserArtifactStore {
     screenshotId: string,
     fallbackStorageKey?: string,
     browserSessionId?: string,
-  ): Promise<{ buffer: Buffer; mimeType?: "image/jpeg" | "image/png" | "image/webp"; storageKey?: string } | null> {
+    masterKeyOverride?: Buffer,
+  ): Promise<{ buffer: Buffer; mimeType?: "image/jpeg" | "image/png" | "image/webp"; storageKey?: string; width?: number; height?: number; capturedAt?: string; encrypted?: boolean } | null> {
     let meta = this.indexById.get(screenshotId) ?? null;
     if (!meta && fallbackStorageKey && fallbackStorageKey.startsWith(`${userId}/`)) {
       meta = await this.readMetaSidecar(metaKeyForStorageKey(fallbackStorageKey));
     }
     if (!meta && browserSessionId) {
-      for (const ext of ["jpg", "png", "webp"] as const) {
+      for (const ext of ["jpg.enc", "png.enc", "webp.enc", "jpg", "png", "webp"] as const) {
         const key = `${userId}/${browserSessionId}/${screenshotId}.${ext}`;
         const sidecar = await this.readMetaSidecar(metaKeyForStorageKey(key));
         if (sidecar) {
@@ -319,16 +411,57 @@ export class DurableBrowserArtifactStore {
         this.indexById.delete(screenshotId);
         return null;
       }
-      const buffer = await this.loadScreenshotBuffer({
+      const rawBuffer = await this.loadScreenshotBuffer({
         userId,
         storageKey: meta.storageKey,
         expectedSha256: meta.sha256,
       });
-      if (!buffer) return null;
+      if (!rawBuffer) return null;
+
+      let outputBuffer = rawBuffer;
+      if (meta.encrypted && meta.iv && meta.tag) {
+        const keyVersion = meta.keyVersion ?? 1;
+        const subkey = deriveOwnerSubkey(
+          `cb-evidence:${userId}`,
+          keyVersion,
+          masterKeyOverride,
+        );
+        const iv = Buffer.from(meta.iv, "base64");
+        const tag = Buffer.from(meta.tag, "base64");
+        const aad = Buffer.from(
+          `${meta.userId}|${meta.browserSessionId}|${meta.screenshotId}|evidence|v${keyVersion}`,
+          "utf8",
+        );
+        const decipher = crypto.createDecipheriv("aes-256-gcm", subkey, iv, {
+          authTagLength: 16,
+        });
+        decipher.setAAD(aad);
+        decipher.setAuthTag(tag);
+        outputBuffer = Buffer.concat([
+          decipher.update(rawBuffer),
+          decipher.final(),
+        ]);
+        if (meta.plaintextSha256) {
+          const actualPlain = crypto
+            .createHash("sha256")
+            .update(outputBuffer)
+            .digest("hex");
+          if (actualPlain !== meta.plaintextSha256) {
+            throw new Error(
+              "Decrypted artifact integrity verification failed (plaintext SHA-256 mismatch).",
+            );
+          }
+        }
+      }
+
       return {
-        buffer,
+        buffer: outputBuffer,
         mimeType: meta.mimeType,
         storageKey: meta.storageKey,
+        width: meta.width,
+        height: meta.height,
+        capturedAt: meta.capturedAt,
+        encrypted: Boolean(meta.encrypted),
       };
     }
 

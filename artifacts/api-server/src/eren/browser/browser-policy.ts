@@ -217,7 +217,104 @@ const MUTATING_BROWSER_ACTIONS = new Set([
   "click",
   "submit",
   "press",
+  "keyboard_shortcut",
+  "mouse_drag",
 ]);
+
+function isConsequentialTriggerKey(key?: string, modifiers?: string[]): boolean {
+  if (!key) return false;
+  const normalized = key.trim().toLowerCase();
+  const baseKey = normalized.includes("+")
+    ? normalized.split("+").pop()?.trim() || normalized
+    : normalized;
+  if (baseKey === "enter" || baseKey === "return") return true;
+  if (
+    baseKey === " " ||
+    baseKey === "space"
+  ) {
+    return true;
+  }
+  if (
+    (modifiers && modifiers.length > 0) ||
+    normalized.includes("control+enter") ||
+    normalized.includes("meta+enter")
+  ) {
+    return baseKey === "enter" || baseKey === "return";
+  }
+  return false;
+}
+
+export function extractConsequentialApprovalDetails(input: {
+  request: BrowserActionRequest;
+  targetDescription?: string;
+  visibleTextExcerpt?: string;
+  activeInputValues?: string[];
+}): {
+  recipient?: string;
+  messagePreview?: string;
+  targetAction?: string;
+  summary?: string;
+} {
+  const details: {
+    recipient?: string;
+    messagePreview?: string;
+    targetAction?: string;
+    summary?: string;
+  } = {};
+
+  const target =
+    input.targetDescription ||
+    input.request.target ||
+    input.request.selector ||
+    input.request.action;
+  if (target) {
+    details.targetAction = scrubUntrustedBrowserText(target, 160);
+  }
+
+  const combinedContext = [
+    input.visibleTextExcerpt ?? "",
+    ...(input.activeInputValues ?? []),
+    input.request.target ?? "",
+  ].join("\n");
+
+  const targetedAtMatch =
+    (input.request.target ?? "").match(/(@[a-z0-9_.-]{2,40})/i) ??
+    combinedContext.match(
+      /(?:recipient|chat with|messaging|send(?:\s+message)?\s+to|dm)\s*[:@]?\s*(@[a-z0-9_.-]{2,40})/i,
+    ) ??
+    combinedContext.match(/(@[a-z0-9_.-]{2,40})/i);
+  const genericRecipientMatch = combinedContext.match(
+    /(?:recipient|chat with|messaging)\s*[:@]?\s*([a-z0-9_.-]{2,40}(?:\s+[a-z0-9_.-]{2,30})?)/i,
+  );
+  const recipientVal = targetedAtMatch?.[1] ?? genericRecipientMatch?.[1];
+  if (recipientVal) {
+    details.recipient = scrubUntrustedBrowserText(recipientVal.trim(), 80);
+  }
+
+  const msgCandidate =
+    input.request.text ||
+    input.request.value ||
+    (input.request.fields ?? [])
+      .map((f) => f.text || f.value || "")
+      .filter(Boolean)
+      .join(" ") ||
+    (input.activeInputValues ?? []).find((v) => v.trim().length > 0);
+  if (msgCandidate) {
+    details.messagePreview = scrubUntrustedBrowserText(msgCandidate.trim(), 280);
+  }
+
+  if (details.recipient || details.messagePreview) {
+    details.summary = [
+      details.targetAction ? `Action: ${details.targetAction}` : "",
+      details.recipient ? `Recipient: ${details.recipient}` : "",
+      details.messagePreview ? `Message: "${details.messagePreview}"` : "",
+    ]
+      .filter(Boolean)
+      .join(" | ");
+  }
+
+  return details;
+}
 
 export function classifyConsequentialBrowserAction(input: {
   request: BrowserActionRequest;
@@ -227,7 +324,10 @@ export function classifyConsequentialBrowserAction(input: {
   if (!MUTATING_BROWSER_ACTIONS.has(input.request.action)) {
     return { requiresApproval: false };
   }
-  if (input.request.action === "press" && input.request.key && input.request.key !== "Enter") {
+  if (
+    (input.request.action === "press" || input.request.action === "keyboard_shortcut") &&
+    !isConsequentialTriggerKey(input.request.key, input.request.modifiers)
+  ) {
     return { requiresApproval: false };
   }
 
@@ -235,13 +335,15 @@ export function classifyConsequentialBrowserAction(input: {
     input.targetDescription ?? "",
     input.request.target ?? "",
     input.request.selector ?? "",
+    input.request.dragTo?.target ?? "",
+    input.request.dragTo?.selector ?? "",
     input.currentUrl ?? "",
   ]
     .join(" ")
     .toLowerCase();
 
   if (
-    /\b(delete|remove|destroy|close\s+account|revoke|purge|erase)\b/.test(
+    /\b(delete|remove|destroy|close\s+account|revoke|purge|erase|trash)\b/.test(
       combined,
     )
   ) {
@@ -280,7 +382,7 @@ export function classifyConsequentialBrowserAction(input: {
   }
 
   if (
-    /\b(send\s+message|send\s+email|send\s+dm|dispatch|submit\s+message)\b/.test(
+    /\b(send\s+message|send\s+email|send\s+dm|dispatch|submit\s+message|send_message|send\s+intro)\b/.test(
       combined,
     )
   ) {

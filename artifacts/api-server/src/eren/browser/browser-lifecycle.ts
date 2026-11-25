@@ -27,6 +27,12 @@ export interface PlaywrightPageLike {
   reload: (
     options?: Record<string, unknown>,
   ) => Promise<{ status: () => number; url: () => string } | null>;
+  goBack?: (
+    options?: Record<string, unknown>,
+  ) => Promise<{ status: () => number; url: () => string } | null>;
+  goForward?: (
+    options?: Record<string, unknown>,
+  ) => Promise<{ status: () => number; url: () => string } | null>;
   url: () => string;
   title: () => Promise<string>;
   close: () => Promise<void>;
@@ -47,11 +53,18 @@ export interface PlaywrightPageLike {
   getByTestId: (testId: string) => PlaywrightLocatorLike;
   mouse: {
     click: (x: number, y: number, options?: Record<string, unknown>) => Promise<void>;
-    move: (x: number, y: number) => Promise<void>;
+    dblclick?: (x: number, y: number, options?: Record<string, unknown>) => Promise<void>;
+    move: (x: number, y: number, options?: { steps?: number }) => Promise<void>;
+    down?: (options?: Record<string, unknown>) => Promise<void>;
+    up?: (options?: Record<string, unknown>) => Promise<void>;
+    wheel?: (deltaX: number, deltaY: number) => Promise<void>;
   };
   keyboard: {
     press: (key: string) => Promise<void>;
     type: (text: string, options?: { delay?: number }) => Promise<void>;
+    down?: (key: string) => Promise<void>;
+    up?: (key: string) => Promise<void>;
+    insertText?: (text: string) => Promise<void>;
   };
   on: (event: string, listener: (...args: any[]) => void) => void;
   off?: (event: string, listener: (...args: any[]) => void) => void;
@@ -66,6 +79,9 @@ export interface PlaywrightLocatorLike {
   count: () => Promise<number>;
   isVisible: () => Promise<boolean>;
   click: (options?: Record<string, unknown>) => Promise<void>;
+  dblclick?: (options?: Record<string, unknown>) => Promise<void>;
+  hover?: (options?: Record<string, unknown>) => Promise<void>;
+  boundingBox?: (options?: Record<string, unknown>) => Promise<{ x: number; y: number; width: number; height: number } | null>;
   fill: (value: string, options?: Record<string, unknown>) => Promise<void>;
   type: (text: string, options?: Record<string, unknown>) => Promise<void>;
   selectOption: (value: string, options?: Record<string, unknown>) => Promise<unknown>;

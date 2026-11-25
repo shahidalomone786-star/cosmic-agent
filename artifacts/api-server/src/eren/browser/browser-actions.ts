@@ -14,6 +14,7 @@ import {
 import {
   classifyConsequentialBrowserAction,
   detectHumanHandoffCondition,
+  extractConsequentialApprovalDetails,
   redactUrlSecrets,
   validateBrowserNavigationUrl,
 } from "./browser-policy";
@@ -38,6 +39,7 @@ import type {
   BrowserFailureClassification,
   BrowserHandoffPayload,
   BrowserObservationSnapshot,
+  BrowserOverlayState,
   BrowserRecoveryAttempt,
   BrowserScreenshotArtifact,
   BrowserTracePayload,
@@ -202,6 +204,17 @@ export async function executeBrowserAction(input: {
       verificationStatus: verification.status,
       screenshotId: captured.observation.screenshotId,
     });
+    const navOverlay: Partial<BrowserOverlayState> = {
+      viewport: captured.observation.viewport,
+      activeTabId: created.tab.tabId,
+      navigation: {
+        url: captured.observation.url,
+        title: captured.observation.title,
+        transitionType: "tab_open",
+        timestamp: new Date().toISOString(),
+      },
+      activeInputElement: captured.observation.dom.activeInputElement ?? null,
+    };
     return {
       ok: true,
       status: "completed",
@@ -214,6 +227,7 @@ export async function executeBrowserAction(input: {
       durationMs: trace.durationMs,
       observation: captured.observation,
       verification,
+      overlay: navOverlay,
       trace,
     };
   }
@@ -249,6 +263,17 @@ export async function executeBrowserAction(input: {
       verificationStatus: verification.status,
       screenshotId: captured.observation.screenshotId,
     });
+    const switchOverlay: Partial<BrowserOverlayState> = {
+      viewport: captured.observation.viewport,
+      activeTabId: switched.id,
+      navigation: {
+        url: captured.observation.url,
+        title: captured.observation.title,
+        transitionType: "tab_switch",
+        timestamp: new Date().toISOString(),
+      },
+      activeInputElement: captured.observation.dom.activeInputElement ?? null,
+    };
     return {
       ok: true,
       status: "completed",
@@ -261,6 +286,7 @@ export async function executeBrowserAction(input: {
       durationMs: trace.durationMs,
       observation: captured.observation,
       verification,
+      overlay: switchOverlay,
       trace,
     };
   }
@@ -307,6 +333,17 @@ export async function executeBrowserAction(input: {
       durationMs: trace.durationMs,
       observation: captured.observation,
       verification,
+      overlay: {
+        viewport: captured.observation.viewport,
+        activeTabId: closed.activeTabId,
+        navigation: {
+          url: captured.observation.url,
+          title: captured.observation.title,
+          transitionType: "tab_switch",
+          timestamp: new Date().toISOString(),
+        },
+        activeInputElement: captured.observation.dom.activeInputElement ?? null,
+      },
       trace,
     };
   }
@@ -322,10 +359,19 @@ export async function executeBrowserAction(input: {
   const hasStalePrecondition = Boolean(
     request.expectedObservationId ||
       request.expectedContentHash ||
-      request.expectedViewport,
+      request.expectedViewport ||
+      request.expectedScroll,
   );
+  const needsBeforeScreenshot =
+    request.observationMode === "full_visual" ||
+    Boolean(request.verify?.requireVisualChange);
+  const missingNeededScreenshot =
+    needsBeforeScreenshot && !cachedBefore?.screenshotId;
   const beforeObservation =
-    cachedBefore && beforeObservationFresh && !hasStalePrecondition
+    cachedBefore &&
+    beforeObservationFresh &&
+    !hasStalePrecondition &&
+    !missingNeededScreenshot
       ? cachedBefore
       : (
           await captureThreeLayerObservation({
@@ -333,7 +379,10 @@ export async function executeBrowserAction(input: {
             tab,
             store,
             persist: false,
-            forceFresh: !beforeObservationFresh && !hasStalePrecondition,
+            forceFresh:
+              (!beforeObservationFresh && !hasStalePrecondition) ||
+              missingNeededScreenshot,
+            forceScreenshot: missingNeededScreenshot,
             observationMode: request.observationMode,
             screenshotTrigger: request.screenshotTrigger,
             allowScreenshotCapture: request.allowScreenshotCapture,
@@ -360,6 +409,12 @@ export async function executeBrowserAction(input: {
         beforeObservation.viewport.height !== request.expectedViewport.height)
     ) {
       staleReason = `Stale viewport rejected: expected ${request.expectedViewport.width}x${request.expectedViewport.height}, got ${beforeObservation.viewport.width}x${beforeObservation.viewport.height}.`;
+    } else if (
+      request.expectedScroll &&
+      (beforeObservation.scroll.x !== request.expectedScroll.x ||
+        beforeObservation.scroll.y !== request.expectedScroll.y)
+    ) {
+      staleReason = `Stale scroll position rejected: expected (${request.expectedScroll.x}, ${request.expectedScroll.y}), got (${beforeObservation.scroll.x}, ${beforeObservation.scroll.y}).`;
     }
     if (staleReason) {
       const trace = makeTrace({
@@ -646,6 +701,136 @@ export async function executeBrowserAction(input: {
       durationMs: trace.durationMs,
       observation: captured.observation,
       verification,
+      overlay: {
+        viewport: captured.observation.viewport,
+        activeTabId: tab.tabId,
+        navigation: {
+          url: captured.observation.url,
+          title: captured.observation.title,
+          transitionType: "navigate",
+          timestamp: new Date().toISOString(),
+        },
+        activeInputElement: captured.observation.dom.activeInputElement ?? null,
+      },
+      trace,
+      ...(trace.error ? { error: trace.error } : {}),
+    };
+  }
+
+  // History & Reload Navigation: go_back, go_forward, refresh
+  if (
+    request.action === "go_back" ||
+    request.action === "go_forward" ||
+    request.action === "refresh"
+  ) {
+    let navErr: string | undefined;
+    try {
+      if (request.action === "go_back") {
+        if (typeof tab.page.goBack === "function") {
+          await tab.page.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
+        } else {
+          await tab.page.evaluate(() => {
+            (globalThis as any).window?.history?.back?.();
+          });
+          await tab.page.waitForTimeout(250);
+        }
+      } else if (request.action === "go_forward") {
+        if (typeof tab.page.goForward === "function") {
+          await tab.page.goForward({ waitUntil: "domcontentloaded", timeout: 15_000 });
+        } else {
+          await tab.page.evaluate(() => {
+            (globalThis as any).window?.history?.forward?.();
+          });
+          await tab.page.waitForTimeout(250);
+        }
+      } else {
+        await tab.page.reload({ waitUntil: "domcontentloaded", timeout: 18_000 });
+      }
+    } catch (err) {
+      navErr = err instanceof Error ? err.message : String(err);
+    }
+
+    // Re-validate landed URL against SSRF policy
+    const landedUrl = tab.page.url() || beforeObservation.url;
+    if (landedUrl && landedUrl !== "about:blank") {
+      const landedCheck = await validateBrowserNavigationUrl(
+        landedUrl,
+        runtime.policyOptions,
+      );
+      if (!landedCheck.ok) {
+        await tab.page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5_000 }).catch(() => undefined);
+        navErr = landedCheck.reason || "Blocked navigation destination by SSRF policy.";
+      }
+    }
+
+    await syncAllTabs(runtime);
+    const captured = await captureThreeLayerObservation({
+      runtime,
+      tab,
+      store,
+      forceFresh: true,
+      observationMode: request.observationMode,
+      screenshotTrigger: request.screenshotTrigger ?? "verification",
+      allowScreenshotCapture: request.allowScreenshotCapture,
+      onScreenshotBudgetCheck: input.onScreenshotBudgetCheck,
+      onScreenshotCaptured: input.onScreenshotCaptured,
+    });
+    await persistCookies();
+    const verification = verifyBrowserActionOutcome({
+      request,
+      beforeObservation,
+      afterObservation: captured.observation,
+      actionSucceeded: !navErr,
+      actionError: navErr,
+      isFixture: input.isFixture,
+    });
+    const transitionType =
+      request.action === "go_back"
+        ? "back"
+        : request.action === "go_forward"
+          ? "forward"
+          : "refresh";
+    const trace = makeTrace({
+      browserSessionId: runtime.browserSessionId,
+      url: captured.observation.url,
+      tabId: tab.tabId,
+      tabTitle: captured.observation.title,
+      actionType: request.action,
+      targetDescription:
+        request.action === "go_back"
+          ? `Back -> ${captured.observation.url}`
+          : request.action === "go_forward"
+            ? `Forward -> ${captured.observation.url}`
+            : `Refresh ${captured.observation.url}`,
+      status: verification.verified ? "completed" : "failed",
+      durationMs: Date.now() - startedAt,
+      verificationStatus: verification.status,
+      screenshotId: captured.observation.screenshotId,
+      error: navErr ?? (!verification.verified ? verification.reason : undefined),
+    });
+    return {
+      ok: verification.verified,
+      status: verification.verified ? "completed" : "failed",
+      browserSessionId: runtime.browserSessionId,
+      tabId: tab.tabId,
+      tabTitle: captured.observation.title,
+      url: captured.observation.url,
+      actionType: request.action,
+      targetDescription: trace.targetDescription,
+      durationMs: trace.durationMs,
+      observation: captured.observation,
+      verification,
+      overlay: {
+        viewport: captured.observation.viewport,
+        activeTabId: tab.tabId,
+        navigation: {
+          url: captured.observation.url,
+          title: captured.observation.title,
+          transitionType,
+          timestamp: new Date().toISOString(),
+        },
+        activeInputElement: captured.observation.dom.activeInputElement ?? null,
+      },
       trace,
       ...(trace.error ? { error: trace.error } : {}),
     };
@@ -1106,22 +1291,42 @@ export async function executeBrowserAction(input: {
     };
   }
 
-  // Scroll
+  // Scroll (supports vertical, horizontal left/right, top/bottom, and mouse wheel)
   if (request.action === "scroll") {
+    const beforeShot = beforeObservation.screenshotId
+      ? await store.loadScreenshotAsync(
+          runtime.userId,
+          beforeObservation.screenshotId,
+          runtime.browserSessionId,
+          beforeObservation.storageKey,
+        )
+      : null;
     const dir = request.scrollDirection ?? "down";
     const px = Math.max(80, Math.min(4000, request.scrollPixels ?? 520));
+    const dx = dir === "right" ? px : dir === "left" ? -px : 0;
+    const dy = dir === "down" ? px : dir === "up" ? -px : 0;
+    if ((request.target || request.selector) && tab.page.locator) {
+      const scrollLoc = request.selector
+        ? tab.page.locator(request.selector).first()
+        : null;
+      await scrollLoc?.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => undefined);
+    }
+    if ((dx !== 0 || dy !== 0) && typeof tab.page.mouse.wheel === "function") {
+      await tab.page.mouse.wheel(dx, dy).catch(() => undefined);
+    }
     await tab.page.evaluate(
-      (arg: { dir: string; px: number }) => {
+      (arg: { dir: string; px: number; dx: number; dy: number }) => {
         const win = (globalThis as any).window;
         const doc = (globalThis as any).document;
         if (!win) return;
         if (arg.dir === "top") win.scrollTo(0, 0);
         else if (arg.dir === "bottom")
           win.scrollTo(0, doc?.documentElement?.scrollHeight || 99999);
-        else if (arg.dir === "up") win.scrollBy(0, -arg.px);
-        else win.scrollBy(0, arg.px);
+        else if (arg.dx !== 0 || arg.dy !== 0) {
+          win.scrollBy(arg.dx, arg.dy);
+        }
       },
-      { dir, px },
+      { dir, px, dx, dy },
     );
     await tab.page.waitForTimeout(150);
     const captured = await captureThreeLayerObservation({
@@ -1139,6 +1344,8 @@ export async function executeBrowserAction(input: {
       request,
       beforeObservation,
       afterObservation: captured.observation,
+      beforeScreenshot: beforeShot,
+      afterScreenshot: captured.screenshot,
       actionSucceeded: true,
       isFixture: input.isFixture,
     });
@@ -1149,14 +1356,15 @@ export async function executeBrowserAction(input: {
       tabTitle: captured.observation.title,
       actionType: "scroll",
       targetDescription: `Scroll ${dir}`,
-      status: "completed",
+      status: verification.verified ? "completed" : "failed",
       durationMs: Date.now() - startedAt,
       verificationStatus: verification.status,
       screenshotId: captured.observation.screenshotId,
+      ...(verification.verified ? {} : { error: verification.reason }),
     });
     return {
-      ok: true,
-      status: "completed",
+      ok: verification.verified,
+      status: verification.verified ? "completed" : "failed",
       browserSessionId: runtime.browserSessionId,
       tabId: tab.tabId,
       tabTitle: captured.observation.title,
@@ -1166,7 +1374,21 @@ export async function executeBrowserAction(input: {
       durationMs: trace.durationMs,
       observation: captured.observation,
       verification,
+      overlay: {
+        viewport: captured.observation.viewport,
+        activeTabId: tab.tabId,
+        scroll: {
+          direction: dir,
+          deltaX: dx,
+          deltaY: dy,
+          scrollX: captured.observation.scroll.x,
+          scrollY: captured.observation.scroll.y,
+          timestamp: new Date().toISOString(),
+        },
+        activeInputElement: captured.observation.dom.activeInputElement ?? null,
+      },
       trace,
+      ...(trace.error ? { error: trace.error } : {}),
     };
   }
 
@@ -1243,9 +1465,233 @@ export async function executeBrowserAction(input: {
     };
   }
 
-  // Interactive element actions: click, type, fill, select, press, submit
+  // Mouse drag operation (supports dragFrom / dragTo coordinates, selectors, or visual targets)
+  if (request.action === "mouse_drag") {
+    const beforeShot = beforeObservation.screenshotId
+      ? await store.loadScreenshotAsync(
+          runtime.userId,
+          beforeObservation.screenshotId,
+          runtime.browserSessionId,
+          beforeObservation.storageKey,
+        )
+      : null;
+    if (!request.dragFrom || !request.dragTo) {
+      throw new Error("mouse_drag requires both dragFrom and dragTo endpoints.");
+    }
+
+    const resolveEndpointCenter = async (endpoint: NonNullable<BrowserActionRequest["dragFrom"]>) => {
+      if (endpoint.coordinates) {
+        if (endpoint.coordinates.screenshotId) {
+          const check = await resolveElementTarget({
+            userId: runtime.userId,
+            explicitCoordinates: {
+              ...endpoint.coordinates,
+              screenshotId: endpoint.coordinates.screenshotId,
+            },
+            observation: beforeObservation,
+            groundingMode: "auto",
+          });
+          if (!check.ok || !check.coordinate) {
+            throw new Error(check.message || "Stale drag endpoint coordinates.");
+          }
+          return { x: check.coordinate.x, y: check.coordinate.y, label: endpoint.target || "coord" };
+        }
+        return { x: Math.round(endpoint.coordinates.x), y: Math.round(endpoint.coordinates.y), label: "coord" };
+      }
+      if (endpoint.selector?.trim()) {
+        const loc = tab!.page.locator(endpoint.selector.trim()).first();
+        await loc.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => undefined);
+        const box = await loc.boundingBox?.({ timeout: 4000 });
+        if (box) {
+          return {
+            x: Math.round(box.x + box.width / 2),
+            y: Math.round(box.y + box.height / 2),
+            label: endpoint.selector.trim(),
+          };
+        }
+      }
+      const res = await resolveElementTarget({
+        userId: runtime.userId,
+        targetDescription: endpoint.target,
+        selector: endpoint.selector,
+        observation: beforeObservation,
+        screenshot: beforeShot,
+        groundingMode: request.groundingMode ?? "auto",
+        modelId: request.modelId,
+        visionRunner: input.visionRunner,
+      });
+      if (res.ok && res.coordinate) {
+        return { x: res.coordinate.x, y: res.coordinate.y, label: res.targetDescription };
+      }
+      if (res.ok && res.element) {
+        return {
+          x: Math.round(res.element.boundingBox.x + res.element.boundingBox.width / 2),
+          y: Math.round(res.element.boundingBox.y + res.element.boundingBox.height / 2),
+          label: res.targetDescription,
+        };
+      }
+      throw new Error(res.message || `Could not locate drag endpoint '${endpoint.target || endpoint.selector}'.`);
+    };
+
+    const approvalClass = classifyConsequentialBrowserAction({
+      request,
+      targetDescription: `Drag ${request.dragFrom.target || request.dragFrom.selector || "item"} to ${request.dragTo.target || request.dragTo.selector || "destination"}`,
+      currentUrl: beforeObservation.url,
+    });
+    if (approvalClass.requiresApproval && approvalClass.category && !request.bypassApprovalForTest && !request.approvedActionId) {
+      const approvalPayload: BrowserApprovalGatePayload = {
+        approvalId: `apr-${crypto.randomUUID().slice(0, 10)}`,
+        browserSessionId: runtime.browserSessionId,
+        tabId: tab.tabId,
+        actionType: "mouse_drag",
+        category: approvalClass.category,
+        targetDescription: `Drag to ${request.dragTo.target || request.dragTo.selector || "target"}`,
+        url: beforeObservation.url,
+        riskTier: "high",
+        reason: approvalClass.reason || "Consequential drag action requires explicit approval.",
+        requestedAt: new Date().toISOString(),
+        pendingRequest: request,
+      };
+      await updateSessionRow(runtime.userId, runtime.browserSessionId, {
+        status: "waiting_for_approval",
+        metadata: { ...input.sessionMetadata, pendingApproval: approvalPayload },
+      });
+      return {
+        ok: false,
+        status: "waiting_for_approval",
+        browserSessionId: runtime.browserSessionId,
+        tabId: tab.tabId,
+        tabTitle: beforeObservation.title,
+        url: beforeObservation.url,
+        actionType: "mouse_drag",
+        targetDescription: approvalPayload.targetDescription,
+        durationMs: Date.now() - startedAt,
+        observation: beforeObservation,
+        approvalRequired: approvalPayload,
+        verification: {
+          status: "NOT_VERIFIED",
+          verified: false,
+          reason: approvalPayload.reason,
+          checks: [{ name: "consequential_approval_gate", passed: false, detail: approvalPayload.reason }],
+          urlChanged: false,
+          domChanged: false,
+          networkOk: true,
+        },
+        trace: makeTrace({
+          browserSessionId: runtime.browserSessionId,
+          url: beforeObservation.url,
+          tabId: tab.tabId,
+          tabTitle: beforeObservation.title,
+          actionType: "mouse_drag",
+          targetDescription: approvalPayload.targetDescription,
+          status: "waiting_for_approval",
+          durationMs: Date.now() - startedAt,
+          verificationStatus: "NOT_VERIFIED",
+          screenshotId: beforeObservation.screenshotId,
+          error: approvalPayload.reason,
+        }),
+      };
+    }
+
+    let dragError: string | undefined;
+    let dragLabel = "Mouse drag";
+    let dragOverlay: Partial<BrowserOverlayState> | undefined;
+    try {
+      const fromPt = await resolveEndpointCenter(request.dragFrom);
+      const toPt = await resolveEndpointCenter(request.dragTo);
+      dragLabel = `Drag ${fromPt.label} (${fromPt.x},${fromPt.y}) -> ${toPt.label} (${toPt.x},${toPt.y})`;
+      const nowStr = new Date().toISOString();
+      dragOverlay = {
+        cursor: { x: toPt.x, y: toPt.y, timestamp: nowStr },
+        drag: {
+          fromX: fromPt.x,
+          fromY: fromPt.y,
+          toX: toPt.x,
+          toY: toPt.y,
+          label: dragLabel,
+          timestamp: nowStr,
+        },
+      };
+      await tab.page.mouse.move(fromPt.x, fromPt.y);
+      if (typeof tab.page.mouse.down === "function") {
+        await tab.page.mouse.down();
+      }
+      await tab.page.mouse.move(toPt.x, toPt.y, { steps: 10 });
+      if (typeof tab.page.mouse.up === "function") {
+        await tab.page.mouse.up();
+      }
+    } catch (err) {
+      dragError = err instanceof Error ? err.message : String(err);
+    }
+
+    await tab.page.waitForTimeout(180);
+    await syncAllTabs(runtime);
+    const afterCaptured = await captureThreeLayerObservation({
+      runtime,
+      tab,
+      store,
+      forceFresh: true,
+      observationMode: request.observationMode,
+      screenshotTrigger: request.verify ? "verification" : request.screenshotTrigger,
+      allowScreenshotCapture: request.allowScreenshotCapture,
+      onScreenshotBudgetCheck: input.onScreenshotBudgetCheck,
+      onScreenshotCaptured: input.onScreenshotCaptured,
+    });
+    const verification = verifyBrowserActionOutcome({
+      request,
+      beforeObservation,
+      afterObservation: afterCaptured.observation,
+      beforeScreenshot: beforeShot,
+      afterScreenshot: afterCaptured.screenshot,
+      actionSucceeded: !dragError,
+      actionError: dragError,
+      isFixture: input.isFixture,
+    });
+    const trace = makeTrace({
+      browserSessionId: runtime.browserSessionId,
+      url: afterCaptured.observation.url,
+      tabId: tab.tabId,
+      tabTitle: afterCaptured.observation.title,
+      actionType: "mouse_drag",
+      targetDescription: dragLabel,
+      status: verification.verified ? "completed" : "failed",
+      durationMs: Date.now() - startedAt,
+      verificationStatus: verification.status,
+      screenshotId: afterCaptured.observation.screenshotId,
+      error: dragError ?? (!verification.verified ? verification.reason : undefined),
+    });
+    return {
+      ok: verification.verified,
+      status: verification.verified ? "completed" : "failed",
+      browserSessionId: runtime.browserSessionId,
+      tabId: tab.tabId,
+      tabTitle: afterCaptured.observation.title,
+      url: afterCaptured.observation.url,
+      actionType: "mouse_drag",
+      targetDescription: dragLabel,
+      durationMs: trace.durationMs,
+      observation: afterCaptured.observation,
+      verification,
+      ...(dragOverlay
+        ? {
+            overlay: {
+              ...dragOverlay,
+              viewport: afterCaptured.observation.viewport,
+              activeTabId: tab.tabId,
+            },
+          }
+        : {}),
+      trace,
+      ...(trace.error ? { error: trace.error } : {}),
+    };
+  }
+
+  // Interactive element actions: click, hover, mouse_move, type, fill, select, press, keyboard_shortcut, submit
   const needsElementTarget =
-    request.action !== "press" || Boolean(request.target || request.selector || request.coordinates);
+    (request.action !== "press" &&
+      request.action !== "keyboard_shortcut" &&
+      request.action !== "type") ||
+    Boolean(request.target || request.selector || request.coordinates);
 
   let grounding: GroundedElementResolution | undefined;
   if (needsElementTarget) {
@@ -1583,6 +2029,46 @@ export async function executeBrowserAction(input: {
     !approvalMatches &&
     !request.bypassApprovalForTest
   ) {
+    const activeInputValues = await tab.page
+      .evaluate(() => {
+        const doc = (globalThis as any).document;
+        const nodes = doc?.querySelectorAll?.("textarea, input, [contenteditable='true']") ?? [];
+        const scored: Array<{ score: number; text: string }> = [];
+        for (let i = 0; i < nodes.length && scored.length < 10; i += 1) {
+          const el = nodes[i];
+          const tag = String(el?.tagName || "").toLowerCase();
+          const t = String(el?.getAttribute?.("type") || "text").toLowerCase();
+          if (t === "password" || t === "hidden" || t === "search") continue;
+          const v = String(
+            tag === "input" || tag === "textarea" ? el?.value || "" : el?.innerText || "",
+          ).trim();
+          if (!v) continue;
+          const hint = [
+            el?.getAttribute?.("id") || "",
+            el?.getAttribute?.("name") || "",
+            el?.getAttribute?.("placeholder") || "",
+            el?.getAttribute?.("aria-label") || "",
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (/\b(search|filter|query)\b/.test(hint)) continue;
+          let score = tag === "textarea" || el?.isContentEditable ? 3 : 1;
+          if (/\b(message|dm|draft|compose|reply|comment|post|body|caption)\b/.test(hint)) {
+            score += 4;
+          }
+          scored.push({ score, text: v.slice(0, 280) });
+        }
+        scored.sort((a, b) => b.score - a.score || b.text.length - a.text.length);
+        return scored.slice(0, 6).map((s) => s.text);
+      })
+      .catch(() => [] as string[]);
+
+    const approvalDetails = extractConsequentialApprovalDetails({
+      request,
+      targetDescription: targetDesc,
+      visibleTextExcerpt: beforeObservation.dom.visibleTextExcerpt,
+      activeInputValues,
+    });
     const approvalPayload: BrowserApprovalGatePayload = {
       approvalId: `apr-${crypto.randomUUID().slice(0, 10)}`,
       browserSessionId: runtime.browserSessionId,
@@ -1593,6 +2079,9 @@ export async function executeBrowserAction(input: {
       url: beforeObservation.url,
       riskTier: "high",
       paramsHash: currentRequestHash,
+      ...(Object.keys(approvalDetails).length > 0
+        ? { actionDetails: approvalDetails }
+        : {}),
       reason:
         input.pendingApproval?.approvalId === request.approvedActionId &&
         input.pendingApproval?.paramsHash
@@ -1656,17 +2145,125 @@ export async function executeBrowserAction(input: {
     };
   }
 
+  const beforeShotForDiff = beforeObservation.screenshotId
+    ? await store.loadScreenshotAsync(
+        runtime.userId,
+        beforeObservation.screenshotId,
+        runtime.browserSessionId,
+        beforeObservation.storageKey,
+      )
+    : null;
+
+  const formatKeyCombo = (key?: string, modifiers?: string[]): string => {
+    const cleanKey = (key || "Enter").trim();
+    if (modifiers && modifiers.length > 0 && !cleanKey.includes("+")) {
+      return `${modifiers.join("+")}+${cleanKey}`;
+    }
+    return cleanKey;
+  };
+
+  let actionOverlay: Partial<BrowserOverlayState> = {};
+
   // Execute the grounded action in Playwright
   const performExecution = async () => {
-    if (request.action === "press" && !grounding?.element && !request.selector) {
-      await tab!.page.keyboard.press(request.key || "Enter");
+    const nowStr = new Date().toISOString();
+    const isSensitiveTarget = Boolean(
+      grounding?.element?.isSensitive || beforeObservation.dom.activeInputElement?.isSensitive,
+    );
+
+    if (
+      (request.action === "press" || request.action === "keyboard_shortcut") &&
+      !grounding?.element &&
+      !request.selector &&
+      !grounding?.coordinate
+    ) {
+      const combo = formatKeyCombo(request.key, request.modifiers);
+      await tab!.page.keyboard.press(combo);
+      actionOverlay.keyboard = {
+        kind: request.action === "keyboard_shortcut" ? "shortcut" : "press",
+        label: combo,
+        isSensitive: isSensitiveTarget,
+        timestamp: nowStr,
+      };
+      return;
+    }
+
+    if (request.action === "type" && !grounding?.element && !request.selector && !grounding?.coordinate) {
+      const typed = request.text ?? request.value ?? "";
+      await tab!.page.keyboard.type(typed, { delay: 15 });
+      actionOverlay.keyboard = {
+        kind: "type",
+        label: isSensitiveTarget ? "Typed into sensitive field" : `Typed ${typed.length} chars`,
+        isSensitive: isSensitiveTarget,
+        timestamp: nowStr,
+      };
       return;
     }
 
     if (grounding?.coordinate) {
-      await tab!.page.mouse.click(grounding.coordinate.x, grounding.coordinate.y);
-      if ((request.action === "fill" || request.action === "type") && request.text !== undefined) {
-        await tab!.page.keyboard.type(request.text, { delay: 15 });
+      const cx = grounding.coordinate.x;
+      const cy = grounding.coordinate.y;
+      actionOverlay.cursor = { x: cx, y: cy, timestamp: nowStr };
+
+      if (request.action === "hover" || request.action === "mouse_move") {
+        await tab!.page.mouse.move(cx, cy, { steps: 6 });
+        return;
+      }
+      if (request.action === "double_click") {
+        if (typeof tab!.page.mouse.dblclick === "function") {
+          await tab!.page.mouse.dblclick(cx, cy);
+        } else {
+          await tab!.page.mouse.click(cx, cy, { clickCount: 2 });
+        }
+        actionOverlay.lastClick = {
+          x: cx,
+          y: cy,
+          button: "left",
+          clickCount: 2,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+        return;
+      }
+      if (request.action === "right_click") {
+        await tab!.page.mouse.click(cx, cy, { button: "right" });
+        actionOverlay.lastClick = {
+          x: cx,
+          y: cy,
+          button: "right",
+          clickCount: 1,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+        return;
+      }
+      await tab!.page.mouse.click(cx, cy);
+      actionOverlay.lastClick = {
+        x: cx,
+        y: cy,
+        button: "left",
+        clickCount: 1,
+        label: targetDesc,
+        timestamp: nowStr,
+      };
+      if ((request.action === "fill" || request.action === "type") && (request.text !== undefined || request.value !== undefined)) {
+        const val = request.text ?? request.value ?? "";
+        await tab!.page.keyboard.type(val, { delay: 15 });
+        actionOverlay.keyboard = {
+          kind: request.action,
+          label: isSensitiveTarget ? "Entered sensitive input" : `Entered ${val.length} chars`,
+          isSensitive: isSensitiveTarget,
+          timestamp: nowStr,
+        };
+      } else if (request.action === "press" || request.action === "keyboard_shortcut") {
+        const combo = formatKeyCombo(request.key, request.modifiers);
+        await tab!.page.keyboard.press(combo);
+        actionOverlay.keyboard = {
+          kind: request.action === "keyboard_shortcut" ? "shortcut" : "press",
+          label: combo,
+          isSensitive: isSensitiveTarget,
+          timestamp: nowStr,
+        };
       }
       return;
     }
@@ -1677,21 +2274,136 @@ export async function executeBrowserAction(input: {
       request.selector,
     );
     await locator.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => undefined);
+    const resolvedBox =
+      (await locator.boundingBox?.({ timeout: 2500 }).catch(() => null)) ??
+      grounding?.element?.boundingBox ??
+      null;
+    const centerPt = resolvedBox
+      ? {
+          x: Math.round(resolvedBox.x + resolvedBox.width / 2),
+          y: Math.round(resolvedBox.y + resolvedBox.height / 2),
+        }
+      : null;
+    if (centerPt) {
+      actionOverlay.cursor = { x: centerPt.x, y: centerPt.y, timestamp: nowStr };
+    }
 
-    if (request.action === "click" || request.action === "submit") {
+    if (request.action === "hover") {
+      if (typeof locator.hover === "function") {
+        await locator.hover({ timeout: 6000 });
+      } else if (centerPt) {
+        await tab!.page.mouse.move(centerPt.x, centerPt.y, { steps: 5 });
+      }
+    } else if (request.action === "mouse_move") {
+      if (!centerPt) {
+        throw new Error("Could not resolve bounding box for mouse_move target.");
+      }
+      await tab!.page.mouse.move(centerPt.x, centerPt.y, { steps: 6 });
+    } else if (request.action === "double_click") {
+      if (typeof locator.dblclick === "function") {
+        await locator.dblclick({ timeout: 6000 });
+      } else if (centerPt) {
+        await tab!.page.mouse.click(centerPt.x, centerPt.y, { clickCount: 2 });
+      } else {
+        await locator.click({ clickCount: 2, timeout: 6000 });
+      }
+      if (centerPt) {
+        actionOverlay.lastClick = {
+          x: centerPt.x,
+          y: centerPt.y,
+          button: "left",
+          clickCount: 2,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+      }
+    } else if (request.action === "right_click") {
+      await locator.click({ button: "right", timeout: 6000 });
+      if (centerPt) {
+        actionOverlay.lastClick = {
+          x: centerPt.x,
+          y: centerPt.y,
+          button: "right",
+          clickCount: 1,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+      }
+    } else if (request.action === "click" || request.action === "submit") {
       await locator.click({ timeout: 6000 });
+      if (centerPt) {
+        actionOverlay.lastClick = {
+          x: centerPt.x,
+          y: centerPt.y,
+          button: "left",
+          clickCount: 1,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+      }
     } else if (request.action === "fill") {
-      await locator.fill(request.text ?? request.value ?? "", { timeout: 6000 });
+      const val = request.text ?? request.value ?? "";
+      await locator.fill(val, { timeout: 6000 });
+      if (centerPt) {
+        actionOverlay.lastClick = {
+          x: centerPt.x,
+          y: centerPt.y,
+          button: "left",
+          clickCount: 1,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+      }
+      actionOverlay.keyboard = {
+        kind: "fill",
+        label: isSensitiveTarget ? "Filled sensitive field" : `Filled ${val.length} chars`,
+        isSensitive: isSensitiveTarget,
+        timestamp: nowStr,
+      };
     } else if (request.action === "type") {
+      const val = request.text ?? request.value ?? "";
       await locator.click({ timeout: 4000 }).catch(() => undefined);
-      await locator.type(request.text ?? request.value ?? "", { delay: 15 });
+      await locator.type(val, { delay: 15 });
+      if (centerPt) {
+        actionOverlay.lastClick = {
+          x: centerPt.x,
+          y: centerPt.y,
+          button: "left",
+          clickCount: 1,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+      }
+      actionOverlay.keyboard = {
+        kind: "type",
+        label: isSensitiveTarget ? "Typed sensitive input" : `Typed ${val.length} chars`,
+        isSensitive: isSensitiveTarget,
+        timestamp: nowStr,
+      };
     } else if (request.action === "select") {
       await locator.selectOption(request.value ?? request.text ?? "", {
         timeout: 6000,
       });
-    } else if (request.action === "press") {
+      if (centerPt) {
+        actionOverlay.lastClick = {
+          x: centerPt.x,
+          y: centerPt.y,
+          button: "left",
+          clickCount: 1,
+          label: targetDesc,
+          timestamp: nowStr,
+        };
+      }
+    } else if (request.action === "press" || request.action === "keyboard_shortcut") {
+      const combo = formatKeyCombo(request.key, request.modifiers);
       await locator.click({ timeout: 4000 }).catch(() => undefined);
-      await tab!.page.keyboard.press(request.key || "Enter");
+      await tab!.page.keyboard.press(combo);
+      actionOverlay.keyboard = {
+        kind: request.action === "keyboard_shortcut" ? "shortcut" : "press",
+        label: combo,
+        isSensitive: isSensitiveTarget,
+        timestamp: nowStr,
+      };
     }
   };
 
@@ -1770,6 +2482,8 @@ export async function executeBrowserAction(input: {
     request,
     beforeObservation,
     afterObservation: afterCaptured.observation,
+    beforeScreenshot: beforeShotForDiff,
+    afterScreenshot: afterCaptured.screenshot,
     actionSucceeded,
     actionError:
       actionError ||
@@ -1798,6 +2512,19 @@ export async function executeBrowserAction(input: {
     error: !verification.verified ? verification.reason : undefined,
   });
 
+  actionOverlay.viewport = afterCaptured.observation.viewport;
+  actionOverlay.activeTabId = tab.tabId;
+  actionOverlay.activeInputElement =
+    afterCaptured.observation.dom.activeInputElement ?? null;
+  if (afterCaptured.observation.url !== beforeObservation.url) {
+    actionOverlay.navigation = {
+      url: afterCaptured.observation.url,
+      title: afterCaptured.observation.title,
+      transitionType: "page_load",
+      timestamp: new Date().toISOString(),
+    };
+  }
+
   return {
     ok: verification.verified,
     status: finalStatus,
@@ -1811,6 +2538,7 @@ export async function executeBrowserAction(input: {
     observation: afterCaptured.observation,
     verification,
     grounding,
+    overlay: actionOverlay,
     ...(unexpectedState.detected ? { unexpectedState } : {}),
     ...(recoveryAttempts ? { recoveryAttempts } : {}),
     ...(failureClassification ? { failureClassification } : {}),
