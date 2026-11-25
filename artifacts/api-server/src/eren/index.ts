@@ -34,7 +34,16 @@ export {
 } from "../lib/sandbox/os-jail";
 export * from "./browser";
 export * from "./workflows";
+export * from "./memory";
+export * from "./mcp";
+export * from "./capabilities";
+export * from "./intent";
 export { default as erenRouter } from "../routes/eren";
 export { default as cloudBrowserRouter } from "../routes/cloud-browser";
 export { default as visualFoundryRouter } from "../routes/visual-foundry";
+export { default as mcpStoreRouter } from "../routes/mcp-store";
+export {
+  setOfficialIntegrationFetchForTest,
+  upsertUserIntegration,
+} from "../mobile-autonomy/official-integrations";
 export * from "../visual-foundry";

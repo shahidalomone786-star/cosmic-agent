@@ -21,6 +21,7 @@ export const EREN_MAX_PREVIEW_SCREENSHOTS = 2;
 export const EREN_MAX_INLINE_IMAGES_IN_CONTEXT = 2;
 export { EREN_MAX_VISUAL_QA_ITERATIONS } from "./eren-visual-qa";
 import type { ModelRoutingCategory } from "./model-router";
+import type { MemoryAttributionSummary } from "./memory/types";
 import type { VisualQaRunRecord, VisualQaViewportWorkerCapture } from "./eren-visual-qa";
 export type { VisualQaRunRecord } from "./eren-visual-qa";
 export { EREN_MAX_FUNCTIONAL_QA_ITERATIONS } from "./eren-functional-qa";
@@ -82,6 +83,7 @@ export type ErenEventType =
   | "session_paused"
   | "session_resumed"
   | "context_compacted"
+  | "memory_retrieved"
   | "usage_recorded"
   | "undo_completed";
 
@@ -315,6 +317,7 @@ export interface ErenLoopConfig {
   preferredModelCategory?: ModelRoutingCategory;
   maxTotalTokensBudget?: number;
   autonomyTaskId?: string;
+  disableAutoMemory?: boolean;
   onModelDecision?: (decision: {
     selectedCategory: ModelRoutingCategory;
     selectedModelId: string;
@@ -459,4 +462,5 @@ export interface ErenSessionState {
   compactionCount?: number;
   savedContents?: GeminiContent[];
   priorTurnsSummary?: string;
+  memoryAttribution?: MemoryAttributionSummary;
 }

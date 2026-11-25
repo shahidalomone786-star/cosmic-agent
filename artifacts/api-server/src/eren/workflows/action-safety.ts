@@ -118,6 +118,10 @@ export function classifyActionRisk(input: {
     /\b(publish|send_email|send_dm|gmail_send|checkout|purchase|delete_data|security_settings)\b/.test(
       norm,
     ) ||
+    ((input.capabilityId?.startsWith("mcp.") || norm.startsWith("mcp")) &&
+      /\b(publish|send|delete|remove|drop|erase|destroy|purchase|checkout|transfer|grant|revoke|password)\b/.test(
+        serialized,
+      )) ||
     (norm === "browser_action" &&
       /\b(submit|publish|send|checkout|buy|pay|delete|remove|password)\b/.test(
         serialized,
@@ -131,7 +135,11 @@ export function classifyActionRisk(input: {
     cap?.riskLevel === "medium" ||
     /\b(edit_doc|update_file|modify_draft|schedule|append_sheet|organize_drive)\b/.test(
       norm,
-    )
+    ) ||
+    ((input.capabilityId?.startsWith("mcp.") || norm.startsWith("mcp")) &&
+      /\b(write|update|create|edit|modify|insert|upsert|append|post|put|patch)\b/.test(
+        serialized,
+      ))
   ) {
     return "medium";
   }

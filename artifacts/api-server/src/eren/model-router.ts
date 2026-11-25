@@ -10,6 +10,7 @@ import {
   mobileAutonomyModelDecisionsTable,
   type ModelRoutingCategory,
 } from "@workspace/db";
+import { acquireKeyLease, resolveKeySource } from "../keys/user-key-pool";
 import { defaultErenGeminiClient, isGemmaModel } from "./eren-gemini-client";
 import type {
   ErenModelClient,
@@ -22,8 +23,10 @@ export type { ModelRoutingCategory };
 
 export type ModelTaskType =
   | "routine_planning"
+  | "capability_selection"
   | "element_selection"
   | "status_classification"
+  | "intent_classification"
   | "tool_orchestration"
   | "simple_recovery"
   | "text_reasoning"
@@ -395,7 +398,8 @@ function inferRequestedCategory(req: ModelRoutingRequest): {
     req.taskType === "text_reasoning" ||
     req.taskType === "extraction" ||
     req.taskType === "summarization" ||
-    req.taskType === "structured_analysis"
+    req.taskType === "structured_analysis" ||
+    req.taskType === "intent_classification"
   ) {
     return {
       category: "gemma",
@@ -825,4 +829,98 @@ export function listAllSupportedModelCapabilities(): ModelCapabilitySpec[] {
     }
   }
   return byCat;
+}
+
+export interface ModelRuntimeReadinessReport {
+  available: boolean;
+  hasCredentials: boolean;
+  credentialSource: "user_vault" | "platform_env" | "none";
+  errorCode: "MISSING_MODEL_CREDENTIALS" | null;
+  message: string;
+  tiers: Record<
+    ModelRoutingCategory,
+    {
+      modelId: string;
+      apiModelId: string;
+      supportsVision: boolean;
+      ready: boolean;
+    }
+  >;
+}
+
+/**
+ * Runtime credential discovery for Eren / Phase 6B-6C models.
+ * Never exposes or logs raw API keys; returns honest MISSING_MODEL_CREDENTIALS
+ * when neither user vault nor platform Gemini credentials are usable.
+ */
+export async function checkModelRuntimeReadiness(
+  userId?: string,
+): Promise<ModelRuntimeReadinessReport> {
+  const registry = buildModelCapabilityRegistry();
+  let hasCredentials = false;
+  let credentialSource: "user_vault" | "platform_env" | "none" = "none";
+  let detailMessage =
+    "Gemini / Gemma API credentials are not configured in user vault or server environment.";
+
+  try {
+    const keySource = await resolveKeySource(userId?.trim() || undefined, "gemini");
+    const status = keySource.getStatus();
+    if (status.usableKeyCount > 0) {
+      hasCredentials = true;
+      credentialSource = keySource.isUserKeyPool ? "user_vault" : "platform_env";
+      detailMessage = `Model runtime ready (${status.usableKeyCount} usable Gemini key${
+        status.usableKeyCount === 1 ? "" : "s"
+      } via ${credentialSource}).`;
+    } else {
+      const probeLease = await acquireKeyLease(
+        keySource,
+        registry.flash_lite.apiModelId,
+      ).catch(() => undefined);
+      if (probeLease) {
+        hasCredentials = true;
+        credentialSource = keySource.isUserKeyPool ? "user_vault" : "platform_env";
+        detailMessage = `Model runtime ready via ${credentialSource}.`;
+      } else {
+        detailMessage =
+          "Gemini API keys are configured but currently unavailable or cooling down (MISSING_MODEL_CREDENTIALS).";
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Model credential check failed.";
+    detailMessage = `Model credentials unavailable: ${msg}`;
+  }
+
+  return {
+    available: hasCredentials,
+    hasCredentials,
+    credentialSource,
+    errorCode: hasCredentials ? null : "MISSING_MODEL_CREDENTIALS",
+    message: detailMessage,
+    tiers: {
+      gemma: {
+        modelId: registry.gemma.modelId,
+        apiModelId: registry.gemma.apiModelId,
+        supportsVision: registry.gemma.supportsVision,
+        ready: hasCredentials,
+      },
+      flash_lite: {
+        modelId: registry.flash_lite.modelId,
+        apiModelId: registry.flash_lite.apiModelId,
+        supportsVision: registry.flash_lite.supportsVision,
+        ready: hasCredentials,
+      },
+      vision: {
+        modelId: registry.vision.modelId,
+        apiModelId: registry.vision.apiModelId,
+        supportsVision: registry.vision.supportsVision,
+        ready: hasCredentials,
+      },
+      advanced: {
+        modelId: registry.advanced.modelId,
+        apiModelId: registry.advanced.apiModelId,
+        supportsVision: registry.advanced.supportsVision,
+        ready: hasCredentials,
+      },
+    },
+  };
 }

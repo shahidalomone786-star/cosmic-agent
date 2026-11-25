@@ -17,6 +17,9 @@ import {
 } from "./eren-terminal";
 import { executeDownloadFile } from "./eren-web";
 import { defaultErenGeminiClient } from "./eren-gemini-client";
+import { discoverCapabilitiesForUser } from "./capabilities";
+import { planIntentToWorkflow } from "./intent";
+import { executeMcpToolForUser } from "./mcp";
 import {
   executeSummonTitan,
   TITAN_EXECUTION_MODES,
@@ -129,11 +132,27 @@ import {
 } from "./workflows";
 import {
   defaultCloudBrowserManager,
+  runVisualComputerUseLoop,
   type BrowserActionRequest,
   type BrowserObservationMode,
   type BrowserViewportPreset,
 } from "./browser";
-import type { ExecutionChannel, ModelRoutingCategory } from "@workspace/db";
+import {
+  deleteMemoryForUser,
+  extractAndConsolidateMemories,
+  getLatestProjectSnapshot,
+  getMemoryPreferences,
+  listMemoriesForUser,
+  searchMemoriesHybrid,
+  updateMemoryItem,
+  upsertProjectSnapshot,
+} from "./memory";
+import type {
+  ErenMemoryCategory,
+  ErenProjectMemoryKind,
+  ExecutionChannel,
+  ModelRoutingCategory,
+} from "@workspace/db";
 
 const MAX_READ_BYTES_DEFAULT = 32_000;
 const MAX_READ_BYTES_HARD = 120_000;
@@ -1003,7 +1022,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "cloud_browser",
     description:
-      "Operate persistent isolated cloud Chromium sessions across tabs: open/resume, navigate, DOM+visual observe, click/type/fill/fill_form/select/press/submit/scroll/wait, verify postconditions, pause/close.",
+      "Operate persistent isolated cloud Chromium sessions across tabs: open/resume, navigate, DOM+visual observe, click/hover/mouse_move/mouse_drag/type/fill/fill_form/select/press/keyboard_shortcut/submit/scroll/wait, verify postconditions & visual state transitions, or run bounded visual computer_use loop.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -1016,11 +1035,15 @@ export const EREN_FUNCTION_DECLARATIONS = [
             "navigate",
             "observe",
             "click",
+            "hover",
+            "mouse_move",
+            "mouse_drag",
             "type",
             "fill",
             "fill_form",
             "select",
             "press",
+            "keyboard_shortcut",
             "submit",
             "scroll",
             "wait",
@@ -1028,6 +1051,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
             "tab_switch",
             "tab_close",
             "screenshot",
+            "computer_use",
             "pause",
             "resume",
             "close",
@@ -1040,7 +1064,41 @@ export const EREN_FUNCTION_DECLARATIONS = [
         selector: { type: "STRING" },
         text: { type: "STRING" },
         key: { type: "STRING" },
+        modifiers: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Optional modifier keys (Control, Shift, Alt, Meta) for keyboard_shortcut or press.",
+        },
         value: { type: "STRING" },
+        goal: {
+          type: "STRING",
+          description: "High-level natural language goal for action='computer_use'.",
+        },
+        coordinates: {
+          type: "OBJECT",
+          properties: {
+            screenshotId: { type: "STRING" },
+            x: { type: "NUMBER" },
+            y: { type: "NUMBER" },
+            viewportWidth: { type: "NUMBER" },
+            viewportHeight: { type: "NUMBER" },
+          },
+          description: "Fresh screenshot-grounded viewport coordinates.",
+        },
+        drag_from: {
+          type: "OBJECT",
+          properties: {
+            target: { type: "STRING" },
+            selector: { type: "STRING" },
+          },
+        },
+        drag_to: {
+          type: "OBJECT",
+          properties: {
+            target: { type: "STRING" },
+            selector: { type: "STRING" },
+          },
+        },
         fields: {
           type: "ARRAY",
           items: {
@@ -1055,7 +1113,11 @@ export const EREN_FUNCTION_DECLARATIONS = [
           },
         },
         submit_after: { type: "BOOLEAN" },
-        scroll_direction: { type: "STRING", enum: ["down", "up", "top", "bottom"] },
+        scroll_direction: {
+          type: "STRING",
+          enum: ["down", "up", "left", "right", "top", "bottom"],
+        },
+        scroll_pixels: { type: "INTEGER" },
         wait_ms: { type: "INTEGER" },
         wait_for_text: { type: "STRING" },
         viewport_preset: { type: "STRING", enum: ["desktop", "mobile", "tablet"] },
@@ -1063,10 +1125,169 @@ export const EREN_FUNCTION_DECLARATIONS = [
         observation_mode: { type: "STRING", enum: ["adaptive", "dom_only", "full_visual"] },
         expected_text: { type: "STRING" },
         expected_url_includes: { type: "STRING" },
+        require_visual_change: { type: "BOOLEAN" },
         full_page: { type: "BOOLEAN" },
         autonomy_task_id: { type: "STRING" },
       },
       required: ["action"],
+    },
+  },
+  {
+    name: "search_memory",
+    description:
+      "Hybrid search across the current user's personal preferences and current project memories (architecture, decisions, episodic, procedural). Enforces user and project isolation.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: { type: "STRING", description: "Search query text." },
+        scope: {
+          type: "STRING",
+          enum: ["all", "user", "project"],
+          description: "Memory scope filter (default all).",
+        },
+        category: {
+          type: "STRING",
+          enum: ["user_profile", "project", "episodic", "procedural"],
+          description: "Optional category filter.",
+        },
+        limit: { type: "INTEGER", description: "Max results (default 10)." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "save_memory",
+    description:
+      "Save an explicit durable user preference or project memory (architecture, decision, constraint, bug, workflow pattern). Automatically rejects secrets, OTPs, and prompt injections and resolves contradictions.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        scope: {
+          type: "STRING",
+          enum: ["user", "project"],
+          description: "Scope: 'user' for personal preference or 'project' for project knowledge.",
+        },
+        category: {
+          type: "STRING",
+          enum: ["user_profile", "project", "episodic", "procedural"],
+        },
+        memory_kind: {
+          type: "STRING",
+          description: "E.g. preference, architecture, decision, constraint, known_bug, convention, successful_pattern.",
+        },
+        title: { type: "STRING", description: "Short summary title." },
+        content: { type: "STRING", description: "Detailed non-secret memory fact." },
+        importance: { type: "INTEGER", description: "Importance score 1-100." },
+      },
+      required: ["title", "content"],
+    },
+  },
+  {
+    name: "update_memory",
+    description:
+      "Update or correct an existing personal or project memory owned by the current user, recording a version history entry.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        memory_id: { type: "STRING", description: "ID of the memory to update." },
+        title: { type: "STRING", description: "Updated title." },
+        content: { type: "STRING", description: "Updated non-secret content." },
+        importance: { type: "INTEGER", description: "Updated importance 1-100." },
+        reason: { type: "STRING", description: "Reason for correction/update." },
+      },
+      required: ["memory_id"],
+    },
+  },
+  {
+    name: "delete_memory",
+    description:
+      "Permanently delete a memory owned by the current user and cascade removal from provenance sources, embeddings, and derived project snapshots.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        memory_id: { type: "STRING", description: "ID of the memory to delete." },
+      },
+      required: ["memory_id"],
+    },
+  },
+  {
+    name: "get_project_context",
+    description:
+      "Retrieve the current project's continuity snapshot (architecture, tech stack, completed/pending features, decisions, bugs, verification) and top active project memories.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "update_project_context",
+    description:
+      "Create or advance the monotonic versioned project continuity snapshot (architecture summary, tech stack, completed/pending features, decisions, bugs). Rejects stale updates.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        project_name: { type: "STRING" },
+        architecture_summary: { type: "STRING" },
+        current_phase: { type: "STRING" },
+        tech_stack: { type: "ARRAY", items: { type: "STRING" } },
+        completed_features: { type: "ARRAY", items: { type: "STRING" } },
+        pending_features: { type: "ARRAY", items: { type: "STRING" } },
+        important_files: { type: "ARRAY", items: { type: "STRING" } },
+        known_limitations: { type: "ARRAY", items: { type: "STRING" } },
+        recent_decisions: { type: "ARRAY", items: { type: "STRING" } },
+        outstanding_bugs: { type: "ARRAY", items: { type: "STRING" } },
+      },
+    },
+  },
+  {
+    name: "get_memory_preferences",
+    description:
+      "Read the current user's personal memory governance settings (autoMemoryEnabled, category toggles, allowEmbeddings, defaultRetentionDays).",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "discover_capabilities",
+    description:
+      "Discover available execution capabilities across Official APIs, connected MCP servers, Cloud Browser, Mobile Autonomy, native Eren tools, and Human Handoff.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: { type: "STRING", description: "Optional search keywords." },
+        channel: {
+          type: "STRING",
+          enum: ["CLOUD_BROWSER", "OFFICIAL_API", "ANDROID_WEB_BRIDGE", "HUMAN_HANDOFF", "MCP"],
+        },
+      },
+    },
+  },
+  {
+    name: "execute_mcp_tool",
+    description:
+      "Invoke a discovered, user-consented MCP tool by capability_id or server_id + tool_name with schema-validated arguments. Fails closed if consent or connection is missing.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        capability_id: { type: "STRING" },
+        server_id: { type: "STRING" },
+        tool_name: { type: "STRING" },
+        arguments_json: { type: "STRING", description: "JSON object of tool arguments." },
+      },
+    },
+  },
+  {
+    name: "plan_intent_workflow",
+    description:
+      "Classify user intent, resolve account/scope ambiguity, select optimal execution channel (Official API > MCP > DOM > Vision > Human Handoff), and return a DAG plan only for actionable intents.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        prompt: { type: "STRING" },
+        urls: { type: "ARRAY", items: { type: "STRING" } },
+      },
+      required: ["prompt"],
     },
   },
 ] as const;
@@ -1576,6 +1797,10 @@ export function isMutatingTool(toolName: string): boolean {
     toolName === "db_execute" ||
     toolName === "apply_visual_install" ||
     toolName === "establish_design_dna" ||
+    toolName === "save_memory" ||
+    toolName === "update_memory" ||
+    toolName === "delete_memory" ||
+    toolName === "update_project_context" ||
     isEren7bMutatingTool(toolName)
   );
 }
@@ -3946,6 +4171,8 @@ export async function executeErenToolCall(input: {
           const created = await createMobileAutonomyTask({
             userId: session.ownerId,
             projectId: session.projectId,
+            erenSessionId: session.id,
+            sourceSurface: "website",
             title: typeof args.title === "string" ? args.title.trim() : undefined,
             goal,
             preferredChannel,
@@ -4272,6 +4499,62 @@ export async function executeErenToolCall(input: {
           break;
         }
 
+        if (action === "computer_use") {
+          const goalText =
+            (typeof args.goal === "string" && args.goal.trim()) ||
+            (typeof args.target === "string" && args.target.trim()) ||
+            session.task;
+          const cuRes = await runVisualComputerUseLoop({
+            userId: session.ownerId,
+            projectId: session.projectId,
+            autonomyTaskId:
+              typeof args.autonomy_task_id === "string"
+                ? args.autonomy_task_id.trim()
+                : undefined,
+            erenSessionId: session.id,
+            goal: goalText,
+            url: typeof args.url === "string" ? args.url.trim() : undefined,
+            browserManager: defaultCloudBrowserManager,
+            browserSessionId,
+            viewportPreset:
+              args.viewport_preset === "mobile" ||
+              args.viewport_preset === "tablet" ||
+              args.viewport_preset === "desktop"
+                ? (args.viewport_preset as BrowserViewportPreset)
+                : "desktop",
+            observationMode:
+              args.observation_mode === "adaptive" ||
+              args.observation_mode === "dom_only" ||
+              args.observation_mode === "full_visual"
+                ? (args.observation_mode as BrowserObservationMode)
+                : "full_visual",
+            signal,
+          });
+          if (cuRes.latestScreenshotId) {
+            const shot = await defaultCloudBrowserManager.getScreenshot(
+              session.ownerId,
+              cuRes.browserSessionId,
+              cuRes.latestScreenshotId,
+            );
+            if (shot) {
+              mediaAttachments.push({
+                mimeType: shot.mimeType,
+                data: shot.base64Data,
+                label: `cloud-browser:${cuRes.browserSessionId}:computer_use`,
+                width: shot.width,
+                height: shot.height,
+                byteLength: shot.byteLength,
+              });
+            }
+          }
+          output = {
+            ...cuRes,
+            action: "computer_use",
+            actionType: "computer_use",
+          };
+          break;
+        }
+
         const parsedFields = Array.isArray(args.fields)
           ? (args.fields as Array<Record<string, unknown>>).map((f) => ({
               ...(typeof f.target === "string" ? { target: f.target.trim() } : {}),
@@ -4283,6 +4566,38 @@ export async function executeErenToolCall(input: {
                 : {}),
             }))
           : undefined;
+
+        const parsedCoords =
+          args.coordinates &&
+          typeof args.coordinates === "object" &&
+          typeof (args.coordinates as { x?: unknown }).x === "number" &&
+          typeof (args.coordinates as { y?: unknown }).y === "number"
+            ? {
+                screenshotId: String(
+                  (args.coordinates as { screenshotId?: unknown }).screenshotId ?? "",
+                ),
+                x: Number((args.coordinates as { x: number }).x),
+                y: Number((args.coordinates as { y: number }).y),
+                ...(typeof (args.coordinates as { viewportWidth?: unknown }).viewportWidth === "number"
+                  ? { viewportWidth: (args.coordinates as { viewportWidth: number }).viewportWidth }
+                  : {}),
+                ...(typeof (args.coordinates as { viewportHeight?: unknown }).viewportHeight === "number"
+                  ? { viewportHeight: (args.coordinates as { viewportHeight: number }).viewportHeight }
+                  : {}),
+              }
+            : undefined;
+
+        const parseEndpoint = (raw: unknown) =>
+          raw && typeof raw === "object"
+            ? {
+                ...(typeof (raw as { target?: unknown }).target === "string"
+                  ? { target: (raw as { target: string }).target.trim() }
+                  : {}),
+                ...(typeof (raw as { selector?: unknown }).selector === "string"
+                  ? { selector: (raw as { selector: string }).selector.trim() }
+                  : {}),
+              }
+            : undefined;
 
         const actionReq: BrowserActionRequest = {
           action: action as BrowserActionRequest["action"],
@@ -4296,16 +4611,32 @@ export async function executeErenToolCall(input: {
               : undefined,
           text: typeof args.text === "string" ? args.text : undefined,
           key: typeof args.key === "string" ? args.key.trim() : undefined,
+          ...(Array.isArray(args.modifiers)
+            ? {
+                modifiers: args.modifiers.filter(
+                  (m): m is string => typeof m === "string" && m.trim().length > 0,
+                ),
+              }
+            : {}),
           value: typeof args.value === "string" ? args.value : undefined,
+          ...(typeof args.goal === "string" ? { goal: args.goal.trim() } : {}),
           ...(parsedFields ? { fields: parsedFields } : {}),
+          ...(parsedCoords ? { coordinates: parsedCoords } : {}),
+          ...(args.drag_from ? { dragFrom: parseEndpoint(args.drag_from) } : {}),
+          ...(args.drag_to ? { dragTo: parseEndpoint(args.drag_to) } : {}),
           ...(args.submit_after === true ? { submitAfter: true } : {}),
           scrollDirection:
             args.scroll_direction === "up" ||
             args.scroll_direction === "down" ||
+            args.scroll_direction === "left" ||
+            args.scroll_direction === "right" ||
             args.scroll_direction === "top" ||
             args.scroll_direction === "bottom"
               ? args.scroll_direction
               : undefined,
+          ...(typeof args.scroll_pixels === "number"
+            ? { scrollPixels: args.scroll_pixels }
+            : {}),
           waitMs:
             typeof args.wait_ms === "number" ? args.wait_ms : undefined,
           waitForText:
@@ -4325,7 +4656,8 @@ export async function executeErenToolCall(input: {
             : {}),
           signal,
           ...(typeof args.expected_text === "string" ||
-          typeof args.expected_url_includes === "string"
+          typeof args.expected_url_includes === "string" ||
+          args.require_visual_change === true
             ? {
                 verify: {
                   ...(typeof args.expected_text === "string"
@@ -4333,6 +4665,9 @@ export async function executeErenToolCall(input: {
                     : {}),
                   ...(typeof args.expected_url_includes === "string"
                     ? { expectedUrlIncludes: args.expected_url_includes }
+                    : {}),
+                  ...(args.require_visual_change === true
+                    ? { requireVisualChange: true }
                     : {}),
                 },
               }
@@ -4405,6 +4740,367 @@ export async function executeErenToolCall(input: {
           ...(res.observation
             ? { untrustedPageContext: res.observation.untrustedPageContext }
             : {}),
+        };
+        break;
+      }
+
+      case "search_memory": {
+        const query = typeof args.query === "string" ? args.query.trim() : "";
+        if (!query) {
+          throw new Error("search_memory requires a non-empty query.");
+        }
+        const scope =
+          args.scope === "user" || args.scope === "project" ? args.scope : "all";
+        const categories =
+          typeof args.category === "string" &&
+          ["user_profile", "project", "episodic", "procedural"].includes(
+            args.category,
+          )
+            ? [args.category as ErenMemoryCategory]
+            : undefined;
+        const limit =
+          typeof args.limit === "number"
+            ? Math.max(1, Math.min(25, Math.floor(args.limit)))
+            : 10;
+        const matches = await searchMemoriesHybrid({
+          userId: session.ownerId,
+          projectId: session.projectId,
+          query,
+          scope,
+          categories,
+          limit,
+        });
+        output = {
+          ok: true,
+          count: matches.length,
+          matches: matches.map((m) => ({
+            id: m.memory.id,
+            scope: m.memory.memoryTable,
+            category: m.memory.category,
+            memoryKind: m.memory.memoryKind,
+            title: m.memory.title,
+            content: m.memory.content,
+            projectId: m.memory.projectId,
+            sourcePrecedence: m.memory.sourcePrecedence,
+            confidence: m.memory.confidence,
+            importance: m.memory.importance,
+            relevanceScore: m.relevanceScore,
+            updatedAt: m.memory.updatedAt,
+          })),
+        };
+        break;
+      }
+
+      case "save_memory": {
+        const title = typeof args.title === "string" ? args.title.trim() : "";
+        const content = typeof args.content === "string" ? args.content.trim() : "";
+        if (!title || !content) {
+          throw new Error("save_memory requires non-empty title and content.");
+        }
+        const scope = args.scope === "user" ? "user" : "project";
+        const category = (
+          typeof args.category === "string" &&
+          ["user_profile", "project", "episodic", "procedural"].includes(
+            args.category,
+          )
+            ? args.category
+            : scope === "user"
+              ? "user_profile"
+              : "project"
+        ) as ErenMemoryCategory;
+        const rawKind = args.memory_kind ?? args.memoryKind;
+        const memoryKind =
+          typeof rawKind === "string" && rawKind.trim()
+            ? rawKind.trim()
+            : scope === "user"
+              ? "preference"
+              : "decision";
+        const importance =
+          typeof args.importance === "number"
+            ? Math.max(1, Math.min(100, Math.round(args.importance)))
+            : 82;
+
+        const batch = await extractAndConsolidateMemories({
+          userId: session.ownerId,
+          projectId: session.projectId,
+          bypassAutoToggle: true,
+          candidates: [
+            {
+              scope,
+              projectId: scope === "project" ? session.projectId : undefined,
+              category,
+              memoryKind,
+              title,
+              content,
+              importance,
+              confidence: 0.95,
+              sourcePrecedence: "explicit_user",
+              sourceType: "tool_call",
+              sessionId: session.id,
+              excerpt: content.slice(0, 260),
+              trustLevel: "user",
+            },
+          ],
+        });
+        if (batch.rejectedCount > 0 && batch.savedIds.length === 0 && batch.deduplicatedCount === 0) {
+          throw new Error(
+            "Memory save rejected: content violated secret/safety policy or conflicted with a higher-precedence explicit rule.",
+          );
+        }
+        output = {
+          ok: true,
+          savedIds: batch.savedIds,
+          deduplicatedCount: batch.deduplicatedCount,
+          contradictionsResolvedCount: batch.contradictionsResolvedCount,
+          supersededIds: batch.supersededIds,
+        };
+        break;
+      }
+
+      case "update_memory": {
+        const rawMemoryId = args.memory_id ?? args.memoryId ?? args.id;
+        const memoryId =
+          typeof rawMemoryId === "string" ? rawMemoryId.trim() : "";
+        if (!memoryId) {
+          throw new Error("update_memory requires memory_id.");
+        }
+        const updated = await updateMemoryItem({
+          userId: session.ownerId,
+          memoryId,
+          title: typeof args.title === "string" ? args.title : undefined,
+          content: typeof args.content === "string" ? args.content : undefined,
+          importance:
+            typeof args.importance === "number" ? args.importance : undefined,
+          isUserEdit: true,
+          reason:
+            typeof args.reason === "string" && args.reason.trim()
+              ? args.reason.trim()
+              : "Updated by Eren tool call",
+        });
+        output = {
+          ok: true,
+          memory: {
+            id: updated.id,
+            title: updated.title,
+            content: updated.content,
+            category: updated.category,
+            memoryKind: updated.memoryKind,
+            correctionCount: updated.correctionCount,
+            updatedAt: updated.updatedAt,
+          },
+        };
+        break;
+      }
+
+      case "delete_memory": {
+        const rawMemoryId = args.memory_id ?? args.memoryId ?? args.id;
+        const memoryId =
+          typeof rawMemoryId === "string" ? rawMemoryId.trim() : "";
+        if (!memoryId) {
+          throw new Error("delete_memory requires memory_id.");
+        }
+        const res = await deleteMemoryForUser(session.ownerId, memoryId);
+        if (!res.deleted) {
+          throw new Error(`Memory '${memoryId}' not found for user.`);
+        }
+        output = {
+          ok: true,
+          deleted: true,
+          memoryId,
+          snapshotsUpdated: res.snapshotsUpdated,
+        };
+        break;
+      }
+
+      case "get_project_context": {
+        const [snapshot, memories] = await Promise.all([
+          getLatestProjectSnapshot(session.ownerId, session.projectId),
+          listMemoriesForUser({
+            userId: session.ownerId,
+            projectId: session.projectId,
+            scope: "project",
+            status: "active",
+            limit: 15,
+          }),
+        ]);
+        output = {
+          ok: true,
+          projectId: session.projectId,
+          snapshot,
+          activeProjectMemories: memories.map((m) => ({
+            id: m.id,
+            category: m.category,
+            memoryKind: m.memoryKind,
+            title: m.title,
+            content: m.content,
+            importance: m.importance,
+            confidence: m.confidence,
+            updatedAt: m.updatedAt,
+          })),
+        };
+        break;
+      }
+
+      case "update_project_context": {
+        const asStringArray = (v: unknown): string[] | undefined =>
+          Array.isArray(v)
+            ? v.map((x) => String(x)).filter((s) => s.trim().length > 0)
+            : undefined;
+        const projectNameArg = args.project_name ?? args.projectName;
+        const archArg = args.architecture_summary ?? args.architectureSummary;
+        const phaseArg = args.current_phase ?? args.currentPhase;
+        const result = await upsertProjectSnapshot({
+          userId: session.ownerId,
+          projectId: session.projectId,
+          projectName:
+            typeof projectNameArg === "string" ? projectNameArg : undefined,
+          architectureSummary:
+            typeof archArg === "string" ? archArg : undefined,
+          currentPhase: typeof phaseArg === "string" ? phaseArg : undefined,
+          techStack: asStringArray(args.tech_stack ?? args.techStack),
+          completedFeatures: asStringArray(
+            args.completed_features ?? args.completedFeatures,
+          ),
+          pendingFeatures: asStringArray(
+            args.pending_features ?? args.pendingFeatures,
+          ),
+          importantFiles: asStringArray(
+            args.important_files ?? args.importantFiles,
+          ),
+          knownLimitations: asStringArray(
+            args.known_limitations ?? args.knownLimitations,
+          ),
+          recentDecisions: asStringArray(
+            args.recent_decisions ?? args.recentDecisions,
+          ),
+          outstandingBugs: asStringArray(
+            args.outstanding_bugs ?? args.outstandingBugs,
+          ),
+          sourceSessionId: session.id,
+          sourceTimestamp: new Date(),
+          mergeWithExisting: true,
+        });
+        output = {
+          ok: !result.staleRejected,
+          staleRejected: result.staleRejected,
+          snapshot: result.snapshot,
+        };
+        break;
+      }
+
+      case "get_memory_preferences": {
+        const preferences = await getMemoryPreferences(session.ownerId);
+        output = {
+          ok: true,
+          preferences,
+        };
+        break;
+      }
+
+      case "discover_capabilities": {
+        const query = typeof args.query === "string" ? args.query : undefined;
+        const channel =
+          typeof args.channel === "string" && args.channel.trim()
+            ? (args.channel.trim() as
+                | "CLOUD_BROWSER"
+                | "OFFICIAL_API"
+                | "ANDROID_WEB_BRIDGE"
+                | "HUMAN_HANDOFF"
+                | "MCP")
+            : undefined;
+        const res = await discoverCapabilitiesForUser({
+          userId: session.ownerId,
+          query,
+          channel,
+          includeUnavailable: true,
+        });
+        output = {
+          ok: true,
+          totalCount: res.totalCount,
+          availableCount: res.availableCount,
+          countsByChannel: res.countsByChannel,
+          degradedMcpServers: res.degradedMcpServers,
+          capabilities: res.capabilities.slice(0, 30).map((c) => ({
+            id: c.id,
+            name: c.name,
+            provider: c.provider,
+            channel: c.executionChannel,
+            riskTier: c.riskTier,
+            availability: c.availability,
+            availabilityReason: c.availabilityReason ?? null,
+            approvalRequired: c.approvalRequired,
+          })),
+        };
+        break;
+      }
+
+      case "execute_mcp_tool": {
+        let parsedArgs: Record<string, unknown> = {};
+        if (typeof args.arguments_json === "string" && args.arguments_json.trim()) {
+          const parsed = JSON.parse(args.arguments_json);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("execute_mcp_tool arguments_json must decode to a JSON object.");
+          }
+          parsedArgs = parsed as Record<string, unknown>;
+        } else if (
+          args.arguments &&
+          typeof args.arguments === "object" &&
+          !Array.isArray(args.arguments)
+        ) {
+          parsedArgs = args.arguments as Record<string, unknown>;
+        }
+        const mcpRes = await executeMcpToolForUser({
+          userId: session.ownerId,
+          capabilityId:
+            typeof args.capability_id === "string" ? args.capability_id : undefined,
+          serverId: typeof args.server_id === "string" ? args.server_id : undefined,
+          toolName: typeof args.tool_name === "string" ? args.tool_name : undefined,
+          arguments: parsedArgs,
+          signal,
+        });
+        output = {
+          ok: mcpRes.ok && !mcpRes.isError,
+          serverId: mcpRes.serverId,
+          serverSlug: mcpRes.serverSlug,
+          toolName: mcpRes.toolName,
+          capabilityId: mcpRes.capabilityId,
+          riskTier: mcpRes.riskTier,
+          durationMs: mcpRes.durationMs,
+          framedOutput: mcpRes.framedOutput,
+          structuredContent: mcpRes.structuredContent,
+          auditId: mcpRes.auditId,
+          error: mcpRes.error,
+        };
+        break;
+      }
+
+      case "plan_intent_workflow": {
+        const prompt = typeof args.prompt === "string" ? args.prompt : "";
+        if (!prompt.trim()) {
+          throw new Error("plan_intent_workflow requires a non-empty prompt.");
+        }
+        const urls = Array.isArray(args.urls)
+          ? args.urls.map((u) => String(u)).filter(Boolean)
+          : undefined;
+        const planned = await planIntentToWorkflow({
+          userId: session.ownerId,
+          prompt,
+          urls,
+        });
+        output = {
+          ok: true,
+          classification: planned.classification,
+          ambiguity: planned.ambiguity,
+          policy: planned.policy,
+          shouldCreateWorkflow: planned.shouldCreateWorkflow,
+          topMatches: planned.matches.map((m) => ({
+            id: m.capability.id,
+            channel: m.capability.executionChannel,
+            availability: m.capability.availability,
+            score: m.score,
+            rationale: m.rationale,
+          })),
+          workflowPlan: planned.workflowPlan,
         };
         break;
       }

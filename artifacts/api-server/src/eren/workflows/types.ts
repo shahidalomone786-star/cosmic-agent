@@ -33,6 +33,7 @@ export type WorkflowStepKind =
   | "workspace_write"
   | "form_fill"
   | "form_submit"
+  | "mcp_call"
   | "verify_outcome";
 
 export type WorkflowStepStatus =
@@ -84,6 +85,8 @@ export interface WorkflowPlan {
   steps: WorkflowStepSpec[];
   dagValid: boolean;
   topologicalOrder: string[];
+  adaptiveGuidance?: string[];
+  memoryContextSummary?: string;
   createdAt: string;
 }
 

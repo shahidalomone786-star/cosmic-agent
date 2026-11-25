@@ -23,6 +23,10 @@ import {
   type CloudBrowserPolicyOptions,
   type CloudBrowserSessionManager,
 } from "../browser";
+import {
+  executeMcpToolForUser,
+  type McpTransportPolicyOptions,
+} from "../mcp";
 import { recordModelRoutingDecision, selectModelForTask } from "../model-router";
 import {
   createParameterBoundApproval,
@@ -53,6 +57,12 @@ import type {
   WorkflowStepStatus,
   WorkflowStepVerificationResult,
 } from "./types";
+import {
+  assembleErenMemoryContext,
+  buildAdaptivePlanningGuidance,
+  extractMemoriesAfterWorkflow,
+  updateProjectSnapshotFromExecution,
+} from "../memory";
 
 function parsePlan(raw: Record<string, unknown>, fallbackObjective: string): WorkflowPlan {
   if (raw && typeof raw.workflowId === "string" && Array.isArray(raw.steps)) {
@@ -314,6 +324,8 @@ export async function createAutonomousWorkflow(input: {
 }): Promise<{
   workflow: WorkflowStateSnapshot;
   taskId: string;
+  plan: WorkflowStateSnapshot["executionPlan"];
+  steps: WorkflowStateSnapshot["steps"];
 }> {
   const projectId = input.projectId?.trim() || "default";
   const workflowId = `wf-${crypto.randomUUID().slice(0, 12)}`;
@@ -325,6 +337,11 @@ export async function createAutonomousWorkflow(input: {
   const now = new Date();
   const deadlineAt = new Date(now.getTime() + maxRuntimeMs);
 
+  const [adaptiveGuidance, memoryBundle] = await Promise.all([
+    buildAdaptivePlanningGuidance({ userId: input.userId, projectId, maxHints: 6 }).catch(() => []),
+    assembleErenMemoryContext({ userId: input.userId, projectId, query: input.objective, recordUsage: false }).catch(() => null),
+  ]);
+
   const plan = buildWorkflowPlan({
     workflowId,
     objective: input.objective,
@@ -335,6 +352,8 @@ export async function createAutonomousWorkflow(input: {
     sendRequested: input.sendRequested,
     customSteps: input.customSteps,
     payload: input.payload,
+    adaptiveGuidance,
+    memoryContextSummary: memoryBundle?.attribution.summaryLabel,
   });
 
   const budgets: MobileAutonomyResourceBudgets = {
@@ -491,7 +510,12 @@ export async function createAutonomousWorkflow(input: {
   });
 
   const workflow = (await getWorkflowSnapshotForUser(input.userId, workflowId))!;
-  return { workflow, taskId };
+  return {
+    workflow,
+    taskId,
+    plan: workflow.executionPlan,
+    steps: workflow.steps,
+  };
 }
 
 export async function advanceWorkflowExecution(input: {
@@ -499,6 +523,7 @@ export async function advanceWorkflowExecution(input: {
   workflowId: string;
   browserPolicyOptions?: CloudBrowserPolicyOptions;
   browserManager?: CloudBrowserSessionManager;
+  mcpPolicyOptions?: McpTransportPolicyOptions;
   maxStepsThisRun?: number;
   simulateStepFailureOnce?: Record<string, string>;
 }): Promise<WorkflowStateSnapshot> {
@@ -815,8 +840,11 @@ export async function advanceWorkflowExecution(input: {
     );
     const stepIsIdempotent =
       planStep?.isIdempotent ??
-      !["publish_content", "send_message", "form_submit", "workspace_write"].includes(
-        step.stepKind,
+      !(
+        step.riskTier === "high" ||
+        ["publish_content", "send_message", "form_submit", "workspace_write"].includes(
+          step.stepKind,
+        )
       );
 
     // Record step entry in durable journal BEFORE execution
@@ -1161,6 +1189,55 @@ export async function advanceWorkflowExecution(input: {
           verification: formRes.verification,
           summary: formRes.verification.reason,
         };
+      } else if (step.stepKind === "mcp_call") {
+        const mcpServerId =
+          typeof params.serverId === "string" && params.serverId.trim()
+            ? params.serverId.trim()
+            : undefined;
+        const mcpToolName =
+          typeof params.toolName === "string" && params.toolName.trim()
+            ? params.toolName.trim()
+            : step.actionName;
+        const mcpArgs =
+          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : Object.fromEntries(
+                Object.entries(params).filter(
+                  ([k]) =>
+                    k !== "serverId" &&
+                    k !== "toolName" &&
+                    k !== "capabilityId" &&
+                    k !== "arguments",
+                ),
+              );
+        const mcpRes = await executeMcpToolForUser({
+          userId: input.userId,
+          serverId: mcpServerId,
+          capabilityId: step.capabilityId || undefined,
+          toolName: mcpToolName,
+          arguments: mcpArgs,
+          policy: input.mcpPolicyOptions,
+        });
+        if (!mcpRes.ok || mcpRes.isError) {
+          throw new Error(mcpRes.error || mcpRes.rawText || "MCP tool execution failed.");
+        }
+        stepOk = true;
+        stepVerificationClass = "REAL";
+        externalResourceId = mcpRes.auditId;
+        visibleTextAfter = mcpRes.framedOutput;
+        factsExtractedCount = mcpRes.contentItems.length || (mcpRes.rawText ? 1 : 0);
+        evidencePayload = {
+          mcpServerId: mcpRes.serverId,
+          mcpServerSlug: mcpRes.serverSlug,
+          mcpToolName: mcpRes.toolName,
+          capabilityId: mcpRes.capabilityId,
+          schemaHash: mcpRes.schemaHash,
+          auditId: mcpRes.auditId,
+          externalResourceId: mcpRes.auditId,
+          framedOutput: mcpRes.framedOutput,
+          structuredContent: mcpRes.structuredContent,
+          summary: `Executed MCP tool '${mcpRes.serverSlug}.${mcpRes.toolName}' (${mcpRes.durationMs}ms).`,
+        };
       } else {
         // verify_outcome or generic step
         stepOk = true;
@@ -1446,6 +1523,43 @@ export async function advanceWorkflowExecution(input: {
       .where(eq(mobileAutonomyTasksTable.id, wf.taskId));
   }
 
+  if (finalStatus === "COMPLETED") {
+    const wfProjectId = wf.projectId || "default";
+    await Promise.race([
+      Promise.allSettled([
+        extractMemoriesAfterWorkflow({
+          userId: input.userId,
+          projectId: wfProjectId,
+          workflowId: wf.id,
+          objective: wf.objective,
+          summary: report.summary,
+          completedSteps: finalSteps
+            .filter((s) => s.status === "completed")
+            .map((s) => s.title),
+        }),
+        updateProjectSnapshotFromExecution({
+          userId: input.userId,
+          projectId: wfProjectId,
+          summary: report.summary,
+          completedStepTitles: finalSteps
+            .filter((s) => s.status === "completed")
+            .map((s) => s.title),
+          pendingStepTitles: finalSteps
+            .filter((s) => s.status === "pending" || s.status === "waiting_approval")
+            .map((s) => s.title),
+          failedStepTitles: finalSteps
+            .filter((s) => s.status === "failed")
+            .map((s) => s.title),
+          verificationStatus: report.verifiedCompleted ? "REAL" : "NOT_VERIFIED",
+          verificationSummary: report.summary.slice(0, 220),
+          sourceWorkflowId: wf.id,
+          sourceTimestamp: new Date(),
+        }),
+      ]),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]).catch(() => {});
+  }
+
   return (await getWorkflowSnapshotForUser(input.userId, wf.id))!;
 }
 
@@ -1490,6 +1604,7 @@ export async function resumeWorkflowExecution(input: {
   workflowId: string;
   browserPolicyOptions?: CloudBrowserPolicyOptions;
   browserManager?: CloudBrowserSessionManager;
+  mcpPolicyOptions?: McpTransportPolicyOptions;
 }): Promise<WorkflowStateSnapshot> {
   const [wf] = await db
     .select()
@@ -1523,6 +1638,7 @@ export async function resumeWorkflowExecution(input: {
     workflowId: wf.id,
     browserPolicyOptions: input.browserPolicyOptions,
     browserManager: input.browserManager,
+    mcpPolicyOptions: input.mcpPolicyOptions,
   });
 }
 
@@ -1559,6 +1675,7 @@ export async function recoverWorkflowAfterCrash(input: {
   workflowId: string;
   browserPolicyOptions?: CloudBrowserPolicyOptions;
   browserManager?: CloudBrowserSessionManager;
+  mcpPolicyOptions?: McpTransportPolicyOptions;
 }): Promise<WorkflowStateSnapshot> {
   const [wf] = await db
     .select()
@@ -1615,6 +1732,7 @@ export async function recoverWorkflowAfterCrash(input: {
     workflowId: wf.id,
     browserPolicyOptions: input.browserPolicyOptions,
     browserManager: input.browserManager,
+    mcpPolicyOptions: input.mcpPolicyOptions,
   });
 }
 
@@ -1626,6 +1744,7 @@ export async function decideWorkflowApprovalAndAdvance(input: {
   expectedParamsHash?: string;
   browserPolicyOptions?: CloudBrowserPolicyOptions;
   browserManager?: CloudBrowserSessionManager;
+  mcpPolicyOptions?: McpTransportPolicyOptions;
 }): Promise<{
   approval: Awaited<ReturnType<typeof decideParameterBoundApproval>>;
   workflow: WorkflowStateSnapshot | null;
@@ -1683,6 +1802,7 @@ export async function decideWorkflowApprovalAndAdvance(input: {
     workflowId: approval.workflowId,
     browserPolicyOptions: input.browserPolicyOptions,
     browserManager: input.browserManager,
+    mcpPolicyOptions: input.mcpPolicyOptions,
   });
   return { approval, workflow };
 }

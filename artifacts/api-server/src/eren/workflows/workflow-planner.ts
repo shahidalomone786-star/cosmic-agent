@@ -185,6 +185,8 @@ export function buildWorkflowPlan(input: {
   sendRequested?: boolean;
   customSteps?: CustomWorkflowStepInput[];
   payload?: Record<string, unknown>;
+  adaptiveGuidance?: string[];
+  memoryContextSummary?: string;
 }): WorkflowPlan {
   const workflowId = input.workflowId ?? `wf-${crypto.randomUUID().slice(0, 12)}`;
   const domain = input.domain ?? inferWorkflowDomain(input.objective);
@@ -477,6 +479,12 @@ export function buildWorkflowPlan(input: {
     steps,
     dagValid: dag.valid,
     topologicalOrder: dag.topologicalOrder,
+    ...(input.adaptiveGuidance?.length
+      ? { adaptiveGuidance: input.adaptiveGuidance }
+      : {}),
+    ...(input.memoryContextSummary
+      ? { memoryContextSummary: input.memoryContextSummary }
+      : {}),
     createdAt: new Date().toISOString(),
   };
 }
