@@ -4,6 +4,7 @@ export * from "./capability-registry";
 export * from "./official-integrations";
 export * from "./visual-context";
 export * from "./execution-router";
+export * from "./environment-orchestrator";
 export * from "./budget-controller";
 export * from "./task-engine";
 export * from "./worker-engine";

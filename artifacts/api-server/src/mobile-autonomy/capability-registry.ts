@@ -1,4 +1,4 @@
-import { resolveChromiumExecutable } from "../eren/eren-browser";
+import { resolveCloudBrowserChromium } from "../eren/browser/browser-lifecycle";
 import type { ExecutionChannel } from "@workspace/db";
 import type {
   CapabilityDefinition,
@@ -48,6 +48,28 @@ export const CAPABILITY_DEFINITIONS: readonly CapabilityDefinition[] = [
       "Post-submit URL/DOM state and server response captured for verification.",
     ],
     verificationStrategy: "Post-action DOM assertion and optional screenshot artifact.",
+    availability: "conditional",
+  },
+  {
+    id: "cloud_browser.computer_use",
+    version: "1.0.0",
+    title: "Universal Visual Computer Use Engine",
+    description:
+      "Operates any accessible website in Cloud Browser (Instagram Web, YouTube Web, Facebook Web, LinkedIn Web, general web apps) via screenshots, bounding-box/coordinate clicks, drag/hover/scroll/shortcuts, and post-action visual verification without hardcoded per-site integrations.",
+    executionChannel: "CLOUD_BROWSER",
+    requiredPermissions: ["authenticated_user", "outbound_https_public"],
+    preconditions: [
+      "Target URL passes SSRF validation.",
+      "Headless Chromium + playwright-core is available on the server.",
+      "Consequential mutations pause for explicit parameter-bound approval; CAPTCHA/MFA/login walls hand off cleanly to the user.",
+    ],
+    requiresApproval: false,
+    riskLevel: "medium",
+    expectedPostconditions: [
+      "Every step captures post-action visual/DOM verification evidence before reporting completion.",
+    ],
+    verificationStrategy:
+      "Screenshot -> Understand -> Act -> Verify bounded loop with visual diff & DOM assertions.",
     availability: "conditional",
   },
   {
@@ -320,9 +342,18 @@ export const CAPABILITY_DEFINITIONS: readonly CapabilityDefinition[] = [
 
 export const UNSUPPORTED_ANDROID_CAPABILITIES: readonly UnsupportedAndroidCapability[] = [
   {
+    id: "android.silent_native_instagram_control",
+    title: "Silent Control of Native Instagram App",
+    label: "Silent Control of Native Instagram App",
+    reason:
+      "A website or Android Chrome PWA cannot silently open, read, tap, or send messages inside the user's installed native Instagram Android application.",
+    alternative:
+      "Use Cloud Browser against instagram.com with explicit human login & approval, or trigger a user-tapped Human Handoff.",
+  },
+  {
     id: "android_screen_capture",
-    title: "Continuous Screen Capture / Live Screen Mirroring",
-    label: "Continuous Screen Capture / Live Screen Mirroring",
+    title: "Unrestricted Android Screen Capture / Live Screen Mirroring",
+    label: "Unrestricted Android Screen Capture / Live Screen Mirroring",
     reason:
       "Standard Android Chrome does not grant persistent or background screen capture to websites or PWAs (getDisplayMedia is unsupported on mobile Chrome and never runs silently).",
     alternative:
@@ -330,31 +361,62 @@ export const UNSUPPORTED_ANDROID_CAPABILITIES: readonly UnsupportedAndroidCapabi
   },
   {
     id: "android.background_app_control",
-    title: "Background Control of Other Android Apps",
+    title: "Arbitrary Native Android Application Control",
+    label: "Arbitrary Native Android Application Control",
     reason:
       "Web browsers and PWAs are sandboxed and cannot read, navigate, or drive third-party native Android applications in the background.",
     alternative:
-      "Use Official API integrations (e.g., Instagram Professional Graph API) or User-Triggered Human Handoff with deep links.",
+      "Use Cloud Browser for web apps, Official API integrations when eligible, or User-Triggered Human Handoff with deep links.",
   },
   {
-    id: "android.arbitrary_input_injection",
-    title: "Touch / Keystroke / Input Injection",
+    id: "android.sms_interception",
+    title: "SMS Interception",
+    label: "SMS Interception",
     reason:
-      "A web application cannot simulate taps, swipes, or text entry inside other Android apps or OS screens.",
+      "Web apps and PWAs have zero access to the Android SMS inbox or OTP text messages.",
     alternative:
-      "Eren generates exact instructions + deep links and waits durably in WAITING_FOR_USER until you perform the step.",
+      "Enter verification codes directly during Human Handoff inside the browser session.",
   },
   {
-    id: "android.notification_sms_call_interception",
-    title: "Notification, SMS, or Call Interception",
+    id: "android.notification_interception",
+    title: "System Notification Interception",
+    label: "System Notification Interception",
     reason:
-      "Web apps have zero access to Android system notifications, SMS inbox, or phone call logs.",
+      "Web browsers and PWAs cannot read or intercept Android system notifications from other applications.",
     alternative:
       "Paste or share relevant information explicitly into Cosmic Agent.",
   },
   {
+    id: "android.unrestricted_background_automation",
+    title: "Unrestricted Background OS Automation",
+    label: "Unrestricted Background OS Automation",
+    reason:
+      "Installing the PWA adds home-screen launch and Share Target receipt only—it never grants background OS automation, AccessibilityService, or root execution.",
+    alternative:
+      "Durable server-side Cloud Browser tasks continue in the background while the PWA reconnects for visibility and approvals.",
+  },
+  {
+    id: "android.cross_app_private_storage_access",
+    title: "Access to Another Application's Private Session or Storage",
+    label: "Access to Another Application's Private Session or Storage",
+    reason:
+      "Browser and Android sandboxes strictly isolate origins and native apps; Cosmic Agent cannot read cookies, tokens, files, or private storage belonging to other installed apps.",
+    alternative:
+      "Authenticate directly in the user-isolated Cloud Browser session or explicitly share files via the Android Share Sheet / file picker.",
+  },
+  {
+    id: "android.arbitrary_input_injection",
+    title: "Touch / Keystroke / Input Injection",
+    label: "Touch / Keystroke / Input Injection",
+    reason:
+      "A web application cannot simulate taps, swipes, or text entry inside other Android apps or OS screens.",
+    alternative:
+      "Eren generates exact instructions + safe links and waits durably in WAITING_FOR_USER until you perform the step.",
+  },
+  {
     id: "android.accessibility_or_root",
     title: "Android Accessibility Services or Root Hooks",
+    label: "Android Accessibility Services or Root Hooks",
     reason:
       "Cosmic Agent is a web-native HTTPS + PWA application with no APK, native Android wrapper, AccessibilityService, or root access.",
     alternative:
@@ -395,12 +457,10 @@ export function getCapabilityRegistrySnapshot(): {
     cloudBrowserReason?: string;
   };
 } {
-  const chromium = resolveChromiumExecutable();
-  const cloudBrowserAvailable = Boolean(
-    chromium.playwrightAvailable && chromium.executablePath,
-  );
+  const chromium = resolveCloudBrowserChromium();
+  const cloudBrowserAvailable = Boolean(chromium.available && chromium.executablePath);
   const cloudBrowserReason = cloudBrowserAvailable
-    ? `Headless Chromium ready (${chromium.source})`
+    ? `Headless Chromium ready (${chromium.executablePath})`
     : chromium.reason || "Playwright/Chromium binary unavailable in this environment.";
 
   const capabilities = CAPABILITY_DEFINITIONS.map((cap) => {
@@ -411,7 +471,11 @@ export function getCapabilityRegistrySnapshot(): {
       riskTier: cap.riskLevel,
       supportsOffline: false,
     };
-    if (cap.id === "cloud_browser.research" || cap.id === "cloud_browser.form_submit") {
+    if (
+      cap.id === "cloud_browser.research" ||
+      cap.id === "cloud_browser.form_submit" ||
+      cap.id === "cloud_browser.computer_use"
+    ) {
       return {
         ...base,
         availability: cloudBrowserAvailable ? ("available" as const) : ("unavailable" as const),

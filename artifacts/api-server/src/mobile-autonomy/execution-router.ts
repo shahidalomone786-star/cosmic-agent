@@ -9,12 +9,20 @@ import {
 import {
   CloudBrowserSessionManager,
   defaultCloudBrowserManager,
+  runVisualComputerUseLoop,
   type BrowserActionRequest,
   type BrowserActionResult,
   type BrowserFailureClassification,
   type BrowserObservationMode,
   type BrowserScreenshotArtifact,
+  type CloudBrowserPolicyOptions,
+  type ComputerUseCompactedState,
+  type ComputerUsePlanner,
+  type ComputerUseStepTelemetry,
+  type ComputerUseTextReasoner,
+  type VisionModelRunner,
 } from "../eren/browser";
+import { computeActionParamsHash } from "../eren/workflows/action-safety";
 import {
   authorizeCapabilityExecution,
   findRegisteredCapability,
@@ -216,18 +224,43 @@ export function routeGoalToCapability(input: {
 
   // Preferred channel hint
   if (input.preferredChannel === "CLOUD_BROWSER") {
-    const cap = findRegisteredCapability("cloud_browser.research")!;
+    const useComputerUse =
+      !input.targetUrl ||
+      /\b(search|find|message|dm|send|click|fill|login|watch|comment|post|operate|navigate|scroll|instagram|youtube|facebook|linkedin|interactive|drag|type|hover|workflow)\b/i.test(
+        lower,
+      );
+    const cap = findRegisteredCapability(
+      useComputerUse ? "cloud_browser.computer_use" : "cloud_browser.research",
+    )!;
     return {
       executionChannel: "CLOUD_BROWSER",
       capabilityId: cap.id,
       capability: cap,
-      rationale: "Routed to Cloud Browser for public web research and DOM verification.",
+      rationale: useComputerUse
+        ? "Routed to Universal Visual Computer Use Engine on Cloud Browser."
+        : "Routed to Cloud Browser for public web research and DOM verification.",
       requiresApproval: cap.requiresApproval,
       requiresUserGesture: false,
     };
   }
 
   if (input.preferredChannel === "ANDROID_WEB_BRIDGE") {
+    const requestsUnsupportedNativeOs =
+      /\b(silently\s+control|silent\s+(?:android|native|app|screen)|background\s+(?:control|app|screen)|control\s+native|native\s+(?:instagram|whatsapp|facebook|android)\s+app|accessibility\s*service|arbitrary\s+(?:touch|tap|input)\s+injection|intercept\s+(?:sms|notification|call)|continuous\s+screen\s+capture)\b/i.test(
+        lower,
+      );
+    if (requestsUnsupportedNativeOs) {
+      const cap = findRegisteredCapability("human_handoff.request_action")!;
+      return {
+        executionChannel: "HUMAN_HANDOFF",
+        capabilityId: cap.id,
+        capability: cap,
+        rationale:
+          "Requested native-app / background OS capability is unsupported inside Chrome PWA sandbox; falling back to Human Handoff.",
+        requiresApproval: false,
+        requiresUserGesture: true,
+      };
+    }
     const cap = findRegisteredCapability("android_web_bridge.open_link")!;
     return {
       executionChannel: "ANDROID_WEB_BRIDGE",
@@ -272,10 +305,12 @@ export function routeGoalToCapability(input: {
     };
   }
 
-  // Deterministic intent classification
+  // Explicit Official API workflows (Professional Graph API / Workspace / Webhooks)
   if (
     /instagram/i.test(lower) &&
-    /(publish|post|reel|story|caption|insights|creator|business)/i.test(lower)
+    /\b(professional|creator|business|insights|graph\s+api|publish\s+reel|publish\s+post)\b/i.test(
+      lower,
+    )
   ) {
     const isInsights = /insight|analytics|metric|profile/i.test(lower);
     const cap = findRegisteredCapability(
@@ -288,7 +323,7 @@ export function routeGoalToCapability(input: {
       capabilityId: cap.id,
       capability: cap,
       rationale:
-        "Instagram Professional workflows route through Official Meta Graph API; personal accounts are gated cleanly to Human Handoff.",
+        "Instagram Professional Graph API workflow routed through Official Meta Graph API adapter.",
       requiresApproval: cap.requiresApproval,
       requiresUserGesture: false,
     };
@@ -318,8 +353,9 @@ export function routeGoalToCapability(input: {
     };
   }
 
+  // Explicit Android intent / deep link requests only (never hijack web workflows like Instagram Web)
   if (
-    /open\s+(app|instagram|whatsapp|spotify|settings|link)|android\s+intent|deep\s+link/i.test(
+    /\b(android\s+intent|deep\s+link|open\s+(?:the\s+)?(?:android\s+)?app|open\s+settings)\b/i.test(
       lower,
     )
   ) {
@@ -335,8 +371,9 @@ export function routeGoalToCapability(input: {
     };
   }
 
+  // Native-device-only actions that explicitly sit outside Cloud Browser
   if (
-    /in-app|native\s+app|personal\s+instagram|whatsapp\s+message|tap\s+inside|2fa|otp|manual|checkout|payment/i.test(
+    /\b(in-app|native\s+(?:android\s+)?app|tap\s+inside|whatsapp\s+mobile\s+app)\b/i.test(
       lower,
     )
   ) {
@@ -346,9 +383,28 @@ export function routeGoalToCapability(input: {
       capabilityId: cap.id,
       capability: cap,
       rationale:
-        "Operation occurs inside a native mobile app or protected flow; routed to Human Handoff with optional screenshot verification.",
+        "Operation occurs inside a native mobile app; routed to Human Handoff with optional screenshot verification.",
       requiresApproval: false,
       requiresUserGesture: true,
+    };
+  }
+
+  // Accessible websites (Instagram Web, YouTube Web, Facebook Web, LinkedIn Web, general sites)
+  // route through the unified Universal Visual Computer Use Engine on Cloud Browser.
+  if (
+    /\b(instagram|youtube|facebook|linkedin|twitter|x\.com|reddit|search|find|message|dm|send|click|fill|login|watch|comment|scroll|hover|drag|submit|navigate|open\s+web|computer\s+use)\b/i.test(
+      lower,
+    )
+  ) {
+    const cap = findRegisteredCapability("cloud_browser.computer_use")!;
+    return {
+      executionChannel: "CLOUD_BROWSER",
+      capabilityId: cap.id,
+      capability: cap,
+      rationale:
+        "Website interaction routed to Universal Visual Computer Use Engine (Cloud Browser Screenshot -> Understand -> Act -> Verify).",
+      requiresApproval: false,
+      requiresUserGesture: false,
     };
   }
 
@@ -405,12 +461,25 @@ export async function executeRoutedCapability(input: {
   targetUrl?: string;
   actionPayload?: Record<string, unknown>;
   hasApproval: boolean;
+  approvedActionId?: string;
+  approvedParamsHash?: string;
+  userHandoffNote?: string;
+  pendingUserSelection?: string;
   cloudBrowserRunner?: CloudBrowserResearchRunner;
   browserManager?: CloudBrowserSessionManager;
   observationMode?: BrowserObservationMode;
+  planner?: ComputerUsePlanner;
+  visionRunner?: VisionModelRunner;
+  textReasoner?: ComputerUseTextReasoner;
   onScreenshotBudgetCheck?: (estimatedBytes: number) => Promise<boolean> | boolean;
   onScreenshotCaptured?: (artifact: BrowserScreenshotArtifact) => Promise<void> | void;
   onBrowserActionExecuted?: (result: BrowserActionResult) => Promise<void> | void;
+  onComputerUseStep?: (telemetry: ComputerUseStepTelemetry) => Promise<void> | void;
+  onComputerUseCheckpoint?: (state: {
+    stepIndex: number;
+    browserSessionId: string;
+    compactedState: ComputerUseCompactedState;
+  }) => Promise<void> | void;
 }): Promise<ExecutionStepOutcome> {
   const cap = findRegisteredCapability(input.capabilityId);
   if (!cap) {
@@ -461,6 +530,14 @@ export async function executeRoutedCapability(input: {
 
   if (!authDecision.authorized) {
     if (authDecision.code === "approval_required") {
+      const { paramsHash } = computeActionParamsHash({
+        actionName: cap.id,
+        capabilityId: cap.id,
+        params: {
+          targetUrl: input.targetUrl ?? null,
+          payload: input.actionPayload ?? {},
+        },
+      });
       return {
         invoked: false,
         executed: false,
@@ -476,11 +553,13 @@ export async function executeRoutedCapability(input: {
           executionChannel: cap.executionChannel,
           riskLevel: cap.riskLevel,
           riskTier: cap.riskLevel,
+          paramsHash,
           summary: `Approve '${cap.title}' before execution: ${input.goal.slice(0, 180)}`,
           actionDetails: {
             targetUrl: input.targetUrl ?? null,
             payload: input.actionPayload ?? {},
             preconditions: cap.preconditions,
+            paramsHash,
           },
           requestedAt: new Date().toISOString(),
         },
@@ -500,14 +579,200 @@ export async function executeRoutedCapability(input: {
 
   if (cap.executionChannel === "CLOUD_BROWSER") {
     const payload = input.actionPayload ?? {};
-    const rawActions = Array.isArray(payload.actions)
-      ? (payload.actions as BrowserActionRequest[])
-      : null;
     const existingBrowserSessionId =
       typeof payload.browserSessionId === "string" &&
       payload.browserSessionId.trim()
         ? payload.browserSessionId.trim()
         : undefined;
+
+    if (
+      cap.id === "cloud_browser.computer_use" ||
+      payload.computerUse === true ||
+      Boolean(input.planner)
+    ) {
+      const browserManager = input.browserManager ?? defaultCloudBrowserManager;
+      const targetUrl = input.targetUrl?.trim();
+      const loopRes = await runVisualComputerUseLoop({
+        userId: input.userId,
+        projectId:
+          typeof payload.projectId === "string" ? payload.projectId : "default",
+        autonomyTaskId:
+          typeof payload.autonomyTaskId === "string"
+            ? payload.autonomyTaskId
+            : undefined,
+        executionId:
+          typeof payload.executionId === "string"
+            ? payload.executionId
+            : undefined,
+        goal: input.goal,
+        url: targetUrl,
+        browserManager,
+        browserSessionId: existingBrowserSessionId,
+        viewportPreset:
+          payload.viewportPreset === "mobile" || payload.viewportPreset === "tablet"
+            ? payload.viewportPreset
+            : "desktop",
+        observationMode: input.observationMode ?? "full_visual",
+        maxSteps:
+          typeof payload.maxSteps === "number" ? payload.maxSteps : undefined,
+        maxRecoveries:
+          typeof payload.maxRecoveries === "number"
+            ? payload.maxRecoveries
+            : undefined,
+        keepLatestScreenshots:
+          typeof payload.keepLatestScreenshots === "number"
+            ? payload.keepLatestScreenshots
+            : undefined,
+        useGemmaDomCompression: payload.useGemmaDomCompression === true,
+        policyOptions:
+          payload.policyOptions && typeof payload.policyOptions === "object"
+            ? (payload.policyOptions as CloudBrowserPolicyOptions)
+            : undefined,
+        hasApproval: input.hasApproval,
+        approvedActionId: input.approvedActionId,
+        approvedParamsHash: input.approvedParamsHash,
+        userHandoffNote:
+          input.userHandoffNote ??
+          (typeof payload.userHandoffNote === "string"
+            ? payload.userHandoffNote
+            : undefined),
+        pendingUserSelection:
+          input.pendingUserSelection ??
+          (typeof payload.pendingUserSelection === "string"
+            ? payload.pendingUserSelection
+            : undefined),
+        planner: input.planner,
+        visionRunner: input.visionRunner,
+        textReasoner: input.textReasoner,
+        onStep: input.onComputerUseStep,
+        onCheckpoint: input.onComputerUseCheckpoint,
+        onScreenshotBudgetCheck: input.onScreenshotBudgetCheck,
+        onScreenshotCaptured: input.onScreenshotCaptured,
+        onBrowserActionExecuted: input.onBrowserActionExecuted,
+      });
+
+      if (loopRes.status === "waiting_for_approval" && loopRes.approvalRequired) {
+        return {
+          invoked: true,
+          executed: false,
+          channel: "CLOUD_BROWSER",
+          capabilityId: cap.id,
+          verifiedOutcome: "NOT_VERIFIED",
+          verificationNotes: loopRes.approvalRequired.reason,
+          requiresApproval: true,
+          failureClassification: loopRes.failureClassification,
+          approvalPayload: {
+            id: loopRes.approvalRequired.approvalId,
+            approvalId: loopRes.approvalRequired.approvalId,
+            capabilityId: cap.id,
+            action: `${loopRes.approvalRequired.actionType}:${loopRes.approvalRequired.targetDescription}`,
+            executionChannel: "CLOUD_BROWSER",
+            riskLevel: "high",
+            riskTier: "high",
+            summary:
+              loopRes.approvalRequired.actionDetails?.summary ||
+              loopRes.approvalRequired.reason,
+            paramsHash: loopRes.approvalRequired.paramsHash,
+            actionDetails: {
+              browserSessionId: loopRes.browserSessionId,
+              activeTabId: loopRes.activeTabId,
+              url: loopRes.url,
+              approvalId: loopRes.approvalRequired.approvalId,
+              paramsHash: loopRes.approvalRequired.paramsHash,
+              ...(loopRes.approvalRequired.actionDetails ?? {}),
+            },
+            requestedAt: loopRes.approvalRequired.requestedAt,
+          },
+          data: {
+            browserSessionId: loopRes.browserSessionId,
+            activeTabId: loopRes.activeTabId,
+            url: loopRes.url,
+            title: loopRes.title,
+            screenshotId: loopRes.latestScreenshotId,
+            stepsExecuted: loopRes.stepsExecuted,
+            compactedState: loopRes.compactedState,
+            modelUsage: loopRes.modelUsage,
+          },
+        };
+      }
+
+      if (loopRes.status === "waiting_for_user" && loopRes.handoffRequired) {
+        return {
+          invoked: true,
+          executed: false,
+          channel: "CLOUD_BROWSER",
+          capabilityId: cap.id,
+          verifiedOutcome: "NOT_VERIFIED",
+          verificationNotes: loopRes.handoffRequired.message,
+          requiresUserAction: true,
+          failureClassification: "human_handoff",
+          handoffPayload: {
+            id: loopRes.handoffRequired.handoffId,
+            instruction: loopRes.handoffRequired.message,
+            actionLabel:
+              loopRes.handoffRequired.reason === "ambiguity"
+                ? "Select option & continue"
+                : "Complete & resume",
+            targetUrl: loopRes.url,
+            safeUriType: "https",
+            expectedPostcondition:
+              loopRes.handoffRequired.reason === "ambiguity"
+                ? "User chooses candidate match so Cloud Browser continues."
+                : "User completes verification in Cloud Browser and resumes.",
+            requiresScreenshotEvidence: false,
+            requiresScreenshot: false,
+            reason: loopRes.handoffRequired.reason,
+            ...(loopRes.handoffRequired.candidates
+              ? { candidates: loopRes.handoffRequired.candidates }
+              : {}),
+            requestedAt: loopRes.handoffRequired.requestedAt,
+          },
+          data: {
+            browserSessionId: loopRes.browserSessionId,
+            activeTabId: loopRes.activeTabId,
+            url: loopRes.url,
+            title: loopRes.title,
+            screenshotId: loopRes.latestScreenshotId,
+            stepsExecuted: loopRes.stepsExecuted,
+            compactedState: loopRes.compactedState,
+            modelUsage: loopRes.modelUsage,
+          },
+        };
+      }
+
+      return {
+        invoked: true,
+        executed: loopRes.ok,
+        channel: "CLOUD_BROWSER",
+        capabilityId: cap.id,
+        verifiedOutcome: loopRes.verificationStatus,
+        verificationNotes: loopRes.verifiedEvidence
+          ? `${loopRes.summary} (${loopRes.verifiedEvidence})`
+          : loopRes.summary,
+        ...(loopRes.error ? { error: loopRes.error } : {}),
+        ...(loopRes.failureClassification
+          ? { failureClassification: loopRes.failureClassification }
+          : {}),
+        data: {
+          browserSessionId: loopRes.browserSessionId,
+          activeTabId: loopRes.activeTabId,
+          url: loopRes.url,
+          title: loopRes.title,
+          screenshotId: loopRes.latestScreenshotId,
+          stepsExecuted: loopRes.stepsExecuted,
+          recoveriesAttempted: loopRes.recoveriesAttempted,
+          compactedState: loopRes.compactedState,
+          modelUsage: loopRes.modelUsage,
+          steps: loopRes.steps,
+          usedFixturePlanner: loopRes.usedFixturePlanner,
+          usedFixtureVision: loopRes.usedFixtureVision,
+        },
+      };
+    }
+
+    const rawActions = Array.isArray(payload.actions)
+      ? (payload.actions as BrowserActionRequest[])
+      : null;
     const usePersistentCloudBrowser =
       !input.cloudBrowserRunner &&
       (Boolean(rawActions && rawActions.length > 0) ||

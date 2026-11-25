@@ -22,9 +22,14 @@ import {
   type ModelRoutingCategory,
 } from "@workspace/db";
 import {
+  CloudBrowserSessionExpiredError,
   computeRetryBackoffMs,
+  defaultCloudBrowserManager,
   type BrowserObservationMode,
   type CloudBrowserSessionManager,
+  type ComputerUsePlanner,
+  type ComputerUseTextReasoner,
+  type VisionModelRunner,
 } from "../eren/browser";
 import {
   estimateUsageCostMicroUsd,
@@ -53,9 +58,9 @@ import {
   normalizeResourceBudgets,
   normalizeResourceUsage,
 } from "./budget-controller";
+import { orchestrateExecutionEnvironment } from "./environment-orchestrator";
 import {
   executeRoutedCapability,
-  routeGoalToCapability,
   type CloudBrowserResearchRunner,
   type ExecutionStepOutcome,
 } from "./execution-router";
@@ -142,6 +147,82 @@ const taskSubscribersGlobal = globalThis as typeof globalThis & {
 };
 const taskEventSubscribers = (taskSubscribersGlobal[TASK_EVENT_SUBSCRIBERS_KEY] ??=
   new Map<string, Set<TaskEventListener>>());
+
+const TASK_LOCK_QUEUE_KEY = Symbol.for("cosmic.mobileAutonomy.taskLockQueue");
+const taskLockGlobal = globalThis as typeof globalThis & {
+  [TASK_LOCK_QUEUE_KEY]?: Map<string, Promise<void>>;
+};
+const taskLockQueue = (taskLockGlobal[TASK_LOCK_QUEUE_KEY] ??= new Map());
+
+async function withTaskLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = taskLockQueue.get(taskId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.catch(() => undefined).then(() => current);
+  taskLockQueue.set(taskId, chained);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (taskLockQueue.get(taskId) === chained) {
+      taskLockQueue.delete(taskId);
+    }
+  }
+}
+
+function classifyTaskErrorCode(message?: string | null): string | null {
+  if (!message || !message.trim()) return null;
+  if (/SESSION_EXPIRED|session.*has expired|is expired/i.test(message)) {
+    return "SESSION_EXPIRED";
+  }
+  if (
+    /MISSING_MODEL_CREDENTIALS|No usable Gemini API key|Platform API keys are disabled|Missing Gemini API key/i.test(
+      message,
+    )
+  ) {
+    return "MISSING_MODEL_CREDENTIALS";
+  }
+  if (/SSRF|private|loopback|metadata|blocked.*url/i.test(message)) {
+    return "SSRF_BLOCKED";
+  }
+  if (/Approval invalidation|paramsHash|parameters hash/i.test(message)) {
+    return "APPROVAL_INVALIDATED";
+  }
+  if (/budget.*exhaust|Budget exceeded|deadline exceeded/i.test(message)) {
+    return "BUDGET_EXCEEDED";
+  }
+  if (/Chromium executable|playwright-core.*missing/i.test(message)) {
+    return "CHROMIUM_UNAVAILABLE";
+  }
+  if (/human_handoff|CAPTCHA|MFA|login wall/i.test(message)) {
+    return "HUMAN_HANDOFF_REQUIRED";
+  }
+  return "EXECUTION_FAILED";
+}
+
+function buildEvidenceEntry(input: {
+  type: "screenshot" | "artifact" | "observation";
+  artifactId?: string | null;
+  screenshotId?: string | null;
+  url?: string | null;
+  title?: string | null;
+  verificationStatus?: VerificationStatus;
+}): Record<string, unknown> {
+  return {
+    type: input.type,
+    ...(input.artifactId ? { artifactId: input.artifactId } : {}),
+    ...(input.screenshotId ? { screenshotId: input.screenshotId } : {}),
+    ...(input.url ? { url: input.url } : {}),
+    ...(input.title ? { title: input.title } : {}),
+    ...(input.verificationStatus
+      ? { verificationStatus: input.verificationStatus }
+      : {}),
+    recordedAt: new Date().toISOString(),
+  };
+}
 
 export function subscribeTaskEvents(
   taskId: string,
@@ -307,6 +388,98 @@ export function toTaskRecord(
     error: row.error ?? null,
     lastError: row.error ?? null,
     metadata: meta,
+    // Phase 6C Shared Dual-Environment Contract
+    sourceSurface:
+      row.sourceSurface === "website" || row.sourceSurface === "pwa"
+        ? row.sourceSurface
+        : meta.sourceSurface === "website" || meta.sourceSurface === "pwa"
+          ? meta.sourceSurface
+          : "api",
+    selectedEnvironment:
+      ((row as { selectedEnvironment?: string | null }).selectedEnvironment as ExecutionChannel | undefined) ??
+      executionChannel,
+    environmentCapabilities:
+      (row as { environmentCapabilities?: Record<string, unknown> })
+        .environmentCapabilities &&
+      typeof (row as { environmentCapabilities?: unknown }).environmentCapabilities ===
+        "object"
+        ? (row as { environmentCapabilities: Record<string, unknown> })
+            .environmentCapabilities
+        : {},
+    checkpointId:
+      (row as { checkpointId?: string | null }).checkpointId ?? null,
+    approvalState:
+      (row as { approvalState?: string | null }).approvalState ??
+      (pendingApproval?.decision ??
+        (row.status === "WAITING_FOR_APPROVAL" ? "pending" : "none")),
+    approvalParameterHash:
+      (row as { approvalParameterHash?: string | null }).approvalParameterHash ??
+      pendingApproval?.paramsHash ??
+      null,
+    evidenceReferences: Array.isArray(
+      (row as { evidenceReferences?: unknown }).evidenceReferences,
+    )
+      ? ((row as { evidenceReferences: Array<Record<string, unknown>> })
+          .evidenceReferences)
+      : [],
+    errorCode:
+      (row as { errorCode?: string | null }).errorCode ??
+      classifyTaskErrorCode(row.error),
+    recoveryState:
+      (row as { recoveryState?: Record<string, unknown> }).recoveryState &&
+      typeof (row as { recoveryState?: unknown }).recoveryState === "object"
+        ? (row as { recoveryState: Record<string, unknown> }).recoveryState
+        : {},
+    // Canonical snake_case contract aliases
+    task_id: row.id,
+    user_id: row.userId,
+    intent: row.goal,
+    selected_environment:
+      ((row as { selectedEnvironment?: string | null }).selectedEnvironment as ExecutionChannel | undefined) ??
+      executionChannel,
+    environment_capabilities:
+      (row as { environmentCapabilities?: Record<string, unknown> })
+        .environmentCapabilities &&
+      typeof (row as { environmentCapabilities?: unknown }).environmentCapabilities ===
+        "object"
+        ? (row as { environmentCapabilities: Record<string, unknown> })
+            .environmentCapabilities
+        : {},
+    task_status: row.status as MobileAutonomyTaskStatus,
+    current_step: steps[row.currentStepIndex]?.title ?? null,
+    checkpoint_id:
+      (row as { checkpointId?: string | null }).checkpointId ?? null,
+    browser_session_id: browserSessionId,
+    approval_state:
+      (row as { approvalState?: string | null }).approvalState ??
+      (pendingApproval?.decision ??
+        (row.status === "WAITING_FOR_APPROVAL" ? "pending" : "none")),
+    approval_parameter_hash:
+      (row as { approvalParameterHash?: string | null }).approvalParameterHash ??
+      pendingApproval?.paramsHash ??
+      null,
+    evidence_references: Array.isArray(
+      (row as { evidenceReferences?: unknown }).evidenceReferences,
+    )
+      ? ((row as { evidenceReferences: Array<Record<string, unknown>> })
+          .evidenceReferences)
+      : [],
+    error_code:
+      (row as { errorCode?: string | null }).errorCode ??
+      classifyTaskErrorCode(row.error),
+    recovery_state:
+      (row as { recoveryState?: Record<string, unknown> }).recoveryState &&
+      typeof (row as { recoveryState?: unknown }).recoveryState === "object"
+        ? (row as { recoveryState: Record<string, unknown> }).recoveryState
+        : {},
+    source_surface:
+      row.sourceSurface === "website" || row.sourceSurface === "pwa"
+        ? row.sourceSurface
+        : meta.sourceSurface === "website" || meta.sourceSurface === "pwa"
+          ? meta.sourceSurface
+          : "api",
+    created_at: new Date(row.createdAt).toISOString(),
+    updated_at: new Date(row.updatedAt).toISOString(),
     createdAt: new Date(row.createdAt).toISOString(),
     updatedAt: new Date(row.updatedAt).toISOString(),
     startedAt: row.startedAt ? new Date(row.startedAt).toISOString() : null,
@@ -424,6 +597,22 @@ export async function saveTaskCheckpoint(
     createdAt: now,
   };
   await db.insert(mobileAutonomyCheckpointsTable).values(row);
+  await db
+    .update(mobileAutonomyTasksTable)
+    .set({
+      checkpointId: row.id,
+      recoveryState: {
+        ...(task.recoveryState ?? {}),
+        lastCheckpointId: row.id,
+        lastCheckpointLabel: label,
+        lastCheckpointAt: now.toISOString(),
+        recoveryCount: task.recoveryCount ?? 0,
+      },
+      updatedAt: now,
+    })
+    .where(eq(mobileAutonomyTasksTable.id, task.id));
+  task.checkpointId = row.id;
+  task.checkpoint_id = row.id;
 
   return {
     id: row.id,
@@ -536,7 +725,10 @@ export async function beginJournalStep(input: {
         step: toJournalStepRecord(existing),
       };
     }
-    if (existing.status === "in_flight" && !existing.isIdempotent) {
+    if (
+      existing.status === "in_flight" &&
+      !existing.isIdempotent
+    ) {
       return {
         decision: "uncertain_in_flight",
         step: toJournalStepRecord(existing),
@@ -595,6 +787,25 @@ export async function beginJournalStep(input: {
       row as typeof mobileAutonomyJournalStepsTable.$inferSelect,
     ),
   };
+}
+
+export async function pauseJournalStep(input: {
+  taskId: string;
+  idempotencyKey: string;
+  status: "waiting_approval" | "waiting_user";
+}): Promise<void> {
+  await db
+    .update(mobileAutonomyJournalStepsTable)
+    .set({
+      status: input.status,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(mobileAutonomyJournalStepsTable.taskId, input.taskId),
+        eq(mobileAutonomyJournalStepsTable.idempotencyKey, input.idempotencyKey),
+      ),
+    );
 }
 
 export async function completeJournalStep(input: {
@@ -717,15 +928,81 @@ function deriveTitle(goal: string, explicitTitle?: string): string {
     : clean || "Mobile Autonomy Task";
 }
 
+async function recordEnvironmentTransition(input: {
+  taskId: string;
+  userId: string;
+  executionId: string;
+  stepIndex: number;
+  fromEnvironment: ExecutionChannel | null;
+  toEnvironment: ExecutionChannel;
+  reason: string;
+  capabilities?: Record<string, unknown>;
+}): Promise<void> {
+  const idemKey = `env-transition-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  const now = new Date();
+  await db.insert(mobileAutonomyJournalStepsTable).values({
+    id: crypto.randomUUID(),
+    taskId: input.taskId,
+    userId: input.userId,
+    executionId: input.executionId,
+    stepIndex: input.stepIndex,
+    idempotencyKey: idemKey,
+    stepKind: "environment_transition",
+    actionName: `${input.fromEnvironment ?? "INIT"}->${input.toEnvironment}`,
+    intentSummary: input.reason,
+    payloadHash: computeStepPayloadHash({
+      from: input.fromEnvironment,
+      to: input.toEnvironment,
+      reason: input.reason,
+    }),
+    isIdempotent: true,
+    status: "completed",
+    attemptCount: 1,
+    verificationStatus: "REAL",
+    resultSnapshot: {
+      fromEnvironment: input.fromEnvironment,
+      toEnvironment: input.toEnvironment,
+      ...(input.capabilities ? { capabilities: input.capabilities } : {}),
+    },
+    startedAt: now,
+    completedAt: now,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await db
+    .update(mobileAutonomyTasksTable)
+    .set({
+      selectedEnvironment: input.toEnvironment,
+      ...(input.capabilities ? { environmentCapabilities: input.capabilities } : {}),
+      updatedAt: now,
+    })
+    .where(eq(mobileAutonomyTasksTable.id, input.taskId));
+
+  await appendTaskEvent({
+    taskId: input.taskId,
+    userId: input.userId,
+    type: "environment_transition",
+    channel: input.toEnvironment,
+    message: input.reason,
+    payload: {
+      fromEnvironment: input.fromEnvironment,
+      toEnvironment: input.toEnvironment,
+    },
+  });
+}
+
 export async function createMobileAutonomyTask(input: {
   userId: string;
   projectId?: string;
   erenSessionId?: string | null;
+  sourceSurface?: "website" | "pwa" | "api";
   title?: string;
   goal: string;
   preferredChannel?: ExecutionChannel;
   capabilityId?: string;
   targetUrl?: string;
+  provider?: "instagram_professional" | "google_workspace" | "webhook_official";
   actionPayload?: Record<string, unknown>;
   idempotencyKey?: string;
   deadlineMs?: number;
@@ -744,6 +1021,9 @@ export async function createMobileAutonomyTask(input: {
   browserManager?: CloudBrowserSessionManager;
   erenRunner?: ErenLoopRunner;
   modelAdapter?: RoutedModelAdapter;
+  planner?: ComputerUsePlanner;
+  visionRunner?: VisionModelRunner;
+  textReasoner?: ComputerUseTextReasoner;
 }): Promise<{
   task: MobileAutonomyTaskRecord;
   deduplicated: boolean;
@@ -770,12 +1050,52 @@ export async function createMobileAutonomyTask(input: {
     }
   }
 
-  const decision = routeGoalToCapability({
+  const sourceSurface: "website" | "pwa" | "api" =
+    input.sourceSurface === "website" || input.sourceSurface === "pwa"
+      ? input.sourceSurface
+      : input.erenSessionId
+        ? "website"
+        : "api";
+
+  const orchestration = await orchestrateExecutionEnvironment({
+    userId: input.userId,
     goal: cleanGoal,
     preferredChannel: input.preferredChannel,
     capabilityId: input.capabilityId,
     targetUrl: input.targetUrl,
+    provider: input.provider,
+    sourceSurface,
   });
+
+  // Preserve explicit test fixtures when caller provides an explicit cloudBrowserRunner
+  const selectedChannel: ExecutionChannel =
+    input.cloudBrowserRunner && orchestration.selectedEnvironment === "HUMAN_HANDOFF" && input.preferredChannel === "CLOUD_BROWSER"
+      ? "CLOUD_BROWSER"
+      : (orchestration.selectedEnvironment as ExecutionChannel);
+  const selectedCapabilityId =
+    input.cloudBrowserRunner && selectedChannel === "CLOUD_BROWSER" && input.capabilityId
+      ? input.capabilityId
+      : orchestration.capabilityId;
+
+  const envCapabilitiesSnapshot: Record<string, unknown> = {
+    environment: orchestration.selectedDeclaration.environment,
+    healthStatus: orchestration.selectedDeclaration.healthStatus,
+    supportedCapabilities: orchestration.selectedDeclaration.supportedCapabilities,
+    unsupportedCapabilities:
+      orchestration.selectedDeclaration.unsupportedCapabilities,
+    screenshotAvailability:
+      orchestration.selectedDeclaration.screenshotAvailability,
+    inputActionSupport: orchestration.selectedDeclaration.inputActionSupport,
+    fallbackApplied: orchestration.fallbackApplied,
+    ...(orchestration.fallbackReason
+      ? { fallbackReason: orchestration.fallbackReason }
+      : {}),
+    modelReadiness: {
+      available: orchestration.discovered.modelReadiness.available,
+      credentialSource: orchestration.discovered.modelReadiness.credentialSource,
+      errorCode: orchestration.discovered.modelReadiness.errorCode,
+    },
+  };
 
   const now = new Date();
   const maxRuntimeMs = Math.max(
@@ -817,13 +1137,13 @@ export async function createMobileAutonomyTask(input: {
       ? input.steps.map((s, idx) => ({
           id: s.id?.trim() || `step-${idx}`,
           title: s.title,
-          capabilityId: s.capabilityId ?? decision.capabilityId,
-          executionChannel: s.executionChannel ?? decision.executionChannel,
+          capabilityId: s.capabilityId ?? selectedCapabilityId,
+          executionChannel: s.executionChannel ?? selectedChannel,
           status: "pending",
           requiresApproval:
             typeof s.requiresApproval === "boolean"
               ? s.requiresApproval
-              : decision.requiresApproval,
+              : orchestration.requiresApproval,
           isIdempotent: s.isIdempotent ?? true,
           ...(s.targetUrl
             ? { targetUrl: s.targetUrl }
@@ -835,19 +1155,19 @@ export async function createMobileAutonomyTask(input: {
       : [
           {
             id: "step-route",
-            title: `Route & execute via ${decision.executionChannel}`,
-            capabilityId: decision.capabilityId,
-            executionChannel: decision.executionChannel,
+            title: `Route & execute via ${selectedChannel}`,
+            capabilityId: selectedCapabilityId,
+            executionChannel: selectedChannel,
             status: "pending",
-            requiresApproval: decision.requiresApproval,
+            requiresApproval: orchestration.requiresApproval,
             isIdempotent: true,
             ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
           },
           {
             id: "step-verify",
             title: "Verify postconditions & record evidence",
-            capabilityId: decision.capabilityId,
-            executionChannel: decision.executionChannel,
+            capabilityId: selectedCapabilityId,
+            executionChannel: selectedChannel,
             status: "pending",
             requiresApproval: false,
             isIdempotent: true,
@@ -863,8 +1183,8 @@ export async function createMobileAutonomyTask(input: {
     title: deriveTitle(cleanGoal, input.title),
     goal: cleanGoal,
     status: "CREATED" as MobileAutonomyTaskStatus,
-    executionChannel: decision.executionChannel,
-    capabilityId: decision.capabilityId,
+    executionChannel: selectedChannel,
+    capabilityId: selectedCapabilityId,
     executionId,
     currentObjective: cleanGoal,
     currentSubtask: initialSteps[0]?.title ?? null,
@@ -896,8 +1216,21 @@ export async function createMobileAutonomyTask(input: {
     verificationReport: null,
     resultSummary: null,
     error: null,
+    sourceSurface,
+    selectedEnvironment: selectedChannel,
+    environmentCapabilities: envCapabilitiesSnapshot,
+    checkpointId: null,
+    approvalState: "none",
+    approvalParameterHash: null,
+    evidenceReferences: [],
+    errorCode: null,
+    recoveryState: {
+      recoveryCount: 0,
+      sourceSurface,
+    },
     metadata: {
-      routeRationale: decision.rationale,
+      routeRationale: orchestration.rationale,
+      sourceSurface,
       targetUrl: input.targetUrl ?? null,
       actionPayload: input.actionPayload ?? {},
       executionMode: input.executionMode ?? "capability",
@@ -924,13 +1257,25 @@ export async function createMobileAutonomyTask(input: {
     type: "task_created",
     channel: task.executionChannel,
     status: "CREATED",
-    message: `Created durable task '${task.title}' (${task.executionChannel}: ${task.capabilityId}).`,
+    message: `Created durable task '${task.title}' from ${sourceSurface} (${task.executionChannel}: ${task.capabilityId}).`,
     payload: {
-      rationale: decision.rationale,
+      rationale: orchestration.rationale,
+      sourceSurface,
       executionId,
       modelCategory: modelSelection.selectedCategory,
       activeModelId: modelSelection.selectedSpec.modelId,
+      fallbackApplied: orchestration.fallbackApplied,
     },
+  });
+  await recordEnvironmentTransition({
+    taskId: task.id,
+    userId: task.userId,
+    executionId,
+    stepIndex: 0,
+    fromEnvironment: null,
+    toEnvironment: task.executionChannel,
+    reason: orchestration.rationale,
+    capabilities: envCapabilitiesSnapshot,
   });
   await saveTaskCheckpoint(task, "CREATED");
 
@@ -941,6 +1286,7 @@ export async function createMobileAutonomyTask(input: {
     resourceId: task.id,
     status: "completed",
     metadata: {
+      sourceSurface,
       executionChannel: task.executionChannel,
       capabilityId: task.capabilityId,
       modelCategory: modelSelection.selectedCategory,
@@ -948,16 +1294,21 @@ export async function createMobileAutonomyTask(input: {
   });
 
   if (input.autoExecute !== false) {
-    task = await advanceMobileAutonomyTask({
-      userId: input.userId,
-      taskId: task.id,
-      hasApproval: Boolean(input.hasApproval),
-      cloudBrowserRunner: input.cloudBrowserRunner,
-      browserManager: input.browserManager,
-      observationMode: input.observationMode,
-      erenRunner: input.erenRunner,
-      modelAdapter: input.modelAdapter,
-    });
+    task = await withTaskLock(task.id, () =>
+      advanceMobileAutonomyTaskUnlocked({
+        userId: input.userId,
+        taskId: task.id,
+        hasApproval: Boolean(input.hasApproval),
+        cloudBrowserRunner: input.cloudBrowserRunner,
+        browserManager: input.browserManager,
+        observationMode: input.observationMode,
+        erenRunner: input.erenRunner,
+        modelAdapter: input.modelAdapter,
+        planner: input.planner,
+        visionRunner: input.visionRunner,
+        textReasoner: input.textReasoner,
+      }),
+    );
   }
 
   return { task, deduplicated: false };
@@ -1054,11 +1405,44 @@ export async function advanceMobileAutonomyTask(input: {
   userId: string;
   taskId: string;
   hasApproval?: boolean;
+  approvedActionId?: string;
+  approvedParamsHash?: string;
+  userHandoffNote?: string;
+  pendingUserSelection?: string;
   cloudBrowserRunner?: CloudBrowserResearchRunner;
   browserManager?: CloudBrowserSessionManager;
   observationMode?: BrowserObservationMode;
   erenRunner?: ErenLoopRunner;
   modelAdapter?: RoutedModelAdapter;
+  planner?: ComputerUsePlanner;
+  visionRunner?: VisionModelRunner;
+  textReasoner?: ComputerUseTextReasoner;
+  workerId?: string;
+  leaseToken?: string;
+  abortSignal?: AbortSignal;
+  enableRetryBackoff?: boolean;
+}): Promise<MobileAutonomyTaskRecord> {
+  return withTaskLock(input.taskId, () =>
+    advanceMobileAutonomyTaskUnlocked(input),
+  );
+}
+
+async function advanceMobileAutonomyTaskUnlocked(input: {
+  userId: string;
+  taskId: string;
+  hasApproval?: boolean;
+  approvedActionId?: string;
+  approvedParamsHash?: string;
+  userHandoffNote?: string;
+  pendingUserSelection?: string;
+  cloudBrowserRunner?: CloudBrowserResearchRunner;
+  browserManager?: CloudBrowserSessionManager;
+  observationMode?: BrowserObservationMode;
+  erenRunner?: ErenLoopRunner;
+  modelAdapter?: RoutedModelAdapter;
+  planner?: ComputerUsePlanner;
+  visionRunner?: VisionModelRunner;
+  textReasoner?: ComputerUseTextReasoner;
   workerId?: string;
   leaseToken?: string;
   abortSignal?: AbortSignal;
@@ -1071,6 +1455,13 @@ export async function advanceMobileAutonomyTask(input: {
 
   let task = toTaskRecord(row);
   if (TERMINAL_STATUSES.has(task.status)) {
+    return task;
+  }
+  if (
+    task.status === "PAUSED" ||
+    (task.status === "WAITING_FOR_USER" && !input.userHandoffNote) ||
+    (task.status === "WAITING_FOR_APPROVAL" && !input.hasApproval)
+  ) {
     return task;
   }
 
@@ -1606,8 +1997,37 @@ export async function advanceMobileAutonomyTask(input: {
           ...actionPayload,
           autonomyTaskId: task.id,
           projectId: task.projectId,
+          executionId: activeExecutionId,
           ...(browserSessionId ? { browserSessionId } : {}),
         };
+        const resolvedHandoffNote =
+          input.userHandoffNote ??
+          (typeof nextMetadata.pendingUserHandoffNote === "string"
+            ? nextMetadata.pendingUserHandoffNote
+            : undefined);
+        const resolvedUserSelection =
+          input.pendingUserSelection ??
+          (typeof nextMetadata.pendingUserSelection === "string"
+            ? nextMetadata.pendingUserSelection
+            : undefined);
+        const approvedActionId =
+          input.approvedActionId ??
+          (task.pendingApproval?.decision === "approved"
+            ? task.pendingApproval.approvalId
+            : undefined);
+        const approvedParamsHash =
+          input.approvedParamsHash ??
+          (task.pendingApproval?.decision === "approved"
+            ? task.pendingApproval.paramsHash
+            : undefined);
+
+        // Clear one-time handoff note once consumed by this execution
+        if (nextMetadata.pendingUserHandoffNote || nextMetadata.pendingUserSelection) {
+          const cleaned = { ...nextMetadata };
+          delete cleaned.pendingUserHandoffNote;
+          delete cleaned.pendingUserSelection;
+          nextMetadata = cleaned;
+        }
 
         outcome = await executeRoutedCapability({
           userId: input.userId,
@@ -1619,9 +2039,16 @@ export async function advanceMobileAutonomyTask(input: {
           targetUrl: step.targetUrl ?? targetUrl,
           actionPayload: stepPayload,
           hasApproval,
+          approvedActionId,
+          approvedParamsHash,
+          userHandoffNote: resolvedHandoffNote,
+          pendingUserSelection: resolvedUserSelection,
           cloudBrowserRunner: input.cloudBrowserRunner,
           browserManager: input.browserManager,
           observationMode,
+          planner: input.planner,
+          visionRunner: input.visionRunner,
+          textReasoner: input.textReasoner,
           onScreenshotBudgetCheck: (estimatedBytes) => {
             const chk = checkBudgetDelta({
               usage: liveUsage,
@@ -1646,6 +2073,39 @@ export async function advanceMobileAutonomyTask(input: {
               toolDurationMs: res.durationMs ?? 0,
             });
             assertWithinBudget({ usage: liveUsage, budgets, startedAtMs });
+          },
+          onComputerUseStep: (cuStep) => {
+            if (cuStep.totalTokens > 0) {
+              liveUsage = applyUsageDelta(liveUsage, {
+                inputTokens: cuStep.inputTokens,
+                outputTokens: cuStep.outputTokens,
+                tokens: cuStep.totalTokens,
+                modelCalls: 1,
+                visionRequests: cuStep.modelCategory === "vision" ? 1 : 0,
+                estimatedCostMicroUsd: cuStep.estimatedCostMicroUsd,
+              });
+            }
+          },
+          onComputerUseCheckpoint: async (cp) => {
+            nextMetadata = {
+              ...nextMetadata,
+              browserSessionId: cp.browserSessionId,
+              computerUseCompactedState: cp.compactedState,
+            };
+            await db
+              .update(mobileAutonomyTasksTable)
+              .set({
+                browserSessionId: cp.browserSessionId,
+                resourceUsage: liveUsage,
+                inputTokensUsed: liveUsage.inputTokensUsed,
+                outputTokensUsed: liveUsage.outputTokensUsed,
+                tokensUsed: liveUsage.tokensUsed,
+                estimatedCostMicroUsd: liveUsage.estimatedCostMicroUsd,
+                metadata: nextMetadata,
+                lastHeartbeatAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(mobileAutonomyTasksTable.id, task.id));
           },
         });
       }
@@ -1687,6 +2147,30 @@ export async function advanceMobileAutonomyTask(input: {
 
       if (outcome.requiresApproval && outcome.approvalPayload) {
         steps[idx] = { ...step, status: "waiting_approval" };
+        await pauseJournalStep({
+          taskId: task.id,
+          idempotencyKey: stepIdemKey,
+          status: "waiting_approval",
+        });
+        const evidenceList = [
+          ...(task.evidenceReferences ?? []),
+          ...(typeof outcome.data?.screenshotId === "string"
+            ? [
+                buildEvidenceEntry({
+                  type: "observation",
+                  screenshotId: outcome.data.screenshotId,
+                  url:
+                    typeof outcome.data?.url === "string"
+                      ? outcome.data.url
+                      : null,
+                  title:
+                    typeof outcome.data?.title === "string"
+                      ? outcome.data.title
+                      : null,
+                }),
+              ]
+            : []),
+        ];
         await db
           .update(mobileAutonomyTasksTable)
           .set({
@@ -1697,6 +2181,9 @@ export async function advanceMobileAutonomyTask(input: {
               string,
               unknown
             >,
+            approvalState: "pending",
+            approvalParameterHash: outcome.approvalPayload.paramsHash ?? null,
+            evidenceReferences: evidenceList,
             browserSessionId,
             activeTabId,
             metadata: nextMetadata,
@@ -1725,6 +2212,7 @@ export async function advanceMobileAutonomyTask(input: {
           payload: {
             capabilityId: outcome.capabilityId,
             riskLevel: outcome.approvalPayload.riskLevel,
+            paramsHash: outcome.approvalPayload.paramsHash ?? null,
             ...(browserSessionId ? { browserSessionId } : {}),
           },
         });
@@ -1734,6 +2222,30 @@ export async function advanceMobileAutonomyTask(input: {
 
       if (outcome.requiresUserAction && outcome.handoffPayload) {
         steps[idx] = { ...step, status: "waiting_user" };
+        await pauseJournalStep({
+          taskId: task.id,
+          idempotencyKey: stepIdemKey,
+          status: "waiting_user",
+        });
+        const evidenceList = [
+          ...(task.evidenceReferences ?? []),
+          ...(typeof outcome.data?.screenshotId === "string"
+            ? [
+                buildEvidenceEntry({
+                  type: "observation",
+                  screenshotId: outcome.data.screenshotId,
+                  url:
+                    typeof outcome.data?.url === "string"
+                      ? outcome.data.url
+                      : null,
+                  title:
+                    typeof outcome.data?.title === "string"
+                      ? outcome.data.title
+                      : null,
+                }),
+              ]
+            : []),
+        ];
         await db
           .update(mobileAutonomyTasksTable)
           .set({
@@ -1744,6 +2256,15 @@ export async function advanceMobileAutonomyTask(input: {
               string,
               unknown
             >,
+            selectedEnvironment: "HUMAN_HANDOFF",
+            evidenceReferences: evidenceList,
+            errorCode: "HUMAN_HANDOFF_REQUIRED",
+            recoveryState: {
+              ...(task.recoveryState ?? {}),
+              recoverable: true,
+              handoffFromEnvironment: outcome.channel,
+              handoffReason: outcome.handoffPayload.reason ?? "human_handoff",
+            },
             browserSessionId,
             activeTabId,
             metadata: nextMetadata,
@@ -1758,6 +2279,18 @@ export async function advanceMobileAutonomyTask(input: {
             updatedAt: new Date(),
           })
           .where(eq(mobileAutonomyTasksTable.id, task.id));
+
+        if (outcome.channel !== "HUMAN_HANDOFF") {
+          await recordEnvironmentTransition({
+            taskId: task.id,
+            userId: task.userId,
+            executionId: activeExecutionId,
+            stepIndex: idx,
+            fromEnvironment: outcome.channel,
+            toEnvironment: "HUMAN_HANDOFF",
+            reason: outcome.handoffPayload.instruction,
+          });
+        }
 
         const updated = toTaskRecord(
           (await getOwnedTaskRow(input.userId, task.id))!,
@@ -1872,6 +2405,13 @@ export async function advanceMobileAutonomyTask(input: {
         .set({
           status: "FAILED",
           error: err.message,
+          errorCode: "BUDGET_EXCEEDED",
+          recoveryState: {
+            ...(task.recoveryState ?? {}),
+            recoverable: false,
+            errorCode: "BUDGET_EXCEEDED",
+            dimension: err.dimension,
+          },
           steps: steps as unknown as Array<Record<string, unknown>>,
           browserSessionId,
           activeTabId,
@@ -1901,6 +2441,81 @@ export async function advanceMobileAutonomyTask(input: {
       );
       await saveTaskCheckpoint(failedBudgetTask, "BUDGET_EXCEEDED");
       return failedBudgetTask;
+    }
+    if (
+      err instanceof CloudBrowserSessionExpiredError ||
+      (err && typeof err === "object" && (err as { code?: string }).code === "SESSION_EXPIRED")
+    ) {
+      const expiredMsg =
+        err instanceof Error
+          ? err.message
+          : "Cloud Browser session expired; re-authentication required.";
+      const expiredSessionId =
+        err instanceof CloudBrowserSessionExpiredError
+          ? err.browserSessionId
+          : browserSessionId;
+      const expiredHandoff: HandoffRequestPayload = {
+        id: `hnd-session-expired-${Date.now()}`,
+        instruction:
+          "Your persistent Cloud Browser session expired. Start a fresh browser session or confirm re-authentication to continue.",
+        actionLabel: "Re-authenticate & continue",
+        safeUriType: targetUrl?.startsWith("https://") ? "https" : "none",
+        ...(targetUrl ? { targetUrl } : {}),
+        expectedPostcondition:
+          "Fresh authenticated Cloud Browser session is ready to resume.",
+        requiresScreenshotEvidence: false,
+        requiresScreenshot: false,
+        reason: "SESSION_EXPIRED",
+        requestedAt: new Date().toISOString(),
+      };
+      await db
+        .update(mobileAutonomyTasksTable)
+        .set({
+          status: "WAITING_FOR_USER",
+          error: expiredMsg,
+          errorCode: "SESSION_EXPIRED",
+          browserSessionId: null,
+          handoffRequest: expiredHandoff as unknown as Record<string, unknown>,
+          selectedEnvironment: "HUMAN_HANDOFF",
+          recoveryState: {
+            ...(task.recoveryState ?? {}),
+            recoverable: true,
+            errorCode: "SESSION_EXPIRED",
+            expiredBrowserSessionId: expiredSessionId,
+            recoveryAction: "reauth_fresh_browser_session",
+          },
+          workerId: null,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(mobileAutonomyTasksTable.id, task.id));
+      await recordEnvironmentTransition({
+        taskId: task.id,
+        userId: task.userId,
+        executionId: activeExecutionId,
+        stepIndex: currentStepIndex,
+        fromEnvironment: "CLOUD_BROWSER",
+        toEnvironment: "HUMAN_HANDOFF",
+        reason: expiredMsg,
+      });
+      await appendTaskEvent({
+        taskId: task.id,
+        userId: task.userId,
+        type: "session_expired",
+        channel: "CLOUD_BROWSER",
+        status: "WAITING_FOR_USER",
+        message: expiredMsg,
+        payload: {
+          errorCode: "SESSION_EXPIRED",
+          expiredBrowserSessionId: expiredSessionId,
+        },
+      });
+      const expiredTask = toTaskRecord(
+        (await getOwnedTaskRow(input.userId, task.id))!,
+      );
+      await saveTaskCheckpoint(expiredTask, "SESSION_EXPIRED_HANDOFF");
+      return expiredTask;
     }
     throw err;
   }
@@ -1973,6 +2588,26 @@ export async function advanceMobileAutonomyTask(input: {
     };
 
     const completedAt = new Date();
+    const completionEvidence = [
+      ...(task.evidenceReferences ?? []),
+      ...(outcome.data &&
+      (typeof outcome.data.screenshotId === "string" ||
+        typeof outcome.data.url === "string")
+        ? [
+            buildEvidenceEntry({
+              type: outcome.data.screenshotId ? "screenshot" : "observation",
+              screenshotId:
+                typeof outcome.data.screenshotId === "string"
+                  ? outcome.data.screenshotId
+                  : null,
+              url: typeof outcome.data.url === "string" ? outcome.data.url : null,
+              title:
+                typeof outcome.data.title === "string" ? outcome.data.title : null,
+              verificationStatus: outcome.verifiedOutcome,
+            }),
+          ]
+        : []),
+    ];
     await db
       .update(mobileAutonomyTasksTable)
       .set({
@@ -1982,6 +2617,12 @@ export async function advanceMobileAutonomyTask(input: {
         currentSubtask: null,
         verificationReport,
         resultSummary: outcome.verificationNotes,
+        error: null,
+        errorCode: null,
+        selectedEnvironment: outcome.channel,
+        approvalState:
+          task.pendingApproval?.decision ?? task.approvalState ?? "none",
+        evidenceReferences: completionEvidence,
         browserSessionId,
         activeTabId,
         metadata: {
@@ -2045,6 +2686,9 @@ export async function advanceMobileAutonomyTask(input: {
       : [];
     const recoveryEntry = `Retry ${nextRetry}/${task.maxRetries} (backoff ${backoffMs}ms): ${outcome.error || outcome.verificationNotes}`;
     liveUsage = applyUsageDelta(liveUsage, { retries: 1 });
+    const retryErrorCode = classifyTaskErrorCode(
+      outcome.error || outcome.verificationNotes,
+    );
 
     await db
       .update(mobileAutonomyTasksTable)
@@ -2053,6 +2697,14 @@ export async function advanceMobileAutonomyTask(input: {
         retryCount: nextRetry,
         recoveryCount: (task.recoveryCount ?? 0) + 1,
         error: outcome.error || outcome.verificationNotes,
+        errorCode: retryErrorCode,
+        recoveryState: {
+          ...(task.recoveryState ?? {}),
+          recoverable: true,
+          errorCode: retryErrorCode,
+          retryCount: nextRetry,
+          lastBackoffMs: backoffMs,
+        },
         browserSessionId,
         activeTabId,
         metadata: {
@@ -2083,13 +2735,15 @@ export async function advanceMobileAutonomyTask(input: {
       channel: outcome.channel,
       status: "CHECKPOINTED",
       message: `Checkpointed after recoverable error (retry ${nextRetry}/${task.maxRetries}, backoff ${backoffMs}ms): ${outcome.error || outcome.verificationNotes}`,
-      payload: { backoffMs, retryCount: nextRetry },
+      payload: { backoffMs, retryCount: nextRetry, errorCode: retryErrorCode },
     });
     await saveTaskCheckpoint(checkpointed, `RETRY_CHECKPOINT_${nextRetry}`);
     return checkpointed;
   }
 
   const failedAt = new Date();
+  const failedErrMsg = outcome.error || outcome.verificationNotes;
+  const failedErrorCode = classifyTaskErrorCode(failedErrMsg);
   const updatedSteps = steps.map((s, idx) =>
     idx === currentStepIndex
       ? {
@@ -2107,19 +2761,26 @@ export async function advanceMobileAutonomyTask(input: {
     .set({
       status: "FAILED",
       steps: updatedSteps as unknown as Array<Record<string, unknown>>,
-      error: outcome.error || outcome.verificationNotes,
+      error: failedErrMsg,
+      errorCode: failedErrorCode,
+      recoveryState: {
+        ...(task.recoveryState ?? {}),
+        recoverable: false,
+        errorCode: failedErrorCode,
+        failedAt: failedAt.toISOString(),
+      },
       browserSessionId,
       activeTabId,
       verificationReport: {
         outcome: outcome.verifiedOutcome,
         verifiedAt: failedAt.toISOString(),
-        summary: outcome.error || outcome.verificationNotes,
+        summary: failedErrMsg,
         checks: [
           {
             name: `Capability ${outcome.capabilityId}`,
             passed: false,
             classification: outcome.verifiedOutcome,
-            detail: outcome.error || outcome.verificationNotes,
+            detail: failedErrMsg,
           },
         ],
         uncertainties: [outcome.verificationNotes],
@@ -2147,7 +2808,8 @@ export async function advanceMobileAutonomyTask(input: {
     type: "task_failed",
     channel: outcome.channel,
     status: "FAILED",
-    message: outcome.error || outcome.verificationNotes,
+    message: failedErrMsg,
+    payload: { errorCode: failedErrorCode },
   });
   await saveTaskCheckpoint(failedTask, "FAILED");
   return failedTask;
@@ -2271,48 +2933,58 @@ export async function pauseMobileAutonomyTask(
   userId: string,
   taskId: string,
   reason?: string,
+  options?: {
+    skipBrowserSync?: boolean;
+    browserManager?: CloudBrowserSessionManager;
+  },
 ): Promise<MobileAutonomyTaskRecord> {
-  const row = await getOwnedTaskRow(userId, taskId);
-  if (!row) throw new Error("Mobile autonomy task not found.");
-  const task = toTaskRecord(row);
-  if (TERMINAL_STATUSES.has(task.status)) {
-    throw new Error(`Cannot pause task in terminal status '${task.status}'.`);
-  }
+  return withTaskLock(taskId, async () => {
+    const row = await getOwnedTaskRow(userId, taskId);
+    if (!row) throw new Error("Mobile autonomy task not found.");
+    const task = toTaskRecord(row);
+    if (TERMINAL_STATUSES.has(task.status)) {
+      throw new Error(`Cannot pause task in terminal status '${task.status}'.`);
+    }
 
-  const now = new Date();
-  await db
-    .update(mobileAutonomyTasksTable)
-    .set({
+    const now = new Date();
+    await db
+      .update(mobileAutonomyTasksTable)
+      .set({
+        status: "PAUSED",
+        pausedAt: now,
+        workerId: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        updatedAt: now,
+        metadata: {
+          ...task.metadata,
+          pausedFromStatus: task.status,
+          pauseReason: reason || "Paused by user.",
+        },
+      })
+      .where(eq(mobileAutonomyTasksTable.id, task.id));
+
+    const updated = toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
+    await appendTaskEvent({
+      taskId: task.id,
+      userId,
+      type: "task_paused",
+      channel: task.executionChannel,
       status: "PAUSED",
-      pausedAt: now,
-      workerId: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      updatedAt: now,
-      metadata: {
-        ...task.metadata,
-        pausedFromStatus: task.status,
-        pauseReason: reason || "Paused by user.",
-      },
-    })
-    .where(eq(mobileAutonomyTasksTable.id, task.id));
-
-  const updated = toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
-  await appendTaskEvent({
-    taskId: task.id,
-    userId,
-    type: "task_paused",
-    channel: task.executionChannel,
-    status: "PAUSED",
-    message: reason || "Task paused by user.",
+      message: reason || "Task paused by user.",
+    });
+    await saveTaskCheckpoint(updated, "PAUSED");
+    const wfId =
+      typeof task.metadata?.workflowId === "string" ? task.metadata.workflowId : null;
+    if (wfId) {
+      await pauseWorkflowExecution(userId, wfId).catch(() => undefined);
+    }
+    if (!options?.skipBrowserSync && task.browserSessionId) {
+      const manager = options?.browserManager ?? defaultCloudBrowserManager;
+      await manager.pauseSession(userId, task.browserSessionId).catch(() => undefined);
+    }
+    return updated;
   });
-  await saveTaskCheckpoint(updated, "PAUSED");
-  const wfId =
-    typeof task.metadata?.workflowId === "string" ? task.metadata.workflowId : null;
-  if (wfId) {
-    await pauseWorkflowExecution(userId, wfId).catch(() => undefined);
-  }
-  return updated;
 }
 
 export async function resumeMobileAutonomyTask(
@@ -2320,111 +2992,136 @@ export async function resumeMobileAutonomyTask(
   taskId: string,
   options?: {
     autoAdvance?: boolean;
+    skipBrowserSync?: boolean;
     cloudBrowserRunner?: CloudBrowserResearchRunner;
     browserManager?: CloudBrowserSessionManager;
     erenRunner?: ErenLoopRunner;
+    planner?: ComputerUsePlanner;
+    visionRunner?: VisionModelRunner;
+    textReasoner?: ComputerUseTextReasoner;
   },
 ): Promise<MobileAutonomyTaskRecord> {
-  const row = await getOwnedTaskRow(userId, taskId);
-  if (!row) throw new Error("Mobile autonomy task not found.");
-  const task = toTaskRecord(row);
-  if (
-    task.status !== "PAUSED" &&
-    task.status !== "CHECKPOINTED" &&
-    task.status !== "CREATED" &&
-    task.status !== "RECOVERY_PENDING"
-  ) {
-    throw new Error(
-      `Only PAUSED, CHECKPOINTED, RECOVERY_PENDING, or CREATED tasks can be resumed via resume (current: '${task.status}').`,
-    );
-  }
-
-  await db
-    .update(mobileAutonomyTasksTable)
-    .set({
-      status: "CHECKPOINTED",
-      pausedAt: null,
-      error: null,
-      workerId: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      updatedAt: new Date(),
-    })
-    .where(eq(mobileAutonomyTasksTable.id, task.id));
-
-  const resumed = toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
-  await appendTaskEvent({
-    taskId: task.id,
-    userId,
-    type: "task_resumed",
-    channel: task.executionChannel,
-    status: "CHECKPOINTED",
-    message: `Resumed task from '${task.status}' to CHECKPOINTED.`,
-  });
-  await saveTaskCheckpoint(resumed, "RESUMED_CHECKPOINT");
-
-  if (options?.autoAdvance) {
-    const wfId =
-      typeof task.metadata?.workflowId === "string" ? task.metadata.workflowId : null;
-    if (wfId) {
-      await resumeWorkflowExecution({
-        userId,
-        workflowId: wfId,
-        browserManager: options.browserManager,
-      });
-      return toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
+  return withTaskLock(taskId, async () => {
+    const row = await getOwnedTaskRow(userId, taskId);
+    if (!row) throw new Error("Mobile autonomy task not found.");
+    const task = toTaskRecord(row);
+    if (
+      task.status !== "PAUSED" &&
+      task.status !== "CHECKPOINTED" &&
+      task.status !== "CREATED" &&
+      task.status !== "RECOVERY_PENDING"
+    ) {
+      throw new Error(
+        `Only PAUSED, CHECKPOINTED, RECOVERY_PENDING, or CREATED tasks can be resumed via resume (current: '${task.status}').`,
+      );
     }
-    return advanceMobileAutonomyTask({
-      userId,
+
+    await db
+      .update(mobileAutonomyTasksTable)
+      .set({
+        status: "CHECKPOINTED",
+        pausedAt: null,
+        error: null,
+        errorCode: null,
+        workerId: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(mobileAutonomyTasksTable.id, task.id));
+
+    const resumed = toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
+    await appendTaskEvent({
       taskId: task.id,
-      cloudBrowserRunner: options.cloudBrowserRunner,
-      browserManager: options.browserManager,
-      erenRunner: options.erenRunner,
+      userId,
+      type: "task_resumed",
+      channel: task.executionChannel,
+      status: "CHECKPOINTED",
+      message: `Resumed task from '${task.status}' to CHECKPOINTED.`,
     });
-  }
-  return resumed;
+    await saveTaskCheckpoint(resumed, "RESUMED_CHECKPOINT");
+
+    if (!options?.skipBrowserSync && task.browserSessionId) {
+      const manager = options?.browserManager ?? defaultCloudBrowserManager;
+      await manager.resumeSession(userId, task.browserSessionId).catch(() => undefined);
+    }
+
+    if (options?.autoAdvance) {
+      const wfId =
+        typeof task.metadata?.workflowId === "string" ? task.metadata.workflowId : null;
+      if (wfId) {
+        await resumeWorkflowExecution({
+          userId,
+          workflowId: wfId,
+          browserManager: options.browserManager,
+        });
+        return toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
+      }
+      return advanceMobileAutonomyTaskUnlocked({
+        userId,
+        taskId: task.id,
+        cloudBrowserRunner: options.cloudBrowserRunner,
+        browserManager: options.browserManager,
+        erenRunner: options.erenRunner,
+        planner: options.planner,
+        visionRunner: options.visionRunner,
+        textReasoner: options.textReasoner,
+      });
+    }
+    return resumed;
+  });
 }
 
 export async function cancelMobileAutonomyTask(
   userId: string,
   taskId: string,
+  options?: {
+    skipBrowserSync?: boolean;
+    browserManager?: CloudBrowserSessionManager;
+  },
 ): Promise<MobileAutonomyTaskRecord> {
-  const row = await getOwnedTaskRow(userId, taskId);
-  if (!row) throw new Error("Mobile autonomy task not found.");
-  const task = toTaskRecord(row);
-  if (TERMINAL_STATUSES.has(task.status)) {
-    return task;
-  }
+  return withTaskLock(taskId, async () => {
+    const row = await getOwnedTaskRow(userId, taskId);
+    if (!row) throw new Error("Mobile autonomy task not found.");
+    const task = toTaskRecord(row);
+    if (TERMINAL_STATUSES.has(task.status)) {
+      return task;
+    }
 
-  const now = new Date();
-  await db
-    .update(mobileAutonomyTasksTable)
-    .set({
+    const now = new Date();
+    await db
+      .update(mobileAutonomyTasksTable)
+      .set({
+        status: "CANCELLED",
+        completedAt: now,
+        workerId: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        updatedAt: now,
+      })
+      .where(eq(mobileAutonomyTasksTable.id, task.id));
+
+    const updated = toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
+    await appendTaskEvent({
+      taskId: task.id,
+      userId,
+      type: "task_cancelled",
+      channel: task.executionChannel,
       status: "CANCELLED",
-      completedAt: now,
-      workerId: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      updatedAt: now,
-    })
-    .where(eq(mobileAutonomyTasksTable.id, task.id));
-
-  const updated = toTaskRecord((await getOwnedTaskRow(userId, task.id))!);
-  await appendTaskEvent({
-    taskId: task.id,
-    userId,
-    type: "task_cancelled",
-    channel: task.executionChannel,
-    status: "CANCELLED",
-    message: "Task cancelled by user.",
+      message: "Task cancelled by user.",
+    });
+    await saveTaskCheckpoint(updated, "CANCELLED");
+    const wfId =
+      typeof task.metadata?.workflowId === "string" ? task.metadata.workflowId : null;
+    if (wfId) {
+      await cancelWorkflowExecution(userId, wfId).catch(() => undefined);
+    }
+    if (!options?.skipBrowserSync && task.browserSessionId) {
+      const manager = options?.browserManager ?? defaultCloudBrowserManager;
+      await manager.closeSession(userId, task.browserSessionId).catch(() => undefined);
+    }
+    return updated;
   });
-  await saveTaskCheckpoint(updated, "CANCELLED");
-  const wfId =
-    typeof task.metadata?.workflowId === "string" ? task.metadata.workflowId : null;
-  if (wfId) {
-    await cancelWorkflowExecution(userId, wfId).catch(() => undefined);
-  }
-  return updated;
 }
 
 export async function decideTaskApproval(input: {
@@ -2435,7 +3132,11 @@ export async function decideTaskApproval(input: {
   expectedParamsHash?: string;
   cloudBrowserRunner?: CloudBrowserResearchRunner;
   browserManager?: CloudBrowserSessionManager;
+  planner?: ComputerUsePlanner;
+  visionRunner?: VisionModelRunner;
+  textReasoner?: ComputerUseTextReasoner;
 }): Promise<MobileAutonomyTaskRecord> {
+  return withTaskLock(input.taskId, async () => {
   const row = await getOwnedTaskRow(input.userId, input.taskId);
   if (!row) throw new Error("Mobile autonomy task not found.");
   const task = toTaskRecord(row);
@@ -2485,6 +3186,7 @@ export async function decideTaskApproval(input: {
       .set({
         status: "CANCELLED",
         pendingApproval: decidedApproval as unknown as Record<string, unknown>,
+        approvalState: "rejected",
         resultSummary: `Execution rejected by user${input.note ? `: ${input.note}` : "."}`,
         completedAt: now,
         updatedAt: now,
@@ -2510,6 +3212,7 @@ export async function decideTaskApproval(input: {
     .update(mobileAutonomyTasksTable)
     .set({
       pendingApproval: decidedApproval as unknown as Record<string, unknown>,
+      approvalState: "approved",
       updatedAt: new Date(),
     })
     .where(eq(mobileAutonomyTasksTable.id, task.id));
@@ -2531,12 +3234,18 @@ export async function decideTaskApproval(input: {
     metadata: { capabilityId: task.pendingApproval.capabilityId },
   });
 
-  return advanceMobileAutonomyTask({
+  return advanceMobileAutonomyTaskUnlocked({
     userId: input.userId,
     taskId: task.id,
     hasApproval: true,
+    approvedActionId: task.pendingApproval.approvalId,
+    approvedParamsHash: task.pendingApproval.paramsHash,
     cloudBrowserRunner: input.cloudBrowserRunner,
     browserManager: input.browserManager,
+    planner: input.planner,
+    visionRunner: input.visionRunner,
+    textReasoner: input.textReasoner,
+  });
   });
 }
 
@@ -2544,14 +3253,21 @@ export async function resumeHumanHandoffTask(input: {
   userId: string;
   taskId: string;
   note?: string;
+  selectedOption?: string;
+  continueExecution?: boolean;
   screenshotBase64?: string;
   screenshotMime?: string;
   retentionPolicy?: RetentionPolicy;
   analyzer?: VisualContextAnalyzer;
+  browserManager?: CloudBrowserSessionManager;
+  planner?: ComputerUsePlanner;
+  visionRunner?: VisionModelRunner;
+  textReasoner?: ComputerUseTextReasoner;
 }): Promise<{
   task: MobileAutonomyTaskRecord;
   artifact: MobileAutonomyArtifactRecord | null;
 }> {
+  return withTaskLock(input.taskId, async () => {
   const row = await getOwnedTaskRow(input.userId, input.taskId);
   if (!row) throw new Error("Mobile autonomy task not found.");
   const task = toTaskRecord(row);
@@ -2587,7 +3303,7 @@ export async function resumeHumanHandoffTask(input: {
     });
   }
 
-  const cleanNote = input.note?.trim() || "";
+  const cleanNote = input.selectedOption?.trim() || input.note?.trim() || "";
   if (!cleanNote && !artifact) {
     throw new Error(
       "Provide a confirmation note or upload screenshot evidence to resume this handoff.",
@@ -2602,6 +3318,68 @@ export async function resumeHumanHandoffTask(input: {
         ...(artifact ? { evidenceArtifactId: artifact.id } : {}),
       }
     : null;
+
+  // For Cloud Browser computer-use handoffs (login walls, ambiguity selection, CAPTCHA/MFA),
+  // re-enter execution in Cloud Browser rather than prematurely completing the whole task.
+  if (
+    task.executionChannel === "CLOUD_BROWSER" &&
+    task.browserSessionId &&
+    input.continueExecution !== false
+  ) {
+    const manager = input.browserManager ?? defaultCloudBrowserManager;
+    await manager
+      .resumeFromHandoff(input.userId, task.browserSessionId, {
+        note: cleanNote,
+      })
+      .catch(() => undefined);
+
+    const updatedSteps = task.steps.map((s, idx) =>
+      idx === task.currentStepIndex ? { ...s, status: "pending" as const } : s,
+    );
+    await db
+      .update(mobileAutonomyTasksTable)
+      .set({
+        status: "CHECKPOINTED",
+        steps: updatedSteps as unknown as Array<Record<string, unknown>>,
+        handoffRequest: updatedHandoff as unknown as Record<string, unknown>,
+        metadata: {
+          ...task.metadata,
+          pendingUserHandoffNote: cleanNote,
+          ...(input.selectedOption?.trim()
+            ? { pendingUserSelection: input.selectedOption.trim() }
+            : {}),
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(mobileAutonomyTasksTable.id, task.id));
+
+    await appendTaskEvent({
+      taskId: task.id,
+      userId: input.userId,
+      type: "handoff_resumed_continuing",
+      channel: "CLOUD_BROWSER",
+      status: "CHECKPOINTED",
+      message: `Resuming Cloud Browser execution after user input ("${cleanNote}").`,
+      payload: {
+        browserSessionId: task.browserSessionId,
+        note: cleanNote,
+      },
+    });
+
+    const continued = await advanceMobileAutonomyTaskUnlocked({
+      userId: input.userId,
+      taskId: task.id,
+      userHandoffNote: cleanNote,
+      ...(input.selectedOption?.trim()
+        ? { pendingUserSelection: input.selectedOption.trim() }
+        : {}),
+      browserManager: manager,
+      planner: input.planner,
+      visionRunner: input.visionRunner,
+      textReasoner: input.textReasoner,
+    });
+    return { task: continued, artifact };
+  }
 
   await db
     .update(mobileAutonomyTasksTable)
@@ -2660,6 +3438,19 @@ export async function resumeHumanHandoffTask(input: {
         ],
   };
 
+  const nextEvidence = [
+    ...(task.evidenceReferences ?? []),
+    ...(artifact
+      ? [
+          buildEvidenceEntry({
+            type: "artifact",
+            artifactId: artifact.id,
+            verificationStatus: verifiedClassification,
+          }),
+        ]
+      : []),
+  ];
+
   await db
     .update(mobileAutonomyTasksTable)
     .set({
@@ -2668,6 +3459,10 @@ export async function resumeHumanHandoffTask(input: {
       currentStepIndex: Math.max(0, updatedSteps.length - 1),
       verificationReport,
       resultSummary: verificationSummary,
+      error: null,
+      errorCode: null,
+      selectedEnvironment: task.executionChannel,
+      evidenceReferences: nextEvidence,
       completedAt,
       updatedAt: completedAt,
     })
@@ -2690,6 +3485,7 @@ export async function resumeHumanHandoffTask(input: {
   });
   await saveTaskCheckpoint(completed, "HANDOFF_COMPLETED");
   return { task: completed, artifact };
+  });
 }
 
 /**

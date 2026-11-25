@@ -80,6 +80,7 @@ export interface HandoffRequestPayload {
   requiresScreenshotEvidence: boolean;
   requiresScreenshot?: boolean;
   reason?: string;
+  candidates?: Array<{ label: string; detail?: string; target?: string }>;
   requestedAt: string;
   resumedAt?: string;
   userNote?: string;
@@ -166,6 +167,34 @@ export interface MobileAutonomyTaskRecord {
   error: string | null;
   lastError: string | null;
   metadata: Record<string, unknown>;
+  // Phase 6C Shared Dual-Environment Contract
+  sourceSurface: "website" | "pwa" | "api";
+  selectedEnvironment: ExecutionChannel;
+  environmentCapabilities: Record<string, unknown>;
+  checkpointId: string | null;
+  approvalState: string;
+  approvalParameterHash: string | null;
+  evidenceReferences: Array<Record<string, unknown>>;
+  errorCode: string | null;
+  recoveryState: Record<string, unknown>;
+  // Canonical Shared Contract aliases for cross-surface consumers (Website <-> PWA <-> API)
+  task_id: string;
+  user_id: string;
+  intent: string;
+  selected_environment: ExecutionChannel;
+  environment_capabilities: Record<string, unknown>;
+  task_status: MobileAutonomyTaskStatus;
+  current_step: string | null;
+  checkpoint_id: string | null;
+  browser_session_id: string | null;
+  approval_state: string;
+  approval_parameter_hash: string | null;
+  evidence_references: Array<Record<string, unknown>>;
+  error_code: string | null;
+  recovery_state: Record<string, unknown>;
+  source_surface: "website" | "pwa" | "api";
+  created_at: string;
+  updated_at: string;
   createdAt: string;
   updatedAt: string;
   startedAt: string | null;
