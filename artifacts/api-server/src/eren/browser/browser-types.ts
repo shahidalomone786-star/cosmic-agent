@@ -81,6 +81,23 @@ export interface AccessibilityNodeSummary {
   children?: AccessibilityNodeSummary[];
 }
 
+export interface DomActiveInputElement {
+  tag: string;
+  role: string;
+  accessibleName: string;
+  inputType?: string;
+  isSensitive: boolean;
+  boundingBox: BrowserBoundingBox;
+}
+
+export interface DomCanvasSurface {
+  index: number;
+  id?: string;
+  contextType: "2d" | "webgl" | "webgl2" | "unknown";
+  boundingBox: BrowserBoundingBox;
+  visible: boolean;
+}
+
 export interface DomIntelligenceSnapshot {
   url: string;
   title: string;
@@ -92,6 +109,8 @@ export interface DomIntelligenceSnapshot {
   formValidationErrors: string[];
   interactiveElements: DomInteractiveElement[];
   accessibilityTree?: AccessibilityNodeSummary | null;
+  activeInputElement?: DomActiveInputElement | null;
+  canvases?: DomCanvasSurface[];
   signals: {
     hasPasswordField: boolean;
     captchaDetected: boolean;
@@ -99,6 +118,7 @@ export interface DomIntelligenceSnapshot {
     mfaDetected: boolean;
     mfaReasons: string[];
     loginWallDetected: boolean;
+    hasCanvasSurface?: boolean;
   };
 }
 
@@ -166,6 +186,7 @@ export interface BrowserObservationSnapshot {
   capturedAt: string;
   dom: DomIntelligenceSnapshot;
   network: NetworkIntelligenceSnapshot;
+  ocrTextExcerpt?: string;
   untrustedPageContext: string;
   visualUnderstanding?: VisualPageSummary;
 }
@@ -176,6 +197,7 @@ export interface VisualDetectedElement {
   role: string;
   x?: number;
   y?: number;
+  boundingBox?: BrowserBoundingBox;
   confidence?: number;
 }
 
@@ -204,6 +226,7 @@ export interface GroundedCoordinateTarget {
   url: string;
   x: number;
   y: number;
+  boundingBox?: BrowserBoundingBox;
 }
 
 export interface GroundedElementResolution {
@@ -213,6 +236,7 @@ export interface GroundedElementResolution {
   targetDescription: string;
   element?: DomInteractiveElement;
   coordinate?: GroundedCoordinateTarget;
+  boundingBox?: BrowserBoundingBox;
   modelUsed?: string;
   latencyMs: number;
   inputTokens?: number;
@@ -229,13 +253,22 @@ export interface GroundedElementResolution {
 export type BrowserActionType =
   | "open_session"
   | "navigate"
+  | "go_back"
+  | "go_forward"
+  | "refresh"
   | "observe"
   | "click"
+  | "double_click"
+  | "right_click"
+  | "hover"
+  | "mouse_move"
+  | "mouse_drag"
   | "type"
   | "fill"
   | "fill_form"
   | "select"
   | "press"
+  | "keyboard_shortcut"
   | "submit"
   | "scroll"
   | "wait"
@@ -243,9 +276,139 @@ export type BrowserActionType =
   | "tab_switch"
   | "tab_close"
   | "screenshot"
+  | "computer_use"
   | "pause"
   | "resume"
   | "close";
+
+export type LiveTransportMode =
+  | "websocket_adaptive_jpeg"
+  | "sse_fallback";
+
+export interface BrowserOverlayState {
+  viewport: { width: number; height: number };
+  activeTabId: string;
+  cursor?: { x: number; y: number; timestamp: string };
+  lastClick?: {
+    x: number;
+    y: number;
+    button: "left" | "right" | "middle";
+    clickCount: number;
+    label?: string;
+    timestamp: string;
+  };
+  scroll?: {
+    direction: "down" | "up" | "left" | "right" | "top" | "bottom";
+    deltaX: number;
+    deltaY: number;
+    scrollX: number;
+    scrollY: number;
+    timestamp: string;
+  };
+  drag?: {
+    fromX: number;
+    fromY: number;
+    toX: number;
+    toY: number;
+    label?: string;
+    timestamp: string;
+  };
+  keyboard?: {
+    kind: "type" | "fill" | "press" | "shortcut";
+    label: string;
+    isSensitive?: boolean;
+    timestamp: string;
+  };
+  activeInputElement?: DomActiveInputElement | null;
+  navigation?: {
+    url: string;
+    title: string;
+    transitionType:
+      | "navigate"
+      | "back"
+      | "forward"
+      | "refresh"
+      | "tab_switch"
+      | "tab_open"
+      | "page_load";
+    timestamp: string;
+  };
+  updatedAt: string;
+}
+
+export type BrowserTimelineEventType =
+  | "browser_opened"
+  | "page_loading"
+  | "screenshot_captured"
+  | "visual_observation_completed"
+  | "mouse_moved"
+  | "element_clicked"
+  | "double_clicked"
+  | "right_clicked"
+  | "drag_performed"
+  | "text_typed"
+  | "page_scrolled"
+  | "back_navigation"
+  | "forward_navigation"
+  | "refresh"
+  | "tab_opened"
+  | "tab_switched"
+  | "tab_closed"
+  | "action_verified"
+  | "human_approval_requested"
+  | "human_handoff_requested"
+  | "task_paused"
+  | "task_resumed"
+  | "task_stopped"
+  | "task_completed"
+  | "error";
+
+export interface BrowserTimelineEvent {
+  id: string;
+  browserSessionId: string;
+  taskId?: string | null;
+  tabId?: string | null;
+  userId: string;
+  sequence: number;
+  eventType: BrowserTimelineEventType;
+  target: string;
+  result: string;
+  verificationStatus: BrowserVerificationStatus;
+  screenshotId?: string | null;
+  durationMs?: number | null;
+  overlay?: Partial<BrowserOverlayState>;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface LiveStreamPerformanceMetrics {
+  transport: LiveTransportMode | "disconnected";
+  frameSeq: number;
+  droppedFrames: number;
+  fps: number;
+  jpegQuality: number;
+  captureLatencyMs: number;
+  avgCaptureLatencyMs: number;
+  actionToFrameLatencyMs: number | null;
+  lastFrameBytes: number;
+  totalBytesSent: number;
+  bandwidthBps: number;
+  processRssBytes: number;
+  cpuUserMs: number;
+  liveObservationEnabled: boolean;
+  subscriberCount: number;
+  visibleSubscriberCount: number;
+  lastFrameAt: string | null;
+}
+
+export interface CanvasCompatibilityReport {
+  hasCanvas: boolean;
+  canvasCount: number;
+  canvases: DomCanvasSurface[];
+  mode: "canvas_visual_grounding" | "standard_dom_and_visual";
+  supportedInteractions: string[];
+  limitations: string[];
+}
 
 export type ConsequentialActionCategory =
   | "send_message"
@@ -265,18 +428,37 @@ export interface BrowserApprovalGatePayload {
   riskTier: "high";
   reason: string;
   paramsHash?: string;
+  actionDetails?: {
+    recipient?: string;
+    messagePreview?: string;
+    targetAction?: string;
+    summary?: string;
+  };
   requestedAt: string;
   pendingRequest: BrowserActionRequest;
+}
+
+export interface BrowserHandoffCandidate {
+  label: string;
+  detail?: string;
+  target?: string;
 }
 
 export interface BrowserHandoffPayload {
   handoffId: string;
   browserSessionId: string;
   tabId: string;
-  reason: "captcha" | "mfa_or_otp" | "login_wall" | "low_confidence" | "unsupported_auth";
+  reason:
+    | "captcha"
+    | "mfa_or_otp"
+    | "login_wall"
+    | "low_confidence"
+    | "unsupported_auth"
+    | "ambiguity";
   message: string;
   url: string;
   screenshotId?: string | null;
+  candidates?: BrowserHandoffCandidate[];
   requestedAt: string;
 }
 
@@ -293,6 +475,10 @@ export interface BrowserVerificationReport {
   }>;
   urlChanged: boolean;
   domChanged: boolean;
+  visualChanged?: boolean;
+  visualDiffRatio?: number;
+  beforeScreenshotId?: string | null;
+  afterScreenshotId?: string | null;
   networkOk: boolean;
 }
 
@@ -319,6 +505,20 @@ export interface BrowserFormFieldSpec {
   mode?: "fill" | "type" | "select";
 }
 
+export interface BrowserDragEndpoint {
+  target?: string;
+  selector?: string;
+  coordinates?: {
+    screenshotId: string;
+    x: number;
+    y: number;
+    viewportWidth?: number;
+    viewportHeight?: number;
+    scrollX?: number;
+    scrollY?: number;
+  };
+}
+
 export interface BrowserActionRequest {
   action: BrowserActionType;
   url?: string;
@@ -327,10 +527,14 @@ export interface BrowserActionRequest {
   selector?: string;
   text?: string;
   key?: string;
+  modifiers?: string[];
   value?: string;
+  goal?: string;
   fields?: BrowserFormFieldSpec[];
+  dragFrom?: BrowserDragEndpoint;
+  dragTo?: BrowserDragEndpoint;
   submitAfter?: boolean;
-  scrollDirection?: "down" | "up" | "top" | "bottom";
+  scrollDirection?: "down" | "up" | "left" | "right" | "top" | "bottom";
   scrollPixels?: number;
   waitMs?: number;
   waitForText?: string;
@@ -345,18 +549,25 @@ export interface BrowserActionRequest {
     width: number;
     height: number;
   };
+  expectedScroll?: {
+    x: number;
+    y: number;
+  };
   coordinates?: {
     screenshotId: string;
     x: number;
     y: number;
     viewportWidth?: number;
     viewportHeight?: number;
+    scrollX?: number;
+    scrollY?: number;
   };
   verify?: {
     expectedUrlIncludes?: string;
     expectedText?: string;
     expectedSelector?: string;
     requireDomChange?: boolean;
+    requireVisualChange?: boolean;
     requireHttpOk?: boolean;
   };
   approvedActionId?: string;
@@ -414,6 +625,7 @@ export interface BrowserActionResult {
   trace: BrowserTracePayload;
   modelCategory?: ModelRoutingCategory;
   failureClassification?: BrowserFailureClassification;
+  overlay?: Partial<BrowserOverlayState>;
   unexpectedState?: {
     detected: boolean;
     reasons: string[];
@@ -452,6 +664,8 @@ export interface CloudBrowserSessionRecord {
   lastScreenshotId: string | null;
   recoveryCount: number;
   hasEncryptedStorageState: boolean;
+  liveObservationEnabled: boolean;
+  screenshotRetentionMs: number;
   expiresAt: string;
   lastActivityAt: string;
   closedAt: string | null;
@@ -472,6 +686,8 @@ export interface CloudBrowserPolicyOptions {
   maxSessionsPerUser?: number;
   maxTabsPerSession?: number;
   maxActionsPerTask?: number;
+  encryptEvidence?: boolean;
+  evidenceMasterKeyOverride?: Buffer;
   resolveDns?: (hostname: string) => Promise<Array<{ address: string }>>;
 }
 

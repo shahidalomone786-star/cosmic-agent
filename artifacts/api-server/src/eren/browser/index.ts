@@ -10,4 +10,6 @@ export * from "./browser-visual-grounding";
 export * from "./browser-verification";
 export * from "./browser-recovery";
 export * from "./browser-actions";
+export * from "./browser-computer-use";
+export * from "./browser-live-stream";
 export * from "./browser-session-manager";
