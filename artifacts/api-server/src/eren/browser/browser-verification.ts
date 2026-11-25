@@ -1,7 +1,11 @@
-import { compareObservationSnapshots } from "./browser-observation";
+import {
+  compareObservationSnapshots,
+  compareScreenshotBuffers,
+} from "./browser-observation";
 import type {
   BrowserActionRequest,
   BrowserObservationSnapshot,
+  BrowserScreenshotArtifact,
   BrowserVerificationReport,
 } from "./browser-types";
 
@@ -9,12 +13,18 @@ export function verifyBrowserActionOutcome(input: {
   request: BrowserActionRequest;
   beforeObservation: BrowserObservationSnapshot | null;
   afterObservation: BrowserObservationSnapshot;
+  beforeScreenshot?: BrowserScreenshotArtifact | null;
+  afterScreenshot?: BrowserScreenshotArtifact | null;
   actionSucceeded: boolean;
   actionError?: string;
   isFixture?: boolean;
 }): BrowserVerificationReport {
   const { request, beforeObservation, afterObservation } = input;
   const diff = compareObservationSnapshots(beforeObservation, afterObservation);
+  const visualDiff = compareScreenshotBuffers(
+    input.beforeScreenshot,
+    input.afterScreenshot,
+  );
   const checks: Array<{ name: string; passed: boolean; detail: string }> = [];
 
   if (!input.actionSucceeded) {
@@ -31,6 +41,10 @@ export function verifyBrowserActionOutcome(input: {
       ],
       urlChanged: diff.urlChanged,
       domChanged: diff.domChanged,
+      visualChanged: visualDiff.visualChanged,
+      visualDiffRatio: visualDiff.diffRatio,
+      beforeScreenshotId: beforeObservation?.screenshotId ?? null,
+      afterScreenshotId: afterObservation.screenshotId ?? null,
       networkOk: false,
     };
   }
@@ -67,6 +81,7 @@ export function verifyBrowserActionOutcome(input: {
       afterObservation.title,
       ...afterObservation.dom.headings,
       afterObservation.dom.visibleTextExcerpt,
+      afterObservation.ocrTextExcerpt ?? "",
     ]
       .join(" ")
       .toLowerCase();
@@ -108,6 +123,17 @@ export function verifyBrowserActionOutcome(input: {
     });
   }
 
+  if (request.verify?.requireVisualChange) {
+    const changed = visualDiff.visualChanged || diff.urlChanged || diff.domChanged;
+    checks.push({
+      name: "visual_state_transition",
+      passed: changed,
+      detail: changed
+        ? `Visual state transitioned (visualChanged=${visualDiff.visualChanged}, diffRatio=${visualDiff.diffRatio})`
+        : "No visual screenshot or DOM change detected after action",
+    });
+  }
+
   if (diff.newValidationErrors.length > 0) {
     checks.push({
       name: "form_validation",
@@ -136,6 +162,10 @@ export function verifyBrowserActionOutcome(input: {
     checks,
     urlChanged: diff.urlChanged,
     domChanged: diff.domChanged,
+    visualChanged: visualDiff.visualChanged,
+    visualDiffRatio: visualDiff.diffRatio,
+    beforeScreenshotId: beforeObservation?.screenshotId ?? null,
+    afterScreenshotId: afterObservation.screenshotId ?? null,
     networkOk: httpOk && diff.newHttpErrorsCount === 0,
   };
 }

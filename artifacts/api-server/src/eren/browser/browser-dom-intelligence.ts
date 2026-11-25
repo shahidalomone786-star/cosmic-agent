@@ -2,6 +2,8 @@ import type { PlaywrightPageLike } from "./browser-lifecycle";
 import { redactUrlSecrets, scrubUntrustedBrowserText } from "./browser-policy";
 import type {
   AccessibilityNodeSummary,
+  DomActiveInputElement,
+  DomCanvasSurface,
   DomIntelligenceSnapshot,
   DomInteractiveElement,
 } from "./browser-types";
@@ -45,7 +47,8 @@ export async function collectDomIntelligence(
     rawA11y = null;
   }
 
-  const rawDom = await page.evaluate(() => {
+  const evaluateRawDom = () =>
+    page.evaluate(() => {
     const win = (globalThis as any).window;
     const doc = (globalThis as any).document;
     const loc = doc?.location ?? win?.location;
@@ -359,6 +362,111 @@ export async function collectDomIntelligence(
       (/login|signin|sign-in|auth|sso/.test(pathLower) ||
         /\b(sign in|log in|enter your password)\b/i.test(bodyText));
 
+    // Identify safely redacted active/focused input element (never reads password/secret values)
+    let activeInputElement: DomActiveInputElement | null = null;
+    const activeEl = doc?.activeElement;
+    if (activeEl && activeEl !== doc?.body && activeEl !== doc?.documentElement) {
+      const aTag = String(activeEl.tagName || "").toLowerCase();
+      const aType =
+        typeof activeEl.getAttribute === "function"
+          ? (activeEl.getAttribute("type") || undefined)?.toLowerCase()
+          : undefined;
+      const aRole =
+        (typeof activeEl.getAttribute === "function"
+          ? activeEl.getAttribute("role")
+          : undefined) ||
+        (aTag === "input" || aTag === "textarea"
+          ? "textbox"
+          : aTag === "select"
+            ? "combobox"
+            : activeEl.isContentEditable
+              ? "textbox"
+              : "focusable");
+      const aName =
+        (typeof activeEl.getAttribute === "function"
+          ? activeEl.getAttribute("aria-label") ||
+            activeEl.getAttribute("placeholder") ||
+            activeEl.getAttribute("name") ||
+            activeEl.getAttribute("id")
+          : undefined) || aTag;
+      const aSensitivityText = `${aType || ""} ${aName}`.toLowerCase();
+      const aIsSensitive =
+        aType === "password" ||
+        /\b(password|passcode|otp|pin|cvv|cvc|secret|token|ssn)\b/.test(
+          aSensitivityText,
+        );
+      const aRect =
+        typeof activeEl.getBoundingClientRect === "function"
+          ? activeEl.getBoundingClientRect()
+          : null;
+      if (aRect && aRect.width >= 2 && aRect.height >= 2) {
+        activeInputElement = {
+          tag: aTag,
+          role: String(aRole),
+          accessibleName: String(aName).slice(0, 120),
+          ...(aType ? { inputType: aType } : {}),
+          isSensitive: aIsSensitive,
+          boundingBox: {
+            x: Math.round(aRect.left),
+            y: Math.round(aRect.top),
+            width: Math.round(aRect.width),
+            height: Math.round(aRect.height),
+          },
+        };
+      }
+    }
+
+    // Detect <canvas> surfaces for HTML5 games, simulations, and design tools
+    const canvases: DomCanvasSurface[] = [];
+    const canvasNodes = doc?.querySelectorAll?.("canvas") ?? [];
+    for (let i = 0; i < canvasNodes.length && canvases.length < 12; i += 1) {
+      const c = canvasNodes[i];
+      const cRect =
+        typeof c?.getBoundingClientRect === "function"
+          ? c.getBoundingClientRect()
+          : null;
+      if (!cRect) continue;
+      const cStyle =
+        typeof win?.getComputedStyle === "function"
+          ? win.getComputedStyle(c)
+          : null;
+      const cVisible =
+        cRect.width >= 8 &&
+        cRect.height >= 8 &&
+        cStyle?.display !== "none" &&
+        cStyle?.visibility !== "hidden" &&
+        cStyle?.opacity !== "0";
+      const cId =
+        typeof c.getAttribute === "function"
+          ? c.getAttribute("id") || undefined
+          : undefined;
+      const attrCtx =
+        typeof c.getAttribute === "function"
+          ? (
+              c.getAttribute("data-engine") ||
+              c.getAttribute("data-context") ||
+              ""
+            ).toLowerCase()
+          : "";
+      const contextType: DomCanvasSurface["contextType"] = attrCtx.includes("webgl2")
+        ? "webgl2"
+        : attrCtx.includes("webgl") || attrCtx.includes("three")
+          ? "webgl"
+          : "2d";
+      canvases.push({
+        index: i,
+        ...(cId ? { id: String(cId).slice(0, 80) } : {}),
+        contextType,
+        visible: cVisible,
+        boundingBox: {
+          x: Math.round(cRect.left),
+          y: Math.round(cRect.top),
+          width: Math.round(cRect.width),
+          height: Math.round(cRect.height),
+        },
+      });
+    }
+
     return {
       rawUrl: String(loc?.href || ""),
       rawTitle: String(doc?.title || ""),
@@ -369,6 +477,8 @@ export async function collectDomIntelligence(
       visibleTextExcerpt: bodyText,
       formValidationErrors,
       interactiveElements,
+      activeInputElement,
+      canvases,
       signals: {
         hasPasswordField,
         captchaDetected: captchaReasons.length > 0,
@@ -376,9 +486,35 @@ export async function collectDomIntelligence(
         mfaDetected: mfaReasons.length > 0,
         mfaReasons,
         loginWallDetected,
+        hasCanvasSurface: canvases.some((c) => c.visible),
       },
     };
   });
+
+  let rawDom!: Awaited<ReturnType<typeof evaluateRawDom>>;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      rawDom = await evaluateRawDom();
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        attempt < 2 &&
+        /Execution context was destroyed|Cannot find context|Frame was detached|navigation/i.test(
+          msg,
+        )
+      ) {
+        if (typeof (page as { waitForLoadState?: Function }).waitForLoadState === "function") {
+          await (page as { waitForLoadState: (state: string, opts?: { timeout?: number }) => Promise<void> })
+            .waitForLoadState("domcontentloaded", { timeout: 6_000 })
+            .catch(() => undefined);
+        }
+        await page.waitForTimeout(200).catch(() => undefined);
+        continue;
+      }
+      throw err;
+    }
+  }
 
   const interactiveElements: DomInteractiveElement[] = rawDom.interactiveElements.map(
     (item) => ({
@@ -410,6 +546,16 @@ export async function collectDomIntelligence(
     ),
     interactiveElements,
     accessibilityTree: compactAccessibilityNode(rawA11y, 0),
+    activeInputElement: rawDom.activeInputElement
+      ? {
+          ...rawDom.activeInputElement,
+          accessibleName: scrubUntrustedBrowserText(
+            rawDom.activeInputElement.accessibleName,
+            120,
+          ),
+        }
+      : null,
+    canvases: rawDom.canvases ?? [],
     signals: rawDom.signals,
   };
 }

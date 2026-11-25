@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -271,6 +271,53 @@ export function resolveChromiumExecutable(options?: {
           }
         : {}),
     };
+  }
+
+  // Scan versioned /ms-playwright/chromium_headless_shell-* and /ms-playwright/chromium-* installs
+  // (respecting explicit test overrides via fileExists/resolvePlaywrightBundled when provided).
+  if (!options?.fileExists && existsSync("/ms-playwright")) {
+    try {
+      const entries = readdirSync("/ms-playwright").sort().reverse();
+      for (const entry of entries) {
+        const candidates = entry.startsWith("chromium_headless_shell-")
+          ? [
+              path.join(
+                "/ms-playwright",
+                entry,
+                "chrome-headless-shell-linux64",
+                "chrome-headless-shell",
+              ),
+            ]
+          : entry.startsWith("chromium-")
+            ? [
+                path.join("/ms-playwright", entry, "chrome-linux", "chrome"),
+                path.join("/ms-playwright", entry, "chrome-linux64", "chrome"),
+              ]
+            : [];
+        for (const candidate of candidates) {
+          if (!checkedPaths.includes(candidate)) {
+            checkedPaths.push(candidate);
+          }
+          if (fileExists(candidate)) {
+            return {
+              executablePath: candidate,
+              source: "playwright_bundled",
+              playwrightAvailable,
+              playwrightModulePath,
+              checkedPaths,
+              ...(!playwrightAvailable
+                ? {
+                    reason:
+                      "Playwright versioned Chromium binary found, but playwright-core package could not be resolved.",
+                  }
+                : {}),
+            };
+          }
+        }
+      }
+    } catch {
+      // Ignore directory enumeration errors and report missing below.
+    }
   }
 
   return {

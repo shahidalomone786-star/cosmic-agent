@@ -50,6 +50,7 @@ export class BrowserObservationStore {
   async persistScreenshotDurable(
     artifact: BrowserScreenshotArtifact,
     ttlMs?: number,
+    options?: { encrypt?: boolean; masterKeyOverride?: Buffer },
   ): Promise<BrowserScreenshotArtifact> {
     this.storeScreenshot(artifact);
     try {
@@ -67,6 +68,8 @@ export class BrowserObservationStore {
         ttlMs,
         fullPage: artifact.fullPage,
         isElementScreenshot: artifact.isElementScreenshot,
+        encrypt: options?.encrypt,
+        masterKeyOverride: options?.masterKeyOverride,
       });
       const enriched: BrowserScreenshotArtifact = {
         ...artifact,
@@ -97,6 +100,7 @@ export class BrowserObservationStore {
     screenshotId: string,
     browserSessionId?: string,
     fallbackStorageKey?: string,
+    masterKeyOverride?: Buffer,
   ): Promise<BrowserScreenshotArtifact | null> {
     const cached = this.getScreenshotForUser(userId, screenshotId);
     if (cached && (!browserSessionId || cached.browserSessionId === browserSessionId)) {
@@ -107,6 +111,7 @@ export class BrowserObservationStore {
       screenshotId,
       fallbackStorageKey,
       browserSessionId,
+      masterKeyOverride,
     );
     if (!loaded) return null;
     const restored: BrowserScreenshotArtifact = {
@@ -116,10 +121,10 @@ export class BrowserObservationStore {
       userId,
       mimeType: loaded.mimeType === "image/png" ? "image/png" : "image/jpeg",
       base64Data: loaded.buffer.toString("base64"),
-      width: 1280,
-      height: 800,
+      width: loaded.width ?? 1280,
+      height: loaded.height ?? 800,
       byteLength: loaded.buffer.byteLength,
-      capturedAt: new Date().toISOString(),
+      capturedAt: loaded.capturedAt ?? new Date().toISOString(),
       fullPage: false,
       storageBackend: this.artifactStore.getBackend().name,
       storageKey: loaded.storageKey,
@@ -163,6 +168,56 @@ export class BrowserObservationStore {
     }
   }
 
+  /**
+   * Bounded observation compaction for long-running sessions:
+   * retains only the newest `keepLatestScreenshots` in memory per session,
+   * releasing old base64 buffers while leaving durable store entries intact.
+   */
+  compactSessionObservations(
+    browserSessionId: string,
+    keepLatestScreenshots = 4,
+  ): {
+    compactedCount: number;
+    retainedCount: number;
+    freedBytes: number;
+  } {
+    const keep = Math.max(1, keepLatestScreenshots);
+    const matching: Array<[string, BrowserScreenshotArtifact]> = [];
+    for (const [id, art] of this.screenshots.entries()) {
+      if (art.browserSessionId === browserSessionId) {
+        matching.push([id, art]);
+      }
+    }
+    if (matching.length <= keep) {
+      return {
+        compactedCount: 0,
+        retainedCount: matching.length,
+        freedBytes: 0,
+      };
+    }
+
+    const toDrop = matching.slice(0, matching.length - keep);
+    let freedBytes = 0;
+    for (const [id, art] of toDrop) {
+      freedBytes += art.byteLength ?? 0;
+      this.screenshots.delete(id);
+    }
+    return {
+      compactedCount: toDrop.length,
+      retainedCount: keep,
+      freedBytes,
+    };
+  }
+
+  getStoredScreenshotCount(browserSessionId?: string): number {
+    if (!browserSessionId) return this.screenshots.size;
+    let count = 0;
+    for (const art of this.screenshots.values()) {
+      if (art.browserSessionId === browserSessionId) count += 1;
+    }
+    return count;
+  }
+
   async deleteDurableSessionArtifacts(
     userId: string,
     browserSessionId: string,
@@ -170,6 +225,122 @@ export class BrowserObservationStore {
     this.clearSessionArtifacts(browserSessionId);
     return this.artifactStore.deleteForSession(userId, browserSessionId);
   }
+}
+
+export function readImageDimensionsFromBuffer(
+  buf: Buffer,
+  mimeType: "image/jpeg" | "image/png",
+): { width: number; height: number } | null {
+  if (!buf || buf.byteLength < 24) return null;
+  if (mimeType === "image/png") {
+    // PNG IHDR chunk starts at byte 16 (width uint32 BE, height uint32 BE)
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      const width = buf.readUInt32BE(16);
+      const height = buf.readUInt32BE(20);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return null;
+  }
+
+  // JPEG SOF0/SOF1/SOF2 marker scan (0xFF 0xC0..0xC3)
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.byteLength) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1]!;
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (marker >= 0xc0 && marker <= 0xc3) {
+        const height = buf.readUInt16BE(offset + 5);
+        const width = buf.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) return { width, height };
+        return null;
+      }
+      if (segLen < 2) break;
+      offset += 2 + segLen;
+    }
+  }
+  return null;
+}
+
+export interface ScreenshotVisualDiffResult {
+  compared: boolean;
+  visualChanged: boolean;
+  diffRatio: number;
+  beforeSha256?: string;
+  afterSha256?: string;
+}
+
+/**
+ * Compares before/after screenshot buffers (bytes/SHA-256 + strided byte sampling)
+ * to produce objective visual state-transition evidence alongside DOM diffs.
+ */
+export function compareScreenshotBuffers(
+  before?: BrowserScreenshotArtifact | Buffer | null,
+  after?: BrowserScreenshotArtifact | Buffer | null,
+): ScreenshotVisualDiffResult {
+  const beforeBuf = !before
+    ? null
+    : Buffer.isBuffer(before)
+      ? before
+      : Buffer.from(before.base64Data, "base64");
+  const afterBuf = !after
+    ? null
+    : Buffer.isBuffer(after)
+      ? after
+      : Buffer.from(after.base64Data, "base64");
+
+  if (!beforeBuf || !afterBuf || beforeBuf.byteLength === 0 || afterBuf.byteLength === 0) {
+    return {
+      compared: false,
+      visualChanged: false,
+      diffRatio: 0,
+    };
+  }
+
+  const beforeSha = crypto.createHash("sha256").update(beforeBuf).digest("hex");
+  const afterSha = crypto.createHash("sha256").update(afterBuf).digest("hex");
+  if (beforeSha === afterSha) {
+    return {
+      compared: true,
+      visualChanged: false,
+      diffRatio: 0,
+      beforeSha256: beforeSha,
+      afterSha256: afterSha,
+    };
+  }
+
+  const minLen = Math.min(beforeBuf.byteLength, afterBuf.byteLength);
+  const maxLen = Math.max(beforeBuf.byteLength, afterBuf.byteLength);
+  const sampleTarget = Math.min(4096, minLen);
+  const stride = Math.max(1, Math.floor(minLen / Math.max(1, sampleTarget)));
+  let sampled = 0;
+  let diffs = 0;
+  for (let i = 0; i < minLen; i += stride) {
+    sampled += 1;
+    if (Math.abs(beforeBuf[i]! - afterBuf[i]!) > 3) {
+      diffs += 1;
+    }
+  }
+  const lenDeltaRatio = maxLen > 0 ? Math.abs(afterBuf.byteLength - beforeBuf.byteLength) / maxLen : 0;
+  const byteDiffRatio = sampled > 0 ? diffs / sampled : 0;
+  const diffRatio = Number(
+    Math.min(1, Math.max(0.001, byteDiffRatio * 0.7 + lenDeltaRatio * 0.3)).toFixed(4),
+  );
+
+  return {
+    compared: true,
+    visualChanged: true,
+    diffRatio,
+    beforeSha256: beforeSha,
+    afterSha256: afterSha,
+  };
 }
 
 export function isObservationFresh(
@@ -262,6 +433,8 @@ export async function captureThreeLayerObservation(input: {
   screenshotTrigger?: BrowserScreenshotTrigger;
   allowScreenshotCapture?: boolean;
   screenshotTtlMs?: number;
+  encryptEvidence?: boolean;
+  masterKeyOverride?: Buffer;
   onScreenshotBudgetCheck?: (estimatedBytes: number) => Promise<boolean> | boolean;
   onScreenshotCaptured?: (artifact: BrowserScreenshotArtifact) => Promise<void> | void;
 }): Promise<{
@@ -396,6 +569,7 @@ export async function captureThreeLayerObservation(input: {
       }
     }
 
+    const parsedDims = readImageDimensionsFromBuffer(buffer, mimeType);
     const screenshotId = `shot-${crypto.randomUUID().slice(0, 12)}`;
     const draftArtifact: BrowserScreenshotArtifact = {
       screenshotId,
@@ -404,8 +578,8 @@ export async function captureThreeLayerObservation(input: {
       userId: input.runtime.userId,
       mimeType,
       base64Data: buffer.toString("base64"),
-      width: dom.viewport.width,
-      height: dom.viewport.height,
+      width: parsedDims?.width ?? dom.viewport.width,
+      height: parsedDims?.height ?? dom.viewport.height,
       byteLength: buffer.byteLength,
       capturedAt: nowIso,
       fullPage: Boolean(input.fullPageScreenshot),
@@ -414,6 +588,12 @@ export async function captureThreeLayerObservation(input: {
     screenshot = await input.store.persistScreenshotDurable(
       draftArtifact,
       input.screenshotTtlMs,
+      {
+        encrypt: input.encryptEvidence ?? input.runtime.policyOptions.encryptEvidence,
+        masterKeyOverride:
+          input.masterKeyOverride ??
+          input.runtime.policyOptions.evidenceMasterKeyOverride,
+      },
     );
     if (input.onScreenshotCaptured) {
       await input.onScreenshotCaptured(screenshot);
@@ -427,6 +607,19 @@ export async function captureThreeLayerObservation(input: {
     headings: dom.headings,
     formErrors: dom.formValidationErrors,
   });
+
+  const ocrTextParts = [
+    ...dom.headings,
+    dom.visibleTextExcerpt,
+    ...dom.interactiveElements
+      .slice(0, 20)
+      .map((e) => e.accessibleName || e.text || "")
+      .filter(Boolean),
+  ]
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 1200);
 
   const snapshot: BrowserObservationSnapshot = {
     observationId: `obs-${crypto.randomUUID().slice(0, 12)}`,
@@ -454,6 +647,7 @@ export async function captureThreeLayerObservation(input: {
     capturedAt: nowIso,
     dom,
     network: structuredClone(tab.telemetry),
+    ocrTextExcerpt: ocrTextParts,
     untrustedPageContext,
   };
 
