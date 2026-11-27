@@ -440,10 +440,10 @@ export function validateProviderKeyFormat(
     return { ok: false, reason: "Key contains whitespace or control characters." };
   }
   if (provider === "gemini") {
-    if (!/^AIza[0-9A-Za-z_-]{20,200}$/.test(key)) {
+    if (!/^(?:AIza[0-9A-Za-z_-]{20,200}|AQ\.[0-9A-Za-z_-]{20,200})$/.test(key)) {
       return {
         ok: false,
-        reason: "Gemini keys must begin with 'AIza' and contain 24-204 URL-safe characters.",
+        reason: "Gemini keys must begin with 'AIza' or 'AQ.' and contain URL-safe characters.",
       };
     }
     return { ok: true, key };

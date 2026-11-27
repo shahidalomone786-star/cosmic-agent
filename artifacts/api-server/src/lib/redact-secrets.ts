@@ -109,6 +109,7 @@ export function getActiveRedactionSecrets(extraSecrets?: Iterable<string>): stri
 const KNOWN_KEY_PATTERNS: Array<[RegExp, string]> = [
   // Google / Gemini API keys
   [/\bAIza[0-9A-Za-z_-]{16,200}\b/g, REDACTED_SECRET_REPLACEMENT],
+  [/\bAQ\.[0-9A-Za-z_-]{16,200}\b/g, REDACTED_SECRET_REPLACEMENT],
   // Groq API keys
   [/\bgsk_[0-9A-Za-z_-]{16,200}\b/g, REDACTED_SECRET_REPLACEMENT],
   // OpenAI / Anthropic / generic sk- keys

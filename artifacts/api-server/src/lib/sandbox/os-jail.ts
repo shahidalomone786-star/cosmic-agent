@@ -58,6 +58,8 @@ export interface SpawnOsJailOptions {
   maxFileSizeBytes?: number;
   maxProcesses?: number;
   tmpfsSizeMb?: number;
+  persistentTmpDir?: string;
+  preferBash?: boolean;
   detached?: boolean;
 }
 
@@ -253,16 +255,29 @@ export async function spawnInOsJail(
   const maxOpenFiles = Math.max(128, Math.min(4096, Math.floor(options.maxOpenFiles ?? 1024)));
   const maxFileSizeBytes = Math.max(
     10 * 1024 * 1024,
-    Math.floor(options.maxFileSizeBytes ?? 100 * 1024 * 1024),
+    Math.floor(options.maxFileSizeBytes ?? 256 * 1024 * 1024),
   );
   const maxProcesses = Math.max(32, Math.min(1024, Math.floor(options.maxProcesses ?? 256)));
-  const tmpfsSizeMb = Math.max(16, Math.min(512, Math.floor(options.tmpfsSizeMb ?? 128)));
+  const tmpfsSizeMb = Math.max(16, Math.min(1024, Math.floor(options.tmpfsSizeMb ?? 256)));
   const cpuLimitSeconds =
     typeof options.cpuLimitSeconds === "number" &&
     Number.isFinite(options.cpuLimitSeconds) &&
     options.cpuLimitSeconds > 0
       ? Math.max(5, Math.ceil(options.cpuLimitSeconds))
       : undefined;
+
+  let resolvedPersistentTmpDir: string | null = null;
+  if (options.persistentTmpDir && options.persistentTmpDir.trim()) {
+    await fsp.mkdir(options.persistentTmpDir, { recursive: true, mode: 0o700 });
+    const candidateTmp = await fsp.realpath(options.persistentTmpDir);
+    if (
+      candidateTmp === "/" ||
+      FORBIDDEN_EXTRA_JAIL_TARGETS.has(candidateTmp)
+    ) {
+      throw new Error(`Unsafe persistentTmpDir rejected: '${options.persistentTmpDir}'`);
+    }
+    resolvedPersistentTmpDir = candidateTmp;
+  }
 
   const validatedExtraMounts: Array<{
     hostPath: string;
@@ -307,11 +322,22 @@ export async function spawnInOsJail(
       `mkdir -p ${shellEscapeSingle(path.join(jailRoot, "dev"))} ${shellEscapeSingle(path.join(jailRoot, "proc"))} ${shellEscapeSingle(path.join(jailRoot, "tmp"))} ${shellEscapeSingle(path.join(jailRoot, "etc"))} ${shellEscapeSingle(path.join(jailRoot, "workspace"))}`,
       `touch ${shellEscapeSingle(path.join(jailRoot, "dev/null"))} ${shellEscapeSingle(path.join(jailRoot, "dev/urandom"))} ${shellEscapeSingle(path.join(jailRoot, "dev/zero"))} ${shellEscapeSingle(path.join(jailRoot, "dev/random"))}`,
       `mount -t proc proc ${shellEscapeSingle(path.join(jailRoot, "proc"))}`,
-      `mount -t tmpfs -o size=${tmpfsSizeMb}m,nosuid,nodev tmpfs ${shellEscapeSingle(path.join(jailRoot, "tmp"))}`,
+      ...(resolvedPersistentTmpDir
+        ? [
+            `mount --bind ${shellEscapeSingle(resolvedPersistentTmpDir)} ${shellEscapeSingle(path.join(jailRoot, "tmp"))}`,
+            `mount -o remount,bind,nosuid,nodev ${shellEscapeSingle(path.join(jailRoot, "tmp"))} 2>/dev/null || true`,
+          ]
+        : [
+            `mount -t tmpfs -o size=${tmpfsSizeMb}m,nosuid,nodev tmpfs ${shellEscapeSingle(path.join(jailRoot, "tmp"))}`,
+          ]),
       `mount --bind /dev/null ${shellEscapeSingle(path.join(jailRoot, "dev/null"))}`,
       `mount --bind /dev/urandom ${shellEscapeSingle(path.join(jailRoot, "dev/urandom"))}`,
       `mount --bind /dev/zero ${shellEscapeSingle(path.join(jailRoot, "dev/zero"))}`,
       `mount --bind /dev/random ${shellEscapeSingle(path.join(jailRoot, "dev/random"))}`,
+      `ln -sf /proc/self/fd ${shellEscapeSingle(path.join(jailRoot, "dev/fd"))}`,
+      `ln -sf /proc/self/fd/0 ${shellEscapeSingle(path.join(jailRoot, "dev/stdin"))}`,
+      `ln -sf /proc/self/fd/1 ${shellEscapeSingle(path.join(jailRoot, "dev/stdout"))}`,
+      `ln -sf /proc/self/fd/2 ${shellEscapeSingle(path.join(jailRoot, "dev/stderr"))}`,
       // Minimal synthetic /etc — NEVER mounts host /etc/passwd, /etc/shadow, or host /etc
       `printf '127.0.0.1 localhost\\n::1 localhost\\n' > ${shellEscapeSingle(path.join(jailRoot, "etc/hosts"))}`,
       `printf 'hosts: files dns\\n' > ${shellEscapeSingle(path.join(jailRoot, "etc/nsswitch.conf"))}`,
@@ -385,11 +411,17 @@ export async function spawnInOsJail(
       ...(cpuLimitSeconds ? [`--cpu=${cpuLimitSeconds}`] : []),
     ].join(" ");
 
+    const escapedUserCmd = shellEscapeSingle(options.command);
+    const shellExec =
+      options.preferBash === false
+        ? `exec /bin/sh -c ${escapedUserCmd}`
+        : `if [ -x /bin/bash ]; then exec /bin/bash -c ${escapedUserCmd}; elif [ -x /usr/bin/bash ]; then exec /usr/bin/bash -c ${escapedUserCmd}; else exec /bin/sh -c ${escapedUserCmd}; fi`;
+
     const innerBootstrap = [
       `mkdir -p ${shellEscapeSingle(JAILED_EREN_HOME)}`,
-      `ulimit -u ${maxProcesses} 2>/dev/null || true`,
+      `{ ulimit -u ${maxProcesses} 2>/dev/null || true; }`,
       `cd ${shellEscapeSingle(jailedCwd)}`,
-      `exec /bin/sh -c ${shellEscapeSingle(options.command)}`,
+      shellExec,
     ].join(" && ");
 
     mountLines.push(

@@ -16,6 +16,45 @@ import {
 const blocked = /(^|\/)(\.git|node_modules|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
 const protectedAuth = /(^|\/)(authStore|AuthContext)\.(ts|tsx|js|jsx)$/;
 const binary = /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|woff2?|mp[34-9]|exe|dll|so|dylib)$/i;
+const disallowedAssetExtensions = /\.(exe|dll|so|dylib|bat|cmd|msi|com|scr|vbs|ps1|sh|bash|zsh)$/i;
+const ASSET_MIME_MAP: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".avif": "image/avif",
+  ".bmp": "image/bmp",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".pdf": "application/pdf",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".csv": "text/csv; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+};
+const SAFE_INLINE_MEDIA_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".avif",
+  ".bmp",
+  ".mp4",
+  ".webm",
+  ".mp3",
+  ".wav",
+  ".ogg",
+]);
 
 export type WorkspaceFile = { path: string; type: "file" | "directory"; size?: number; modifiedAt?: string };
 export type WorkspaceInspection = {
@@ -80,6 +119,66 @@ export async function listWorkspace(userId: string, projectId: string, relative 
     const stat = await fs.stat(path.join(directory, entry.name));
     return { path: relativePath, type: "file" as const, size: stat.size, modifiedAt: stat.mtime.toISOString() };
   }));
+}
+
+export function safeWorkspaceAssetRelative(input: string): string {
+  if (typeof input !== "string" || input.includes("\0")) throw new Error("Unsafe workspace path rejected.");
+  const decoded = decodePathForValidation(input);
+  const normalizedInput = decoded.replaceAll("\\", "/");
+  const segments = normalizedInput.split("/");
+  const normalized = path.posix.normalize(normalizedInput);
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalizedInput.startsWith("/") ||
+    normalizedInput.startsWith("\\") ||
+    segments.includes("..") ||
+    normalized.startsWith("../") ||
+    normalized === ".." ||
+    path.isAbsolute(input) ||
+    path.win32.isAbsolute(input) ||
+    blocked.test(normalized) ||
+    protectedAuth.test(normalized) ||
+    disallowedAssetExtensions.test(normalized)
+  ) {
+    throw new Error("Unsafe workspace asset path rejected.");
+  }
+  return normalized;
+}
+
+export async function getWorkspaceAssetFile(
+  userId: string,
+  projectId: string,
+  relative: string,
+): Promise<{
+  path: string;
+  filename: string;
+  absolute: string;
+  size: number;
+  mimeType: string;
+  isSafeInlineMedia: boolean;
+}> {
+  const base = await ensureWorkspace(userId, projectId);
+  const safe = safeWorkspaceAssetRelative(relative);
+  const absolute = await assertWorkspacePath(base, safe, true);
+  const stat = await fs.lstat(absolute);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error("Only regular workspace files can be downloaded.");
+  }
+  if (stat.size > 100 * 1024 * 1024) {
+    throw new Error("Workspace artifact exceeds maximum download size (100 MB).");
+  }
+  const ext = path.posix.extname(safe).toLowerCase();
+  const mimeType = ASSET_MIME_MAP[ext] ?? "application/octet-stream";
+  const filename = path.posix.basename(safe).replace(/[\r\n"\\]/g, "_") || "artifact.bin";
+  return {
+    path: safe,
+    filename,
+    absolute,
+    size: stat.size,
+    mimeType,
+    isSafeInlineMedia: SAFE_INLINE_MEDIA_EXTS.has(ext),
+  };
 }
 
 export async function readWorkspaceFile(userId: string, projectId: string, relative: string): Promise<{ path: string; content: string; size: number }> {
