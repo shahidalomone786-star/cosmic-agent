@@ -1,45 +1,84 @@
 import { useCallback, useEffect, useState } from 'react';
 
 export type ComposerAppearanceMode = 'glass' | 'standard';
-export type ComposerGlassStyle = 'frosted' | 'clear' | 'blur' | 'crystal';
+export type ComposerGlassStyle = 'noir' | 'liquid' | 'frosted' | 'clear' | 'blur' | 'crystal';
+
+export const DEFAULT_COMPOSER_GLASS_STYLE: ComposerGlassStyle = 'noir';
 
 export interface ComposerGlassModeOption {
   id: ComposerGlassStyle;
   label: string;
+  subtitle: string;
   tag: string;
   description: string;
+  featured?: boolean;
 }
 
 export const COMPOSER_GLASS_MODES: readonly ComposerGlassModeOption[] = [
   {
+    id: 'noir',
+    label: 'Dark Glassmorphism',
+    subtitle: 'Noir Glass',
+    tag: 'Default',
+    description: 'Smoked obsidian ND glass with dimmed backdrop refraction, micro-etched matte grain, and titanium hairline rim.',
+    featured: true,
+  },
+  {
+    id: 'liquid',
+    label: 'Liquid Glass',
+    subtitle: 'Refractive Glassmorphism',
+    tag: 'Refractive',
+    description: 'High-clarity optical quartz lens with prismatic chromatic rim, chamfered refraction bevel, and live meniscus caustics.',
+    featured: true,
+  },
+  {
     id: 'frosted',
-    label: 'Frosted',
-    tag: 'Concept',
-    description: 'Tactile diffused frost with crisp double specular edge highlights.',
+    label: 'Frosted Glassmorphism',
+    subtitle: 'Soft Frosted Glass',
+    tag: 'Soft Frosted',
+    description: 'Heavy acid-etched soft frost diffusion with fine silica micro-grain texture and velvety milky-white perimeter.',
+    featured: true,
   },
   {
     id: 'clear',
     label: 'Clear',
+    subtitle: 'iOS Glass',
     tag: 'iOS',
-    description: 'Ultra-clear liquid glass with luminous rim and edge refraction.',
+    description: 'Ultra-clear translucent glass with luminous razor edge highlights.',
   },
   {
     id: 'blur',
     label: 'Blur',
+    subtitle: 'One UI Satin',
     tag: 'One UI',
-    description: 'Silky high-diffusion satin blur with soft velvet depth.',
+    description: 'Silky high-diffusion satin blur with soft velvet perimeter depth.',
   },
   {
     id: 'crystal',
     label: 'Crystal',
+    subtitle: 'Sapphire Prism',
     tag: 'Deep',
-    description: 'Sculpted tinted prism glass with layered sheen and beveled rim.',
+    description: 'Sculpted cool-tinted prism glass with layered sheen and beveled sapphire rim.',
   },
 ] as const;
 
+const VALID_GLASS_STYLES = new Set<ComposerGlassStyle>([
+  'noir',
+  'liquid',
+  'frosted',
+  'clear',
+  'blur',
+  'crystal',
+]);
+
 const APPEARANCE_STORAGE_KEY = 'cosmic:composer-appearance';
-const GLASS_STYLE_STORAGE_KEY = 'cosmic:composer-glass-style';
+// v2 key ensures Dark Glassmorphism / Noir Glass activates as the new default cleanly
+const GLASS_STYLE_STORAGE_KEY = 'cosmic:composer-glass-style:v2';
 const APPEARANCE_EVENT = 'cosmic:composer-appearance-change';
+
+function isValidGlassStyle(value: string | null): value is ComposerGlassStyle {
+  return value !== null && VALID_GLASS_STYLES.has(value as ComposerGlassStyle);
+}
 
 function readStoredAppearance(): ComposerAppearanceMode {
   try {
@@ -53,13 +92,13 @@ function readStoredAppearance(): ComposerAppearanceMode {
 function readStoredGlassStyle(): ComposerGlassStyle {
   try {
     const raw = localStorage.getItem(GLASS_STYLE_STORAGE_KEY);
-    if (raw === 'frosted' || raw === 'clear' || raw === 'blur' || raw === 'crystal') {
+    if (isValidGlassStyle(raw)) {
       return raw;
     }
   } catch {
     // ignore storage errors
   }
-  return 'frosted';
+  return DEFAULT_COMPOSER_GLASS_STYLE;
 }
 
 function broadcastAppearanceChange(
