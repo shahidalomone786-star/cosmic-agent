@@ -1,0 +1,19 @@
+{
+  "name": "@workspace/eren-android-host",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Eren Android Device Host daemon & CLI for ADB discovery, Artemis Accessibility Helper lifecycle, UIAutomator2 fallback, and authenticated outbound WebSocket relay to Eren.",
+  "bin": {
+    "eren-android-host": "./src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "start": "tsx src/cli.ts connect",
+    "pair": "tsx src/cli.ts pair",
+    "doctor": "tsx src/cli.ts doctor"
+  },
+  "dependencies": {
+    "ws": "^8.23.0"
+  }
+}
