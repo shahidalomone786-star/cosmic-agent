@@ -35,49 +35,49 @@ export function AndroidBoundaryAudit({
   return (
     <section
       data-testid="android-boundary-audit"
-      className="rounded-lg border border-zinc-800 bg-zinc-950/90 p-3.5 text-xs text-zinc-300"
+      className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3.5 text-xs text-[var(--muted)]"
     >
-      <div className="mb-2.5 flex items-start justify-between gap-2 border-b border-zinc-800/80 pb-2">
+      <div className="mb-2.5 flex items-start justify-between gap-2 border-b border-[var(--line)] pb-2">
         <div className="flex items-center gap-2">
-          <Smartphone className="h-4 w-4 text-amber-400" />
+          <Smartphone className="h-4 w-4 shrink-0 text-[var(--warning)]" />
           <div>
-            <h3 className="font-semibold text-zinc-100">
+            <h3 className="font-semibold text-[var(--text)]">
               Android Chrome PWA Boundary &amp; Future Native Audit
             </h3>
-            <p className="text-[11px] text-zinc-400">
+            <p className="text-[11px] text-[var(--muted)]">
               Execution: {audit.architecture.executionEnvironment}
             </p>
           </div>
         </div>
-        <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-300">
-          NATIVE OUT OF SCOPE
+        <span className="shrink-0 font-mono text-[10px] font-medium text-[var(--warning)]">
+          Native out of scope
         </span>
       </div>
 
       <div className="space-y-2.5">
-        <div className="rounded border border-zinc-800 bg-zinc-900/60 p-2.5">
-          <div className="mb-1 flex items-center gap-1.5 font-medium text-zinc-100">
-            <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+        <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2.5">
+          <div className="mb-1 flex items-center gap-1.5 font-medium text-[var(--text)]">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
             Installed-App Observation &amp; Input Boundary
           </div>
-          <p className="leading-relaxed text-zinc-400">
+          <p className="leading-relaxed text-[var(--muted)]">
             {audit.architecture.pwaCapabilityBoundary}
           </p>
-          <p className="mt-1.5 leading-relaxed text-zinc-400">
+          <p className="mt-1.5 leading-relaxed text-[var(--muted)]">
             {audit.architecture.pwaSuspensionRule}
           </p>
         </div>
 
         <div className="grid gap-2 md:grid-cols-3">
-          <div className="rounded border border-zinc-800/80 bg-zinc-900/40 p-2.5">
-            <div className="mb-1 flex items-center gap-1.5 font-medium text-zinc-200">
-              <Layers className="h-3.5 w-3.5 text-zinc-400" />
+          <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2.5">
+            <div className="mb-1 flex items-center gap-1.5 font-medium text-[var(--text)]">
+              <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
               MediaProjection (Future)
             </div>
-            <div className="mb-1 font-mono text-[10px] text-zinc-400">
+            <div className="mb-1 font-mono text-[10px] text-[var(--muted)]">
               {audit.futureNativeAndroidRequirements.mediaProjection.api}
             </div>
-            <ul className="list-disc space-y-1 pl-4 text-[11px] text-zinc-400">
+            <ul className="list-disc space-y-1 pl-4 text-[11px] text-[var(--muted)]">
               {audit.futureNativeAndroidRequirements.mediaProjection.requirements.map(
                 (req) => (
                   <li key={req}>{req}</li>
@@ -86,15 +86,15 @@ export function AndroidBoundaryAudit({
             </ul>
           </div>
 
-          <div className="rounded border border-zinc-800/80 bg-zinc-900/40 p-2.5">
-            <div className="mb-1 flex items-center gap-1.5 font-medium text-zinc-200">
-              <Smartphone className="h-3.5 w-3.5 text-zinc-400" />
+          <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2.5">
+            <div className="mb-1 flex items-center gap-1.5 font-medium text-[var(--text)]">
+              <Smartphone className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
               AccessibilityService (Future)
             </div>
-            <div className="mb-1 font-mono text-[10px] text-zinc-400">
+            <div className="mb-1 font-mono text-[10px] text-[var(--muted)]">
               {audit.futureNativeAndroidRequirements.accessibilityService.api}
             </div>
-            <ul className="list-disc space-y-1 pl-4 text-[11px] text-zinc-400">
+            <ul className="list-disc space-y-1 pl-4 text-[11px] text-[var(--muted)]">
               {audit.futureNativeAndroidRequirements.accessibilityService.requirements.map(
                 (req) => (
                   <li key={req}>{req}</li>
@@ -103,15 +103,15 @@ export function AndroidBoundaryAudit({
             </ul>
           </div>
 
-          <div className="rounded border border-zinc-800/80 bg-zinc-900/40 p-2.5">
-            <div className="mb-1 flex items-center gap-1.5 font-medium text-zinc-200">
-              <Lock className="h-3.5 w-3.5 text-zinc-400" />
+          <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2.5">
+            <div className="mb-1 flex items-center gap-1.5 font-medium text-[var(--text)]">
+              <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
               Input &amp; OS Limits (Future)
             </div>
-            <div className="mb-1 font-mono text-[10px] text-zinc-400">
+            <div className="mb-1 font-mono text-[10px] text-[var(--muted)]">
               {audit.futureNativeAndroidRequirements.inputInjectionAndAutomation.api}
             </div>
-            <ul className="list-disc space-y-1 pl-4 text-[11px] text-zinc-400">
+            <ul className="list-disc space-y-1 pl-4 text-[11px] text-[var(--muted)]">
               {audit.futureNativeAndroidRequirements.inputInjectionAndAutomation.requirements.map(
                 (req) => (
                   <li key={req}>{req}</li>
