@@ -22,6 +22,13 @@ import {
   type ComputerUseTextReasoner,
   type VisionModelRunner,
 } from "../eren/browser";
+import {
+  executeAndroidDeviceAction,
+  observeAndroidDeviceForUser,
+  resolveAndroidDeviceSelectionForUser,
+  resolveAndroidPackageName,
+  type AndroidActionRequest,
+} from "../eren/android";
 import { computeActionParamsHash } from "../eren/workflows/action-safety";
 import {
   authorizeCapabilityExecution,
@@ -244,6 +251,19 @@ export function routeGoalToCapability(input: {
     };
   }
 
+  if (input.preferredChannel === "ANDROID_DEVICE_HOST") {
+    const cap = findRegisteredCapability("android_device.task")!;
+    return {
+      executionChannel: "ANDROID_DEVICE_HOST",
+      capabilityId: cap.id,
+      capability: cap,
+      rationale:
+        "Routed to paired Eren Android Device Host (Artemis Accessibility Helper / UIAutomator2 fallback).",
+      requiresApproval: cap.requiresApproval,
+      requiresUserGesture: false,
+    };
+  }
+
   if (input.preferredChannel === "ANDROID_WEB_BRIDGE") {
     const requestsUnsupportedNativeOs =
       /\b(silently\s+control|silent\s+(?:android|native|app|screen)|background\s+(?:control|app|screen)|control\s+native|native\s+(?:instagram|whatsapp|facebook|android)\s+app|accessibility\s*service|arbitrary\s+(?:touch|tap|input)\s+injection|intercept\s+(?:sms|notification|call)|continuous\s+screen\s+capture)\b/i.test(
@@ -353,9 +373,9 @@ export function routeGoalToCapability(input: {
     };
   }
 
-  // Explicit Android intent / deep link requests only (never hijack web workflows like Instagram Web)
+  // Explicit Android intent / deep link / phone app requests only (never hijack web workflows like Instagram Web)
   if (
-    /\b(android\s+intent|deep\s+link|open\s+(?:the\s+)?(?:android\s+)?app|open\s+settings)\b/i.test(
+    /\b(android\s+intent|deep\s+link|open\s+(?:the\s+)?(?:android\s+)?app|open\s+settings|mere\s+phone\s+par|phone\s+par\s+(?:ye\s+)?(?:app|application))\b/i.test(
       lower,
     )
   ) {
@@ -365,7 +385,7 @@ export function routeGoalToCapability(input: {
       capabilityId: cap.id,
       capability: cap,
       rationale:
-        "Routed to Android Web Bridge to prepare a safe user-tap deep link / HTTPS launch.",
+        "Routed to Android Web Bridge to prepare a safe user-tap deep link / HTTPS launch inside Chrome PWA.",
       requiresApproval: false,
       requiresUserGesture: true,
     };
@@ -389,10 +409,10 @@ export function routeGoalToCapability(input: {
     };
   }
 
-  // Accessible websites (Instagram Web, YouTube Web, Facebook Web, LinkedIn Web, general sites)
+  // Accessible websites (Instagram Web, YouTube Web, Google, Facebook Web, LinkedIn Web, general sites)
   // route through the unified Universal Visual Computer Use Engine on Cloud Browser.
   if (
-    /\b(instagram|youtube|facebook|linkedin|twitter|x\.com|reddit|search|find|message|dm|send|click|fill|login|watch|comment|scroll|hover|drag|submit|navigate|open\s+web|computer\s+use)\b/i.test(
+    /\b(instagram|youtube|google|facebook|linkedin|twitter|x\.com|reddit|search|find|message|dm|send|click|fill|login|watch|comment|scroll|hover|drag|submit|navigate|open\s+web|computer\s+use|kholo|khol\s+do|search\s+karo|bhejo|send\s+karo|fill\s+karo|bharo|complete\s+karo)\b/i.test(
       lower,
     )
   ) {
@@ -403,7 +423,7 @@ export function routeGoalToCapability(input: {
       capability: cap,
       rationale:
         "Website interaction routed to Universal Visual Computer Use Engine (Cloud Browser Screenshot -> Understand -> Act -> Verify).",
-      requiresApproval: false,
+      requiresApproval: /\b(bhejo|send\s+karo|send\s+(?:message|dm|email)|submit|publish|form\s+fill\s+karo)\b/i.test(lower),
       requiresUserGesture: false,
     };
   }
@@ -460,6 +480,7 @@ export async function executeRoutedCapability(input: {
   goal: string;
   targetUrl?: string;
   actionPayload?: Record<string, unknown>;
+  taskId?: string;
   hasApproval: boolean;
   approvedActionId?: string;
   approvedParamsHash?: string;
@@ -1061,6 +1082,147 @@ export async function executeRoutedCapability(input: {
       verificationNotes: apiResult.summary,
       data: apiResult.data,
       ...(apiResult.error ? { error: apiResult.error } : {}),
+    };
+  }
+
+  if (cap.executionChannel === "ANDROID_DEVICE_HOST") {
+    const preferredDeviceId =
+      typeof input.actionPayload?.deviceId === "string"
+        ? input.actionPayload.deviceId.trim()
+        : undefined;
+    const selection = await resolveAndroidDeviceSelectionForUser(
+      input.userId,
+      preferredDeviceId,
+    );
+    if (!selection.hasOnlineDevice || !selection.selectedDevice) {
+      if (selection.requiresSelection) {
+        return {
+          invoked: false,
+          executed: false,
+          channel: "ANDROID_DEVICE_HOST",
+          capabilityId: cap.id,
+          verifiedOutcome: "NOT_VERIFIED",
+          verificationNotes: `Multiple Android devices (${selection.onlineDevices.length}) are online; user must select one.`,
+          requiresUserAction: true,
+          error: "Multiple Android devices connected. Select a target device first.",
+          data: {
+            devices: selection.onlineDevices.map((d) => ({
+              id: d.id,
+              model: d.model,
+              serial: d.serial,
+              transport: d.transport,
+            })),
+          },
+        };
+      }
+      return {
+        invoked: false,
+        executed: false,
+        channel: "ANDROID_DEVICE_HOST",
+        capabilityId: cap.id,
+        verifiedOutcome: "NOT_VERIFIED",
+        verificationNotes:
+          "No physical Android device or emulator is paired and online via Eren Android Device Host.",
+        error: "No Android device connected via ANDROID_DEVICE_HOST.",
+      };
+    }
+
+    const targetDevice = selection.selectedDevice;
+    const obs = await observeAndroidDeviceForUser({
+      userId: input.userId,
+      deviceId: targetDevice.id,
+      taskId: input.taskId,
+    });
+
+    const requestedAction =
+      (input.actionPayload?.androidAction as AndroidActionRequest | undefined) ??
+      (typeof input.actionPayload?.packageName === "string"
+        ? {
+            action: "app_launch" as const,
+            packageName:
+              resolveAndroidPackageName(input.actionPayload.packageName).packageName ??
+              input.actionPayload.packageName,
+          }
+        : undefined);
+
+    if (!requestedAction) {
+      return {
+        invoked: true,
+        executed: true,
+        channel: "ANDROID_DEVICE_HOST",
+        capabilityId: cap.id,
+        verifiedOutcome: obs.verificationStatus,
+        verificationNotes: `Observed live Android screen on ${targetDevice.model} (${obs.foregroundPackage ?? "unknown"}, ${obs.elements.length} nodes).`,
+        data: {
+          deviceId: targetDevice.id,
+          model: targetDevice.model,
+          observationId: obs.observationId,
+          foregroundPackage: obs.foregroundPackage,
+          foregroundActivity: obs.foregroundActivity,
+          elementCount: obs.elements.length,
+        },
+      };
+    }
+
+    const actRes = await executeAndroidDeviceAction({
+      userId: input.userId,
+      deviceId: targetDevice.id,
+      request: {
+        ...requestedAction,
+        observationId: obs.observationId,
+        taskId: input.taskId,
+        ...(input.hasApproval && requestedAction.approvalId
+          ? { approvalId: requestedAction.approvalId }
+          : {}),
+      },
+    });
+
+    if (actRes.requiresApproval) {
+      return {
+        invoked: true,
+        executed: false,
+        channel: "ANDROID_DEVICE_HOST",
+        capabilityId: cap.id,
+        verifiedOutcome: "NOT_VERIFIED",
+        verificationNotes: actRes.error || "Android sensitive action awaits user approval.",
+        requiresApproval: true,
+        approvalPayload: {
+          id: actRes.approvalId || `appr-${Date.now()}`,
+          approvalId: actRes.approvalId,
+          capabilityId: cap.id,
+          action: actRes.action,
+          executionChannel: "ANDROID_DEVICE_HOST",
+          riskLevel: "high",
+          riskTier: "high",
+          summary: actRes.error || `Approve Android ${actRes.action}`,
+          paramsHash: actRes.paramsHash,
+          actionDetails: {
+            deviceId: targetDevice.id,
+            action: actRes.action,
+            matchedElement: actRes.matchedElement,
+          },
+          requestedAt: new Date().toISOString(),
+        },
+      };
+    }
+
+    return {
+      invoked: true,
+      executed: actRes.ok,
+      channel: "ANDROID_DEVICE_HOST",
+      capabilityId: cap.id,
+      verifiedOutcome: actRes.verificationStatus,
+      verificationNotes: actRes.ok
+        ? `Executed '${actRes.action}' on ${targetDevice.model}; verification=${actRes.verificationStatus}.`
+        : actRes.error || `Android action '${actRes.action}' failed.`,
+      ...(actRes.error ? { error: actRes.error } : {}),
+      data: {
+        deviceId: targetDevice.id,
+        model: targetDevice.model,
+        observationId: actRes.afterObservation?.observationId ?? obs.observationId,
+        foregroundPackage: actRes.afterObservation?.foregroundPackage ?? obs.foregroundPackage,
+        uiDiff: actRes.uiDiff,
+      },
     };
   }
 

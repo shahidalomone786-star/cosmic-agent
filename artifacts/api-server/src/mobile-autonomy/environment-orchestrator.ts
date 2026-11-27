@@ -17,16 +17,58 @@ import { listUserIntegrations } from "./official-integrations";
 import type { PublicIntegrationRecord, PublicWebSessionRecord } from "./types";
 import { listUserWebSessions } from "./task-engine";
 
+import {
+  listUserMcpServers,
+  listUserMcpTools,
+  type McpPublicServerRecord,
+  type McpPublicToolRecord,
+} from "../eren/mcp";
+import {
+  listUserAndroidDevices,
+  listUserAndroidHosts,
+} from "../eren/android/relay-hub";
+import type {
+  AndroidDeviceRecord,
+  AndroidHostRecord,
+} from "../eren/android/types";
+
+type CloudBrowserSessionRecord = Awaited<
+  ReturnType<typeof defaultCloudBrowserManager.listSessions>
+>[number];
+
 export type OrchestratedEnvironment =
   | "CLOUD_BROWSER"
   | "ANDROID_WEB_BRIDGE"
   | "OFFICIAL_API"
   | "HUMAN_HANDOFF";
 
+export type UnifiedEnvironment =
+  | "CLOUD_BROWSER"
+  | "ANDROID_WEB_BRIDGE"
+  | "ANDROID_DEVICE_HOST"
+  | "MCP"
+  | "OFFICIAL_INTEGRATION"
+  | "HUMAN_HANDOFF";
+
+export function normalizeUnifiedEnvironment(
+  channel: ExecutionChannel | OrchestratedEnvironment | UnifiedEnvironment,
+): UnifiedEnvironment {
+  if (channel === "OFFICIAL_API" || channel === "OFFICIAL_INTEGRATION") {
+    return "OFFICIAL_INTEGRATION";
+  }
+  return channel;
+}
+
+export function toExecutionChannel(env: UnifiedEnvironment): ExecutionChannel {
+  if (env === "OFFICIAL_INTEGRATION") return "OFFICIAL_API";
+  return env;
+}
+
 export type EnvironmentHealthStatus = "healthy" | "degraded" | "unavailable";
 
 export interface ExecutionEnvironmentDeclaration {
   environment: OrchestratedEnvironment;
+  unifiedEnvironment?: UnifiedEnvironment;
   label: string;
   supportedCapabilities: string[];
   unsupportedCapabilities: string[];
@@ -44,10 +86,18 @@ export interface ExecutionEnvironmentDeclaration {
   healthStatus: EnvironmentHealthStatus;
 }
 
+export interface UnifiedEnvironmentDeclaration
+  extends Omit<ExecutionEnvironmentDeclaration, "environment"> {
+  environment: UnifiedEnvironment;
+  executionChannel: ExecutionChannel;
+}
+
 export interface DiscoveredEnvironmentSnapshot {
   discoveredAt: string;
   environments: Record<OrchestratedEnvironment, ExecutionEnvironmentDeclaration>;
   environmentList: ExecutionEnvironmentDeclaration[];
+  unifiedEnvironments: Record<UnifiedEnvironment, UnifiedEnvironmentDeclaration>;
+  unifiedEnvironmentList: UnifiedEnvironmentDeclaration[];
   modelReadiness: ModelRuntimeReadinessReport;
   connectedIntegrations: PublicIntegrationRecord[];
   activeWebSessions: PublicWebSessionRecord[];
@@ -68,14 +118,15 @@ export interface EnvironmentOrchestrationInput {
 }
 
 export interface EnvironmentOrchestrationDecision {
-  selectedEnvironment: OrchestratedEnvironment;
+  selectedEnvironment: OrchestratedEnvironment | "ANDROID_DEVICE_HOST";
+  selectedUnifiedEnvironment: UnifiedEnvironment;
   capabilityId: string;
   requiresApproval: boolean;
   requiresUserGesture: boolean;
   fallbackApplied: boolean;
   fallbackReason?: string;
   rationale: string;
-  selectedDeclaration: ExecutionEnvironmentDeclaration;
+  selectedDeclaration: ExecutionEnvironmentDeclaration | UnifiedEnvironmentDeclaration;
   discovered: DiscoveredEnvironmentSnapshot;
 }
 
@@ -84,6 +135,9 @@ function inferTargetUrlForNlGoal(goal: string, explicitUrl?: string): string | u
   const lower = goal.toLowerCase();
   if (/\binstagram\b/i.test(lower)) return "https://www.instagram.com/";
   if (/\byoutube\b/i.test(lower)) return "https://www.youtube.com/";
+  if (/\bgoogle\b/i.test(lower) && !/\bgoogle\s+(drive|docs|sheet|calendar|gmail|workspace)\b/i.test(lower)) {
+    return "https://www.google.com/";
+  }
   if (/\bfacebook\b/i.test(lower)) return "https://www.facebook.com/";
   if (/\blinkedin\b/i.test(lower)) return "https://www.linkedin.com/";
   const urlMatch = goal.match(/https:\/\/[^\s"'<>]+/i);
@@ -108,26 +162,35 @@ export async function discoverExecutionEnvironments(
       ? options.overrideCloudBrowserAvailable
       : Boolean(chromium.available && chromium.executablePath);
 
-  const [modelReadiness, browserSessions, webSessions, integrations] =
-    await Promise.all([
-      checkModelRuntimeReadiness(userId),
-      defaultCloudBrowserManager
-        .listSessions(userId)
-        .catch(
-          (): Awaited<
-            ReturnType<typeof defaultCloudBrowserManager.listSessions>
-          > => [],
-        ),
-      listUserWebSessions(userId).catch((): PublicWebSessionRecord[] => []),
-      listUserIntegrations(userId).catch((): PublicIntegrationRecord[] => []),
-    ]);
+  const [
+    modelReadiness,
+    browserSessions,
+    webSessions,
+    integrations,
+    mcpServers,
+    mcpTools,
+    androidHosts,
+    androidDevices,
+  ] = await Promise.all([
+    checkModelRuntimeReadiness(userId),
+    defaultCloudBrowserManager
+      .listSessions(userId)
+      .catch((): CloudBrowserSessionRecord[] => []),
+    listUserWebSessions(userId).catch((): PublicWebSessionRecord[] => []),
+    listUserIntegrations(userId).catch((): PublicIntegrationRecord[] => []),
+    listUserMcpServers(userId).catch((): McpPublicServerRecord[] => []),
+    listUserMcpTools({ userId }).catch((): McpPublicToolRecord[] => []),
+    listUserAndroidHosts(userId).catch((): AndroidHostRecord[] => []),
+    listUserAndroidDevices(userId).catch((): AndroidDeviceRecord[] => []),
+  ]);
 
   const registry = getCapabilityRegistrySnapshot();
   const activeBrowserSessions = browserSessions.filter(
-    (s) => s.status === "active" || s.status === "paused" || s.status === "needs_reattach",
+    (s: CloudBrowserSessionRecord) =>
+      s.status === "active" || s.status === "paused" || s.status === "needs_reattach",
   );
   const reattachOnlyCount = browserSessions.filter(
-    (s) => s.status === "needs_reattach",
+    (s: CloudBrowserSessionRecord) => s.status === "needs_reattach",
   ).length;
 
   const cloudSupported = cloudBrowserRuntimeOk
@@ -196,7 +259,10 @@ export async function discoverExecutionEnvironments(
 
   // ANDROID_WEB_BRIDGE: inspects genuine browser-reported capabilities from live PWA heartbeats
   const latestAndroidOrPwaSession =
-    webSessions.find((s) => s.platform === "pwa_standalone" || s.platform === "android_chrome") ??
+    webSessions.find(
+      (s: PublicWebSessionRecord) =>
+        s.platform === "pwa_standalone" || s.platform === "android_chrome",
+    ) ??
     webSessions[0] ??
     null;
   const reportedCaps = latestAndroidOrPwaSession?.capabilities ?? {};
@@ -277,7 +343,8 @@ export async function discoverExecutionEnvironments(
 
   // OFFICIAL_API: inspect connected & eligible integrations
   const eligibleIntegrations = integrations.filter(
-    (i) => i.eligible && i.status === "connected" && i.hasEncryptedSecret,
+    (i: PublicIntegrationRecord) =>
+      i.eligible && i.status === "connected" && i.hasEncryptedSecret,
   );
   const officialSupported: string[] = ["official.webhook_dispatch"];
   for (const integ of eligibleIntegrations) {
@@ -317,7 +384,7 @@ export async function discoverExecutionEnvironments(
       status: eligibleIntegrations.length > 0 ? "ready" : "none",
       detail:
         eligibleIntegrations.length > 0
-          ? `${eligibleIntegrations.length} eligible official integration(s): ${eligibleIntegrations.map((i) => i.provider).join(", ")}.`
+          ? `${eligibleIntegrations.length} eligible official integration(s): ${eligibleIntegrations.map((i: PublicIntegrationRecord) => i.provider).join(", ")}.`
           : "No eligible OAuth integrations connected; outbound webhooks remain available with user approval.",
     },
     screenshotAvailability: false,
@@ -358,21 +425,162 @@ export async function discoverExecutionEnvironments(
     healthStatus: "healthy",
   };
 
+  const connectedServerIds = new Set(
+    mcpServers
+      .filter((s: McpPublicServerRecord) => s.status === "connected" || s.status === "degraded")
+      .map((s: McpPublicServerRecord) => s.id),
+  );
+  const activeMcpTools = mcpTools.filter(
+    (t: McpPublicToolRecord) =>
+      t.enabled && (connectedServerIds.size === 0 || connectedServerIds.has(t.serverId)),
+  );
+  const mcpToolIds = activeMcpTools.map(
+    (t: McpPublicToolRecord) =>
+      t.capabilityId || `mcp.${t.serverSlug || "gateway"}.${t.toolName}`,
+  );
+  const degradedMcpServers = mcpServers.filter(
+    (s: McpPublicServerRecord) =>
+      s.healthStatus === "degraded" ||
+      s.healthStatus === "unreachable" ||
+      s.status === "degraded",
+  );
+  const mcpConnectedCount = mcpToolIds.length;
+  const mcpDecl: UnifiedEnvironmentDeclaration = {
+    environment: "MCP",
+    unifiedEnvironment: "MCP",
+    executionChannel: "MCP",
+    label: "MCP Gateway (External Tools)",
+    supportedCapabilities: mcpToolIds,
+    unsupportedCapabilities: [
+      "direct_visual_browser_control",
+      "silent_native_android_control",
+    ],
+    authRequirements: [
+      "Connected MCP server with explicit per-user consent and encrypted credentials.",
+    ],
+    sessionAvailability: {
+      available: mcpConnectedCount > 0,
+      activeSessionCount: mcpConnectedCount,
+      status: mcpConnectedCount > 0 ? "ready" : "none",
+      detail:
+        mcpConnectedCount > 0
+          ? `${mcpConnectedCount} external MCP tool(s) available under Eren governance.`
+          : "No external MCP servers connected; built-in browser/PWA capabilities do not require MCP.",
+    },
+    screenshotAvailability: false,
+    inputActionSupport: ["mcp_tool_invoke"],
+    executionLimitations: [
+      "Not required for built-in Cloud Browser visual interaction.",
+      "Mutations obey consent and parameter-bound approval policy.",
+    ],
+    permissionRequirements: ["Per-server user consent", "Encrypted per-user MCP tokens"],
+    healthStatus:
+      mcpConnectedCount > 0
+        ? degradedMcpServers.length > 0
+          ? "degraded"
+          : "healthy"
+        : "degraded",
+  };
+
+  const connectedAndroidHosts = androidHosts.filter((h) => h.status === "connected");
+  const onlineAndroidDevices = androidDevices.filter(
+    (d) =>
+      d.connectionState === "online" ||
+      d.connectionState === "busy",
+  );
+  const selectedAndroidDevice =
+    onlineAndroidDevices.find((d) => d.selectedForUser) ?? onlineAndroidDevices[0] ?? null;
+  const androidHostSupportedCaps =
+    onlineAndroidDevices.length > 0
+      ? registry.capabilities
+          .filter((c) => c.executionChannel === "ANDROID_DEVICE_HOST")
+          .map((c) => c.id)
+      : [];
+  const androidDeviceHostDecl: UnifiedEnvironmentDeclaration = {
+    environment: "ANDROID_DEVICE_HOST",
+    unifiedEnvironment: "ANDROID_DEVICE_HOST",
+    executionChannel: "ANDROID_DEVICE_HOST",
+    label: "Eren Android Device Host (Local ADB Relay)",
+    supportedCapabilities: androidHostSupportedCaps,
+    unsupportedCapabilities: ["unpaired_unauthenticated_adb", "background_silent_override"],
+    authRequirements: [
+      "Paired local Eren Android Device Host (`eren-android-host pair`) with bearer-authenticated outbound WebSocket relay.",
+    ],
+    sessionAvailability: {
+      available: onlineAndroidDevices.length > 0,
+      activeSessionCount: onlineAndroidDevices.length,
+      status: onlineAndroidDevices.length > 0 ? "ready" : connectedAndroidHosts.length > 0 ? "none" : "unavailable",
+      detail: selectedAndroidDevice
+        ? `Connected Android device '${selectedAndroidDevice.model}' (${selectedAndroidDevice.serial}, backend=${selectedAndroidDevice.activeBackend}).`
+        : connectedAndroidHosts.length > 0
+          ? `${connectedAndroidHosts.length} host(s) connected; attach or start an Android device via USB/emulator.`
+          : "No local Eren Android Device Host paired/connected.",
+    },
+    screenshotAvailability: onlineAndroidDevices.length > 0,
+    inputActionSupport:
+      onlineAndroidDevices.length > 0
+        ? [
+            "accessibility_hierarchy_observe",
+            "uiautomator2_fallback_observe",
+            "screenshot_diff_verify",
+            "click",
+            "long_press",
+            "swipe",
+            "scroll",
+            "type_text",
+            "keyboard_action",
+            "app_launch",
+          ]
+        : [],
+    executionLimitations: [
+      "Requires explicit user request for Android device automation.",
+      "High-risk messaging, payments, deletions, security edits, and installs pause for approval.",
+    ],
+    permissionRequirements: [
+      "Paired Eren Android Device Host token",
+      "Parameter-bound approval for sensitive device actions",
+    ],
+    healthStatus:
+      onlineAndroidDevices.length > 0
+        ? "healthy"
+        : connectedAndroidHosts.length > 0
+          ? "degraded"
+          : "unavailable",
+  };
+
   const environments: Record<OrchestratedEnvironment, ExecutionEnvironmentDeclaration> = {
-    CLOUD_BROWSER: cloudBrowserDecl,
-    ANDROID_WEB_BRIDGE: androidBridgeDecl,
-    OFFICIAL_API: officialApiDecl,
-    HUMAN_HANDOFF: humanHandoffDecl,
+    CLOUD_BROWSER: { ...cloudBrowserDecl, unifiedEnvironment: "CLOUD_BROWSER" },
+    ANDROID_WEB_BRIDGE: { ...androidBridgeDecl, unifiedEnvironment: "ANDROID_WEB_BRIDGE" },
+    OFFICIAL_API: { ...officialApiDecl, unifiedEnvironment: "OFFICIAL_INTEGRATION" },
+    HUMAN_HANDOFF: { ...humanHandoffDecl, unifiedEnvironment: "HUMAN_HANDOFF" },
+  };
+
+  const unifiedEnvironments: Record<UnifiedEnvironment, UnifiedEnvironmentDeclaration> = {
+    CLOUD_BROWSER: { ...cloudBrowserDecl, environment: "CLOUD_BROWSER", executionChannel: "CLOUD_BROWSER" },
+    ANDROID_WEB_BRIDGE: { ...androidBridgeDecl, environment: "ANDROID_WEB_BRIDGE", executionChannel: "ANDROID_WEB_BRIDGE" },
+    ANDROID_DEVICE_HOST: androidDeviceHostDecl,
+    MCP: mcpDecl,
+    OFFICIAL_INTEGRATION: { ...officialApiDecl, environment: "OFFICIAL_INTEGRATION", executionChannel: "OFFICIAL_API" },
+    HUMAN_HANDOFF: { ...humanHandoffDecl, environment: "HUMAN_HANDOFF", executionChannel: "HUMAN_HANDOFF" },
   };
 
   return {
     discoveredAt: new Date().toISOString(),
     environments,
     environmentList: [
-      cloudBrowserDecl,
-      androidBridgeDecl,
-      officialApiDecl,
-      humanHandoffDecl,
+      environments.CLOUD_BROWSER,
+      environments.ANDROID_WEB_BRIDGE,
+      environments.OFFICIAL_API,
+      environments.HUMAN_HANDOFF,
+    ],
+    unifiedEnvironments,
+    unifiedEnvironmentList: [
+      unifiedEnvironments.CLOUD_BROWSER,
+      unifiedEnvironments.ANDROID_WEB_BRIDGE,
+      unifiedEnvironments.ANDROID_DEVICE_HOST,
+      unifiedEnvironments.MCP,
+      unifiedEnvironments.OFFICIAL_INTEGRATION,
+      unifiedEnvironments.HUMAN_HANDOFF,
     ],
     modelReadiness,
     connectedIntegrations: integrations,
@@ -416,10 +624,10 @@ export async function orchestrateExecutionEnvironment(
     : undefined;
 
   // Map MCP cleanly onto OFFICIAL_API / fallback if ever proposed
-  let candidateEnv: OrchestratedEnvironment =
+  let candidateEnv: OrchestratedEnvironment | "ANDROID_DEVICE_HOST" =
     routeDecision.executionChannel === "MCP"
       ? "OFFICIAL_API"
-      : (routeDecision.executionChannel as OrchestratedEnvironment);
+      : (routeDecision.executionChannel as OrchestratedEnvironment | "ANDROID_DEVICE_HOST");
   let capabilityId = routeDecision.capabilityId;
   let requiresApproval = routeDecision.requiresApproval;
   let requiresUserGesture = routeDecision.requiresUserGesture;
@@ -508,14 +716,19 @@ export async function orchestrateExecutionEnvironment(
   const selectedDeclaration =
     candidateEnv === "CLOUD_BROWSER"
       ? cloudDecl
-      : candidateEnv === "ANDROID_WEB_BRIDGE"
-        ? androidDecl
-        : candidateEnv === "OFFICIAL_API"
-          ? officialDecl
-          : handoffDecl;
+      : candidateEnv === "ANDROID_DEVICE_HOST"
+        ? discovered.unifiedEnvironments.ANDROID_DEVICE_HOST
+        : candidateEnv === "ANDROID_WEB_BRIDGE"
+          ? androidDecl
+          : candidateEnv === "OFFICIAL_API"
+            ? officialDecl
+            : handoffDecl;
+
+  const selectedUnifiedEnvironment = normalizeUnifiedEnvironment(candidateEnv);
 
   return {
     selectedEnvironment: candidateEnv,
+    selectedUnifiedEnvironment,
     capabilityId,
     requiresApproval,
     requiresUserGesture,
@@ -524,5 +737,60 @@ export async function orchestrateExecutionEnvironment(
     rationale,
     selectedDeclaration,
     discovered,
+  };
+}
+
+/**
+ * Phase 7 Unified Environment Selector owned directly by Eren.
+ * Evaluates all environments (CLOUD_BROWSER, ANDROID_DEVICE_HOST, ANDROID_WEB_BRIDGE, MCP,
+ * OFFICIAL_INTEGRATION, HUMAN_HANDOFF) based on task, availability,
+ * authorization, and capability requirements.
+ */
+export async function selectUnifiedErenEnvironment(
+  input: EnvironmentOrchestrationInput,
+): Promise<EnvironmentOrchestrationDecision & { unifiedEnvironment: UnifiedEnvironment }> {
+  const decision = await orchestrateExecutionEnvironment(input);
+  const lower = input.goal.toLowerCase();
+  const mcpDecl = decision.discovered.unifiedEnvironments.MCP;
+  const androidHostDecl = decision.discovered.unifiedEnvironments.ANDROID_DEVICE_HOST;
+
+  const targetsPhysicalAndroidDevice =
+    input.preferredChannel === "ANDROID_DEVICE_HOST" ||
+    (androidHostDecl.sessionAvailability.available &&
+      /\b(connected\s+android|android\s+device|android\s+emulator|mere\s+phone\s+mein|phone\s+mein|on\s+my\s+(?:android\s+)?phone)\b/i.test(
+        lower,
+      ));
+
+  if (targetsPhysicalAndroidDevice) {
+    return {
+      ...decision,
+      selectedEnvironment: "ANDROID_DEVICE_HOST",
+      selectedUnifiedEnvironment: "ANDROID_DEVICE_HOST",
+      unifiedEnvironment: "ANDROID_DEVICE_HOST",
+      capabilityId: input.capabilityId || "android_device.task",
+      selectedDeclaration: androidHostDecl,
+      rationale: androidHostDecl.sessionAvailability.available
+        ? `Selected Eren Android Device Host (${androidHostDecl.sessionAvailability.detail}).`
+        : "ANDROID_DEVICE_HOST explicitly requested; host/device pairing status checked.",
+    };
+  }
+
+  if (
+    /\bmcp\b/i.test(lower) &&
+    mcpDecl.supportedCapabilities.length > 0 &&
+    input.preferredChannel !== "CLOUD_BROWSER"
+  ) {
+    return {
+      ...decision,
+      selectedUnifiedEnvironment: "MCP",
+      unifiedEnvironment: "MCP",
+      capabilityId: mcpDecl.supportedCapabilities[0] || "mcp.gateway.tool",
+      rationale: `Selected MCP Gateway (${mcpDecl.supportedCapabilities.length} connected external tool(s)).`,
+    };
+  }
+
+  return {
+    ...decision,
+    unifiedEnvironment: decision.selectedUnifiedEnvironment,
   };
 }

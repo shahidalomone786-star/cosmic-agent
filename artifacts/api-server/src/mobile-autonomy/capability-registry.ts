@@ -338,6 +338,54 @@ export const CAPABILITY_DEFINITIONS: readonly CapabilityDefinition[] = [
     verificationStrategy: "HTTP response ID & status verification.",
     availability: "conditional",
   },
+  {
+    id: "android_device.observe",
+    version: "1.0.0",
+    title: "Android Device Host · Screen & UI Hierarchy Observation",
+    description:
+      "Captures live Android screen screenshot and normalized accessibility/UIAutomator hierarchy through the user's paired local Eren Android Device Host.",
+    executionChannel: "ANDROID_DEVICE_HOST",
+    requiredPermissions: ["authenticated_user", "paired_android_host"],
+    preconditions: ["Authenticated local Eren Android Device Host connected with an online ADB device."],
+    requiresApproval: false,
+    riskLevel: "low",
+    expectedPostconditions: ["Fresh screenshot + indexed element coordinates returned."],
+    verificationStrategy: "SHA-256 checksum & freshness TTL tracking.",
+    availability: "conditional",
+  },
+  {
+    id: "android_device.act",
+    version: "1.0.0",
+    title: "Android Device Host · Grounded UI Action",
+    description:
+      "Executes tap, double-tap, long-press, swipe, scroll, text entry, and app navigation via Artemis Accessibility Helper / UIAutomator2 fallback on the paired Android device.",
+    executionChannel: "ANDROID_DEVICE_HOST",
+    requiredPermissions: ["authenticated_user", "paired_android_host"],
+    preconditions: [
+      "Fresh observationId (<20s TTL) grounded before action.",
+      "Sensitive actions (messaging, publishing, purchases, deletes, security, installs) require parameter-bound approval.",
+    ],
+    requiresApproval: false,
+    riskLevel: "medium",
+    expectedPostconditions: ["Post-action screenshot diff confirms UI transition."],
+    verificationStrategy: "Pure-Node PNG ROI & global screen-change diff verification.",
+    availability: "conditional",
+  },
+  {
+    id: "android_device.task",
+    version: "1.0.0",
+    title: "Android Device Host · Eren-Orchestrated Device Task",
+    description:
+      "Executes multi-step user-directed Android automation under Eren's planner, model router, per-device FIFO locking, and approval gates.",
+    executionChannel: "ANDROID_DEVICE_HOST",
+    requiredPermissions: ["authenticated_user", "paired_android_host"],
+    preconditions: ["Explicit user instruction for Android device control and connected device host."],
+    requiresApproval: false,
+    riskLevel: "medium",
+    expectedPostconditions: ["Task checkpoints, artifacts, and verified outcomes recorded."],
+    verificationStrategy: "Pre/post observation diff + Eren workflow audit.",
+    availability: "conditional",
+  },
 ] as const;
 
 export const UNSUPPORTED_ANDROID_CAPABILITIES: readonly UnsupportedAndroidCapability[] = [

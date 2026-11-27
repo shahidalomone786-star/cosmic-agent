@@ -1345,6 +1345,10 @@ async function runDefaultErenLoopForTask(input: {
     task: input.goal,
     model: input.modelId,
   });
+  session.activeAutonomyTaskId = input.taskId;
+  if (input.browserSessionId) {
+    session.activeBrowserSessionId = input.browserSessionId;
+  }
 
   const finished = await erenMod.runErenLoop({
     session,
@@ -1352,6 +1356,8 @@ async function runDefaultErenLoopForTask(input: {
     config: {
       maxTurns: 16,
       maxRuntimeMs: 10 * 60 * 1000,
+      autonomyTaskId: input.taskId,
+      enableModelRouting: true,
     },
   });
 
@@ -1372,8 +1378,11 @@ async function runDefaultErenLoopForTask(input: {
       finished.summary ||
       finished.error ||
       `Eren loop finished with status '${finished.status}'.`,
-    verificationStatus: finished.status === "completed" ? "REAL" : "NOT_VERIFIED",
-    browserSessionId: input.browserSessionId ?? null,
+    verificationStatus:
+      finished.latestVerificationStatus ??
+      (finished.status === "completed" ? "REAL" : "NOT_VERIFIED"),
+    browserSessionId: finished.activeBrowserSessionId ?? input.browserSessionId ?? null,
+    activeTabId: finished.activeTabId ?? null,
     usage: {
       inputTokens: finished.usage.inputTokens,
       outputTokens: finished.usage.outputTokens,
@@ -2935,6 +2944,7 @@ export async function pauseMobileAutonomyTask(
   reason?: string,
   options?: {
     skipBrowserSync?: boolean;
+    skipErenSync?: boolean;
     browserManager?: CloudBrowserSessionManager;
   },
 ): Promise<MobileAutonomyTaskRecord> {
@@ -2983,6 +2993,22 @@ export async function pauseMobileAutonomyTask(
       const manager = options?.browserManager ?? defaultCloudBrowserManager;
       await manager.pauseSession(userId, task.browserSessionId).catch(() => undefined);
     }
+    if (!options?.skipErenSync && updated.erenSessionId) {
+      try {
+        const erenService = await import("../eren/eren-service");
+        await erenService
+          .pauseErenSession({
+            ownerId: userId,
+            sessionId: updated.erenSessionId,
+            reason: reason || "Paused from autonomy task control.",
+            skipBrowserSync: true,
+            skipTaskSync: true,
+          })
+          .catch(() => undefined);
+      } catch {
+        // Non-fatal if linked Eren session is already terminal
+      }
+    }
     return updated;
   });
 }
@@ -2993,6 +3019,7 @@ export async function resumeMobileAutonomyTask(
   options?: {
     autoAdvance?: boolean;
     skipBrowserSync?: boolean;
+    skipErenSync?: boolean;
     cloudBrowserRunner?: CloudBrowserResearchRunner;
     browserManager?: CloudBrowserSessionManager;
     erenRunner?: ErenLoopRunner;
@@ -3045,6 +3072,21 @@ export async function resumeMobileAutonomyTask(
       const manager = options?.browserManager ?? defaultCloudBrowserManager;
       await manager.resumeSession(userId, task.browserSessionId).catch(() => undefined);
     }
+    if (!options?.skipErenSync && resumed.erenSessionId) {
+      try {
+        const erenService = await import("../eren/eren-service");
+        await erenService
+          .resumeErenSession({
+            ownerId: userId,
+            sessionId: resumed.erenSessionId,
+            skipBrowserSync: true,
+            skipTaskSync: true,
+          })
+          .catch(() => undefined);
+      } catch {
+        // Non-fatal if linked Eren session is not in paused state
+      }
+    }
 
     if (options?.autoAdvance) {
       const wfId =
@@ -3077,6 +3119,7 @@ export async function cancelMobileAutonomyTask(
   taskId: string,
   options?: {
     skipBrowserSync?: boolean;
+    skipErenSync?: boolean;
     browserManager?: CloudBrowserSessionManager;
   },
 ): Promise<MobileAutonomyTaskRecord> {
@@ -3119,6 +3162,19 @@ export async function cancelMobileAutonomyTask(
     if (!options?.skipBrowserSync && task.browserSessionId) {
       const manager = options?.browserManager ?? defaultCloudBrowserManager;
       await manager.closeSession(userId, task.browserSessionId).catch(() => undefined);
+    }
+    if (!options?.skipErenSync && updated.erenSessionId) {
+      try {
+        const erenService = await import("../eren/eren-service");
+        await erenService
+          .cancelErenSession(userId, updated.erenSessionId, {
+            skipBrowserSync: true,
+            skipTaskSync: true,
+          })
+          .catch(() => undefined);
+      } catch {
+        // Non-fatal if linked Eren session is already terminal
+      }
     }
     return updated;
   });
