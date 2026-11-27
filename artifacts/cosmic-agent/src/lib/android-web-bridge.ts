@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 export interface BeforeInstallPromptEvent extends Event {
   readonly platforms: string[];
@@ -249,16 +249,25 @@ export function useAndroidWebBridge() {
     return result;
   }, []);
 
-  return {
-    capabilities: {
+  const memoizedCapabilities = useMemo(
+    () => ({
       ...capabilities,
       supportsInstallPrompt: Boolean(deferredPrompt) || capabilities.supportsInstallPrompt,
-    },
+    }),
+    [capabilities, deferredPrompt],
+  );
+
+  const refreshCapabilities = useCallback(() => {
+    setCapabilities(detectAndroidWebBridge());
+  }, []);
+
+  return {
+    capabilities: memoizedCapabilities,
     canPromptInstall: Boolean(deferredPrompt) && !capabilities.isStandalonePwa,
     installing,
     promptInstall,
     requestNotificationPermission,
-    refreshCapabilities: () => setCapabilities(detectAndroidWebBridge()),
+    refreshCapabilities,
   };
 }
 
