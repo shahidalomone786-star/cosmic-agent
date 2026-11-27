@@ -27,6 +27,14 @@ const HIGH_RISK_ACTION_NAMES = new Set([
   "update_2fa",
   "submit_consequential_form",
   "webhook_dispatch",
+  "android_send_message",
+  "android_publish_content",
+  "android_purchase_payment",
+  "android_delete_data",
+  "android_security_account_change",
+  "android_install_app",
+  "android_grant_permission",
+  "android_shell_command",
 ]);
 
 const MEDIUM_RISK_ACTION_NAMES = new Set([
@@ -413,6 +421,7 @@ export async function enforceWorkflowActionSafety(input: {
   userId: string;
   workflowId?: string | null;
   stepId?: string | null;
+  taskId?: string | null;
   actionName: string;
   capabilityId?: string | null;
   params: Record<string, unknown>;
@@ -508,6 +517,19 @@ export async function enforceWorkflowActionSafety(input: {
           eq(erenActionApprovalsTable.userId, input.userId),
           eq(erenActionApprovalsTable.workflowId, input.workflowId),
           eq(erenActionApprovalsTable.stepId, input.stepId),
+        ),
+      )
+      .orderBy(desc(erenActionApprovalsTable.createdAt));
+    approvalRow = rows.find((r) => r.status === "approved") ?? rows[0];
+  } else if (input.taskId) {
+    const rows = await db
+      .select()
+      .from(erenActionApprovalsTable)
+      .where(
+        and(
+          eq(erenActionApprovalsTable.userId, input.userId),
+          eq(erenActionApprovalsTable.taskId, input.taskId),
+          eq(erenActionApprovalsTable.actionName, input.actionName),
         ),
       )
       .orderBy(desc(erenActionApprovalsTable.createdAt));

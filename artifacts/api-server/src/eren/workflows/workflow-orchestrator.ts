@@ -309,6 +309,8 @@ export async function createAutonomousWorkflow(input: {
   userId: string;
   projectId?: string;
   taskId?: string | null;
+  erenSessionId?: string | null;
+  sourceSurface?: "website" | "pwa" | "api";
   objective: string;
   title?: string;
   domain?: WorkflowDomain;
@@ -369,6 +371,8 @@ export async function createAutonomousWorkflow(input: {
       id: taskId,
       userId: input.userId,
       projectId,
+      erenSessionId: input.erenSessionId ?? null,
+      sourceSurface: input.sourceSurface ?? "website",
       title: (input.title?.trim() || input.objective.slice(0, 100)).slice(0, 120),
       goal: input.objective,
       status: "PLANNING",
@@ -422,6 +426,7 @@ export async function createAutonomousWorkflow(input: {
     await db
       .update(mobileAutonomyTasksTable)
       .set({
+        ...(input.erenSessionId ? { erenSessionId: input.erenSessionId } : {}),
         metadata: {
           ...(existingTask.metadata ?? {}),
           workflowId,
@@ -940,10 +945,12 @@ export async function advanceWorkflowExecution(input: {
             summary: `Extracted ${res.source.facts.length} structured facts from ${res.source.url}.`,
           };
         } else {
-          stepOk = true;
-          stepVerificationClass = "REAL";
-          visibleTextAfter = "No remote URL specified; inspected workflow context.";
+          stepOk = false;
+          stepVerificationClass = "NOT_VERIFIED";
+          visibleTextAfter =
+            "No target URL was provided for navigate_research; supply a validated URL or execute Cloud Browser discovery first.";
           evidencePayload = { summary: visibleTextAfter };
+          throw new Error(visibleTextAfter);
         }
       } else if (step.stepKind === "compare_sources") {
         const comp = compareResearchSources(collectedSources);

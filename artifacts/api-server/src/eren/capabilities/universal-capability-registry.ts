@@ -1,9 +1,17 @@
 import type { ActionRiskTier, ExecutionChannel } from "@workspace/db";
+import type { ErenPopupType } from "../eren-types";
+import { resolveChromiumExecutable } from "../eren-browser";
 import {
   CAPABILITY_DEFINITIONS,
   getCapabilityRegistrySnapshot,
 } from "../../mobile-autonomy/capability-registry";
 import { listUserIntegrations } from "../../mobile-autonomy/official-integrations";
+import {
+  listUserAndroidDevices,
+  listUserAndroidHosts,
+  type AndroidDeviceRecord,
+  type AndroidHostRecord,
+} from "../android";
 import { getErenFunctionDeclarations } from "../eren-tools";
 import {
   listUserMcpServers,
@@ -18,6 +26,16 @@ export type CapabilityAvailabilityState =
   | "requires_auth"
   | "requires_user_gesture"
   | "unavailable";
+
+export interface CapabilityPopupProfile {
+  requiredConfig: string[];
+  requiredConnections: string[];
+  requiredPermissions: string[];
+  approvalRequired: boolean;
+  popupType: ErenPopupType | null;
+  preflightStatus: "ready" | "missing_config" | "missing_connection" | "requires_approval" | "unavailable";
+  preflightReason?: string;
+}
 
 export interface CapabilityAuthRequirement {
   kind:
@@ -42,6 +60,7 @@ export interface UniversalCapability {
     | "cloud_browser"
     | "official_api"
     | "android_web_bridge"
+    | "android_device_host"
     | "human_handoff"
     | "workflow"
     | "mcp";
@@ -54,6 +73,7 @@ export interface UniversalCapability {
   availability: CapabilityAvailabilityState;
   availabilityReason?: string;
   approvalRequired: boolean;
+  popupProfile: CapabilityPopupProfile;
   serverId?: string;
   serverSlug?: string;
   toolName?: string;
@@ -100,6 +120,34 @@ const READ_ONLY_NATIVE_TOOLS = new Set([
   "discover_capabilities",
 ]);
 
+const ANDROID_NATIVE_READ_TOOLS = new Set([
+  "get_connected_devices",
+  "get_device_status",
+  "get_device_screenshot",
+  "inspect_screen",
+  "wait_for_screen",
+  "verify_android_action",
+]);
+
+const ANDROID_NATIVE_TOOL_NAMES = new Set([
+  "get_connected_devices",
+  "get_device_status",
+  "get_device_screenshot",
+  "open_app",
+  "tap",
+  "long_press",
+  "swipe",
+  "scroll",
+  "type_text",
+  "press_back",
+  "press_home",
+  "press_enter",
+  "wait_for_screen",
+  "inspect_screen",
+  "execute_android_action",
+  "verify_android_action",
+]);
+
 const HIGH_RISK_NATIVE_TOOLS = new Set([
   "delete_file",
   "run_command",
@@ -111,7 +159,9 @@ const HIGH_RISK_NATIVE_TOOLS = new Set([
 
 function classifyNativeToolRisk(toolName: string): ActionRiskTier {
   if (HIGH_RISK_NATIVE_TOOLS.has(toolName)) return "high";
-  if (READ_ONLY_NATIVE_TOOLS.has(toolName)) return "low";
+  if (READ_ONLY_NATIVE_TOOLS.has(toolName) || ANDROID_NATIVE_READ_TOOLS.has(toolName)) {
+    return "low";
+  }
   return "medium";
 }
 
@@ -160,6 +210,7 @@ function priorityScoreForSource(cap: UniversalCapability): number {
     case "workflow":
       return 80;
     case "android_web_bridge":
+    case "android_device_host":
     case "human_handoff":
       return 70;
     case "mcp": {
@@ -209,12 +260,36 @@ export async function discoverCapabilitiesForUser(input: {
 
   // 1. Mobile Autonomy, Cloud Browser, Official API, Workflow & Human Handoff Capabilities
   const snapshot = getCapabilityRegistrySnapshot();
-  const userIntegrations = input.userId
-    ? await listUserIntegrations(input.userId).catch(() => [])
-    : [];
+  const [userIntegrations, userAndroidHosts, userAndroidDevices]: [
+    Awaited<ReturnType<typeof listUserIntegrations>>,
+    AndroidHostRecord[],
+    AndroidDeviceRecord[],
+  ] = input.userId
+    ? await Promise.all([
+        listUserIntegrations(input.userId).catch(() => []),
+        listUserAndroidHosts(input.userId).catch((): AndroidHostRecord[] => []),
+        listUserAndroidDevices(input.userId).catch((): AndroidDeviceRecord[] => []),
+      ])
+    : [[], [], []];
   const integrationByProvider = new Map(
     userIntegrations.map((item) => [item.provider, item]),
   );
+  const connectedHostIds = new Set(
+    userAndroidHosts.filter((h) => h.status === "connected" && !h.revokedAt).map((h) => h.id),
+  );
+  const onlineAndroidDevices = userAndroidDevices.filter(
+    (d) =>
+      connectedHostIds.has(d.hostId) &&
+      (d.connectionState === "online" || d.connectionState === "busy"),
+  );
+
+  const browserExecutableAvailable = (() => {
+    try {
+      return Boolean(resolveChromiumExecutable()?.executablePath);
+    } catch {
+      return false;
+    }
+  })();
 
   for (const def of CAPABILITY_DEFINITIONS) {
     const snapEntry = snapshot.capabilities.find((c) => c.id === def.id);
@@ -232,6 +307,9 @@ export async function discoverCapabilitiesForUser(input: {
         ? "Requires explicit parameter-bound user approval."
         : "Available for authenticated workspace sessions.",
     };
+    const requiredConfig: string[] = [];
+    const requiredConnections: string[] = [];
+    let popupType: ErenPopupType | null = def.requiresApproval ? "permission_approval" : null;
 
     if (def.executionChannel === "OFFICIAL_API") {
       const providerKey = def.id.includes("instagram_pro")
@@ -242,6 +320,8 @@ export async function discoverCapabilitiesForUser(input: {
             ? "webhook_official"
             : null;
       if (providerKey) {
+        requiredConfig.push(`${providerKey}_credentials`);
+        requiredConnections.push(providerKey);
         const connected = integrationByProvider.get(providerKey);
         const isEligibleConnected = Boolean(
           connected && connected.status === "connected" && connected.eligible,
@@ -260,14 +340,42 @@ export async function discoverCapabilitiesForUser(input: {
         if (!isEligibleConnected) {
           availability = "requires_auth";
           availabilityReason = authRequirement.details;
+          popupType = "oauth_authorization";
         }
       }
+    } else if (def.executionChannel === "CLOUD_BROWSER") {
+      requiredConnections.push("cloud_browser_runtime");
+      if (!browserExecutableAvailable && availability === "unavailable") {
+        popupType = "cloud_browser_config";
+      }
     } else if (def.executionChannel === "ANDROID_WEB_BRIDGE") {
+      requiredConnections.push("mobile_pwa_gesture");
       authRequirement = {
         kind: "user_gesture",
         connected: true,
         details: "Requires user tap or PWA file/share selection in mobile browser.",
       };
+      popupType = "permission_approval";
+    } else if (def.executionChannel === "ANDROID_DEVICE_HOST") {
+      requiredConfig.push("android_host_pairing");
+      requiredConnections.push("android_device_host");
+      const ready = onlineAndroidDevices.length > 0;
+      authRequirement = {
+        kind: "session",
+        provider: "android_device_host",
+        connected: ready,
+        details: ready
+          ? `${onlineAndroidDevices.length} paired Android device(s) online via ARTEMIS Device Host.`
+          : "No paired Android device host/device is currently online.",
+      };
+      if (!ready) {
+        availability = "requires_auth";
+        availabilityReason = authRequirement.details;
+        popupType = "android_device_pairing";
+      } else {
+        availability = "available";
+        availabilityReason = authRequirement.details;
+      }
     }
 
     const sourceKind: UniversalCapability["sourceKind"] =
@@ -277,9 +385,22 @@ export async function discoverCapabilitiesForUser(input: {
           ? "cloud_browser"
           : def.executionChannel === "OFFICIAL_API"
             ? "official_api"
-            : def.executionChannel === "ANDROID_WEB_BRIDGE"
-              ? "android_web_bridge"
-              : "human_handoff";
+            : def.executionChannel === "ANDROID_DEVICE_HOST"
+              ? "android_device_host"
+              : def.executionChannel === "ANDROID_WEB_BRIDGE"
+                ? "android_web_bridge"
+                : "human_handoff";
+
+    const preflightStatus: CapabilityPopupProfile["preflightStatus"] =
+      availability === "unavailable"
+        ? "unavailable"
+        : availability === "requires_auth"
+          ? requiredConnections.length > 0
+            ? "missing_connection"
+            : "missing_config"
+          : def.requiresApproval
+            ? "requires_approval"
+            : "ready";
 
     registerCap({
       id: def.id,
@@ -295,6 +416,15 @@ export async function discoverCapabilitiesForUser(input: {
       availability,
       availabilityReason,
       approvalRequired: def.requiresApproval,
+      popupProfile: {
+        requiredConfig,
+        requiredConnections,
+        requiredPermissions: [...def.requiredPermissions],
+        approvalRequired: def.requiresApproval,
+        popupType: def.id.startsWith("workflow.") && popupType === null ? "workflow_config" : popupType,
+        preflightStatus,
+        preflightReason: availabilityReason,
+      },
     });
   }
 
@@ -302,31 +432,93 @@ export async function discoverCapabilitiesForUser(input: {
   for (const decl of getErenFunctionDeclarations()) {
     const riskTier = classifyNativeToolRisk(decl.name);
     const isBrowserTool = decl.name === "cloud_browser" || decl.name === "preview_screenshot";
+    const isAndroidTool = ANDROID_NATIVE_TOOL_NAMES.has(decl.name);
+    const androidDeviceReady = onlineAndroidDevices.length > 0;
+    const isDiscoveryReadTool = decl.name === "get_connected_devices";
+    const reqPerms =
+      riskTier === "high"
+        ? ["authenticated_user", "explicit_user_approval"]
+        : ["authenticated_user"];
+    const nativeAvailability: CapabilityAvailabilityState =
+      isAndroidTool && !androidDeviceReady && !isDiscoveryReadTool
+        ? "requires_auth"
+        : isBrowserTool && !browserExecutableAvailable
+          ? "unavailable"
+          : "available";
+    const nativeReason =
+      isAndroidTool && !androidDeviceReady && !isDiscoveryReadTool
+        ? "No paired Android device is online via Eren Android Device Host."
+        : isBrowserTool && !browserExecutableAvailable
+          ? "Chromium runtime binary is unavailable for Cloud Browser."
+          : undefined;
+    const nativePopupType: ErenPopupType | null =
+      isAndroidTool && !androidDeviceReady && !isDiscoveryReadTool
+        ? "android_device_pairing"
+        : isBrowserTool && !browserExecutableAvailable
+          ? "cloud_browser_config"
+          : riskTier === "high"
+            ? "permission_approval"
+            : null;
     registerCap({
       id: `eren.${decl.name}`,
       name: decl.name,
-      provider: "eren_native",
-      sourceKind: "native_eren",
+      provider: isAndroidTool ? "android_device_host" : "eren_native",
+      sourceKind: isAndroidTool ? "android_device_host" : "native_eren",
       description: decl.description,
       inputSchema: normalizeJsonSchemaFromGemini(
         decl.parameters as unknown as Record<string, unknown>,
       ),
-      requiredPermissions:
-        riskTier === "high"
-          ? ["authenticated_user", "explicit_user_approval"]
-          : ["authenticated_user"],
+      requiredPermissions: reqPerms,
       riskTier,
-      executionChannel: isBrowserTool ? "CLOUD_BROWSER" : "OFFICIAL_API",
+      executionChannel: isAndroidTool
+        ? "ANDROID_DEVICE_HOST"
+        : isBrowserTool
+          ? "CLOUD_BROWSER"
+          : "OFFICIAL_API",
       authRequirement: {
         kind: riskTier === "high" ? "explicit_approval" : "session",
-        connected: true,
-        details:
-          riskTier === "high"
+        connected: isAndroidTool
+          ? androidDeviceReady || isDiscoveryReadTool
+          : isBrowserTool
+            ? browserExecutableAvailable
+            : true,
+        details: isAndroidTool
+          ? androidDeviceReady
+            ? `${onlineAndroidDevices.length} paired Android device(s) online for ARTEMIS execution.`
+            : isDiscoveryReadTool
+              ? "Checks paired Android Device Host inventory."
+              : "Pair & connect an Android Device Host to run Android UI tools."
+          : riskTier === "high"
             ? "Native Eren tool gated by session auth + parameter approval."
             : "Native Eren workspace tool available in active session.",
       },
-      availability: "available",
+      availability: nativeAvailability,
+      availabilityReason: nativeReason,
       approvalRequired: riskTier === "high",
+      popupProfile: {
+        requiredConfig: isAndroidTool && !isDiscoveryReadTool
+          ? ["android_host_pairing"]
+          : decl.name === "set_env"
+            ? ["project_env_secret"]
+            : [],
+        requiredConnections: isAndroidTool && !isDiscoveryReadTool
+          ? ["android_device_host"]
+          : isBrowserTool
+            ? ["cloud_browser_runtime"]
+            : [],
+        requiredPermissions: reqPerms,
+        approvalRequired: riskTier === "high",
+        popupType: nativePopupType,
+        preflightStatus:
+          nativeAvailability === "unavailable"
+            ? "unavailable"
+            : nativeAvailability === "requires_auth"
+              ? "missing_connection"
+              : riskTier === "high"
+                ? "requires_approval"
+                : "ready",
+        preflightReason: nativeReason,
+      },
       toolName: decl.name,
     });
   }
@@ -392,6 +584,15 @@ export async function discoverCapabilitiesForUser(input: {
             : "Mutating/high-risk MCP tool requires explicit user consent.";
         }
 
+        const mcpApprovalRequired = tool.requiresConsent || tool.riskTier !== "low";
+        const mcpPopupType: ErenPopupType | null = !serverActive
+          ? availability === "requires_auth"
+            ? "mcp_server_config"
+            : "connection_diagnostics"
+          : !schemaMatches || mcpApprovalRequired
+            ? "permission_approval"
+            : null;
+
         registerCap({
           id: tool.capabilityId,
           name: tool.title || tool.toolName,
@@ -418,7 +619,23 @@ export async function discoverCapabilitiesForUser(input: {
           },
           availability,
           availabilityReason,
-          approvalRequired: tool.requiresConsent || tool.riskTier !== "low",
+          approvalRequired: mcpApprovalRequired,
+          popupProfile: {
+            requiredConfig:
+              srv.authMode !== "none" ? [`mcp_server_${srv.slug}_credentials`] : [],
+            requiredConnections: [`mcp:${srv.slug}`],
+            requiredPermissions: [...tool.requiredPermissions],
+            approvalRequired: mcpApprovalRequired,
+            popupType: mcpPopupType,
+            preflightStatus: !serverActive
+              ? availability === "requires_auth"
+                ? "missing_config"
+                : "missing_connection"
+              : !schemaMatches || mcpApprovalRequired
+                ? "requires_approval"
+                : "ready",
+            preflightReason: availabilityReason,
+          },
           serverId: srv.id,
           serverSlug: srv.slug,
           toolName: tool.toolName,
