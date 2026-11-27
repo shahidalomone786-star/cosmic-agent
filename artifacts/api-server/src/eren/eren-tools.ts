@@ -1,15 +1,18 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { redactIndependentAgentText } from "../independent-agent/security";
 import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 import {
+  checkProcessHealth,
   commandMatchesDenyList,
   DEFAULT_COMMAND_TIMEOUT_MS,
   getRunningProcessForProject,
   isShellTerminalMode,
   MAX_PROCESSES_PER_PROJECT,
+  readCommandOutput,
   readProcessLogs,
   runCommand,
   startProcessWithPort,
@@ -64,9 +67,16 @@ import {
   type ErenLoopConfig,
   type ErenModelClient,
   type ErenPlanStep,
+  type ErenPopupField,
+  type ErenPopupType,
   type ErenSessionState,
   type ErenToolMediaAttachment,
 } from "./eren-types";
+import {
+  buildPopupRequest,
+  getErenLiveStatusSnapshot,
+  popupDismissalKey,
+} from "./popup-orchestrator";
 import {
   buildUnavailableVisualQaReport,
   buildVisualQaReport,
@@ -76,7 +86,11 @@ import {
   type VisualQaViewportWorkerCapture,
 } from "./eren-visual-qa";
 import { executeFunctionalQaSession } from "./eren-functional-qa";
-import { recordUndoBaselineBeforeChange, sha256Text } from "./eren-undo";
+import {
+  recordUndoBaselineBeforeChange,
+  recordUndoBaselineSnapshot,
+  sha256Text,
+} from "./eren-undo";
 import {
   fastSearchWorkspace,
   invalidateWorkspaceLanguageServiceFile,
@@ -130,6 +144,20 @@ import {
   getWorkflowSnapshotForUser,
   type WorkflowDomain,
 } from "./workflows";
+import {
+  detectAndroidLoginOrAuthWall,
+  diagnoseAndroidDeviceForUser,
+  executeAndroidDeviceAction,
+  getUserAndroidDevice,
+  observeAndroidDeviceForUser,
+  resolveAndroidDeviceSelectionForUser,
+  resolveAndroidPackageName,
+  submitAndroidDeviceTask,
+  summarizeAndroidObservationForTool,
+  verifyAndroidScreenAction,
+  waitForAndroidScreen,
+  type AndroidActionName,
+} from "./android";
 import {
   defaultCloudBrowserManager,
   runVisualComputerUseLoop,
@@ -420,17 +448,17 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "run_command",
     description:
-      "Run a headless shell command in the workspace (CI=true, auto non-interactive flags, 120s timeout, kill-protected). Returns stdout, stderr, exitCode, and structured recovery diagnostics on failure.",
+      "Run a headless Bash shell command in the workspace (CI=true, auto non-interactive flags, 120s timeout, kill-protected). Working directory and exported environment variables persist across run_command calls in the same session. Returns stdout, stderr, exitCode, cwd, and structured recovery diagnostics on failure. If output is truncated, use read_command_output with outputId to inspect the full log.",
     parameters: {
       type: "OBJECT",
       properties: {
         command: {
           type: "STRING",
-          description: "The shell command to execute.",
+          description: "The bash shell command to execute.",
         },
         cwd: {
           type: "STRING",
-          description: "Optional project-relative working directory (default: project root).",
+          description: "Optional project-relative working directory (defaults to persisted session cwd, or pass '.' to reset to project root).",
         },
         timeout_ms: {
           type: "INTEGER",
@@ -459,6 +487,14 @@ export const EREN_FUNCTION_DECLARATIONS = [
           type: "STRING",
           description: "Optional project-relative working directory (default: project root).",
         },
+        wait_for_listening: {
+          type: "BOOLEAN",
+          description: "Optional. Wait for the server to listen on PORT before returning (default: auto-detected for server commands).",
+        },
+        readiness_timeout_ms: {
+          type: "INTEGER",
+          description: "Optional startup readiness timeout in milliseconds (150 to 30000, default 8000 for servers).",
+        },
       },
       required: ["name", "command"],
     },
@@ -466,7 +502,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "read_process_logs",
     description:
-      "Read logs from a long-lived process started via start_process. Provides a tail of the process output log (default 50 lines).",
+      "Read logs from a long-lived process started via start_process. Provides a tail of the process output log (default 50 lines) and refreshes live port health status.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -495,6 +531,33 @@ export const EREN_FUNCTION_DECLARATIONS = [
         },
       },
       required: ["name"],
+    },
+  },
+  {
+    name: "read_command_output",
+    description:
+      "Read paginated lines or search inside a truncated command's full log using the outputId returned by run_command.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        output_id: {
+          type: "STRING",
+          description: "The outputId returned by a truncated run_command response.",
+        },
+        start_line: {
+          type: "INTEGER",
+          description: "1-based starting line number (default 1).",
+        },
+        end_line: {
+          type: "INTEGER",
+          description: "1-based ending line number (default start_line + 199).",
+        },
+        search: {
+          type: "STRING",
+          description: "Optional case-insensitive substring filter returning matching line numbers and lines.",
+        },
+      },
+      required: ["output_id"],
     },
   },
   {
@@ -912,7 +975,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "mobile_autonomy_task",
     description:
-      "Orchestrate durable web-native mobile autonomy tasks inside Cosmic Agent across CLOUD_BROWSER, OFFICIAL_API, ANDROID_WEB_BRIDGE, and HUMAN_HANDOFF channels. Cannot bypass Android OS security, silently control native apps, or capture arbitrary phone screens.",
+      "Orchestrate durable autonomy tasks inside Cosmic Agent across ANDROID_DEVICE_HOST (paired physical Android device/emulator via ARTEMIS), CLOUD_BROWSER, OFFICIAL_API, ANDROID_WEB_BRIDGE, and HUMAN_HANDOFF channels. Enforces pairing/auth checks, never bypasses OS/login security, and requires explicit approval for sensitive mutations.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -929,12 +992,47 @@ export const EREN_FUNCTION_DECLARATIONS = [
             "create_workflow",
             "workflow_status",
             "approve_workflow_action",
+            "android_device_diagnose",
+            "android_device_observe",
+            "android_device_act",
           ],
           description: "Autonomy or workflow operation to execute.",
         },
         workflow_id: {
           type: "STRING",
           description: "Workflow ID for workflow_status.",
+        },
+        device_id: {
+          type: "STRING",
+          description: "Optional Android device ID for ANDROID_DEVICE_HOST operations.",
+        },
+        android_action: {
+          type: "STRING",
+          description: "Android UI action (click, long_press, swipe, scroll, type_text, keyboard_action, back, home, app_launch).",
+        },
+        observation_id: {
+          type: "STRING",
+          description: "Fresh Android observation ID for grounded android_device_act execution.",
+        },
+        element_index: {
+          type: "INTEGER",
+          description: "Indexed Android UI element target from latest observation.",
+        },
+        x: {
+          type: "NUMBER",
+          description: "Normalized [0..1000] X coordinate for Android action.",
+        },
+        y: {
+          type: "NUMBER",
+          description: "Normalized [0..1000] Y coordinate for Android action.",
+        },
+        text: {
+          type: "STRING",
+          description: "Text or package parameter for Android type_text/app_launch actions.",
+        },
+        direction: {
+          type: "STRING",
+          description: "Direction (up/down/left/right) for Android swipe/scroll actions.",
         },
         approval_id: {
           type: "STRING",
@@ -976,6 +1074,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
             "CLOUD_BROWSER",
             "OFFICIAL_API",
             "ANDROID_WEB_BRIDGE",
+            "ANDROID_DEVICE_HOST",
             "HUMAN_HANDOFF",
           ],
           description: "Optional explicit channel preference.",
@@ -1022,7 +1121,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "cloud_browser",
     description:
-      "Operate persistent isolated cloud Chromium sessions across tabs: open/resume, navigate, DOM+visual observe, click/hover/mouse_move/mouse_drag/type/fill/fill_form/select/press/keyboard_shortcut/submit/scroll/wait, verify postconditions & visual state transitions, or run bounded visual computer_use loop.",
+      "Operate persistent isolated cloud Chromium sessions across tabs: open/resume, navigate (auto-opens session if browser_session_id is omitted), go_back/go_forward/refresh, DOM+visual observe, click/double_click/right_click/hover/mouse_move/mouse_drag/type/fill/fill_form/select/press/keyboard_shortcut/submit/scroll/wait, capture safe non-executable downloads into workspace downloads/, verify postconditions & visual state transitions, or run bounded visual computer_use loop.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -1033,8 +1132,13 @@ export const EREN_FUNCTION_DECLARATIONS = [
             "list_sessions",
             "status",
             "navigate",
+            "go_back",
+            "go_forward",
+            "refresh",
             "observe",
             "click",
+            "double_click",
+            "right_click",
             "hover",
             "mouse_move",
             "mouse_drag",
@@ -1258,7 +1362,14 @@ export const EREN_FUNCTION_DECLARATIONS = [
         query: { type: "STRING", description: "Optional search keywords." },
         channel: {
           type: "STRING",
-          enum: ["CLOUD_BROWSER", "OFFICIAL_API", "ANDROID_WEB_BRIDGE", "HUMAN_HANDOFF", "MCP"],
+          enum: [
+            "CLOUD_BROWSER",
+            "ANDROID_DEVICE_HOST",
+            "OFFICIAL_API",
+            "ANDROID_WEB_BRIDGE",
+            "HUMAN_HANDOFF",
+            "MCP",
+          ],
         },
       },
     },
@@ -1290,20 +1401,507 @@ export const EREN_FUNCTION_DECLARATIONS = [
       required: ["prompt"],
     },
   },
+  {
+    name: "get_connected_devices",
+    description:
+      "List paired Eren Android Device Hosts and attached physical Android phones or emulators, showing online state, selected device, and whether pairing or user disambiguation is needed.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "get_device_status",
+    description:
+      "Retrieve live connection diagnostics, active backend (Accessibility Helper / UIAutomator2 fallback), screen dimensions, and foreground app/activity for a paired Android device.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING", description: "Optional Android device ID (uses active device if only one is online)." },
+        run_diagnostics: { type: "BOOLEAN", description: "When true, also executes live host/ADB/helper probe checks." },
+      },
+    },
+  },
+  {
+    name: "get_device_screenshot",
+    description:
+      "Capture a real screenshot and structured Accessibility/UIAutomator hierarchy snapshot from the active paired Android device, attaching the screenshot for Vision observation.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "open_app",
+    description:
+      "Launch an Android application on the connected Android device by friendly name (e.g. 'Instagram', 'Chrome', 'Google', 'Settings', 'YouTube', 'WhatsApp') or reverse-DNS package name (e.g. 'com.instagram.android'), then observe the launched screen.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        app: { type: "STRING", description: "App name or Android package identifier (e.g. 'Instagram' or 'com.instagram.android')." },
+        activity_name: { type: "STRING", description: "Optional explicit Android Activity component." },
+        device_id: { type: "STRING" },
+        observation_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+      required: ["app"],
+    },
+  },
+  {
+    name: "tap",
+    description:
+      "Tap a UI element on the connected Android screen by indexed element_index or normalized [0..1000] coordinates (x, y) grounded in a fresh observation_id, and capture post-action screenshot verification.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        element_index: { type: "INTEGER", description: "UI element index from latest inspect_screen / get_device_screenshot." },
+        x: { type: "NUMBER", description: "Normalized X coordinate (0..1000)." },
+        y: { type: "NUMBER", description: "Normalized Y coordinate (0..1000)." },
+        observation_id: { type: "STRING", description: "Fresh observation ID for grounded coordinate/element validation." },
+        device_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+        sensitive_category: { type: "STRING", description: "Optional explicit sensitive risk tag (e.g. 'send_message', 'publish_content')." },
+        approval_id: { type: "STRING", description: "Approved parameter-bound approval ID if action requires confirmation." },
+      },
+    },
+  },
+  {
+    name: "long_press",
+    description:
+      "Long-press a UI element or normalized (x, y) coordinate on the connected Android device and verify the resulting UI state.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        element_index: { type: "INTEGER" },
+        x: { type: "NUMBER" },
+        y: { type: "NUMBER" },
+        duration_ms: { type: "INTEGER" },
+        observation_id: { type: "STRING" },
+        device_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "swipe",
+    description:
+      "Swipe across the connected Android screen using direction ('up'|'down'|'left'|'right') or normalized start/end coordinates (0..1000).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        direction: { type: "STRING", enum: ["up", "down", "left", "right"] },
+        start_x: { type: "NUMBER" },
+        start_y: { type: "NUMBER" },
+        end_x: { type: "NUMBER" },
+        end_y: { type: "NUMBER" },
+        duration_ms: { type: "INTEGER" },
+        observation_id: { type: "STRING" },
+        device_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "scroll",
+    description:
+      "Scroll the current Android view cleanly in a direction ('up'|'down'|'left'|'right') and observe updated elements/screenshot.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        direction: { type: "STRING", enum: ["up", "down", "left", "right"] },
+        duration_ms: { type: "INTEGER" },
+        observation_id: { type: "STRING" },
+        device_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+      required: ["direction"],
+    },
+  },
+  {
+    name: "type_text",
+    description:
+      "Type text into the focused field (or target element_index / normalized (x, y)) on the connected Android device. Automatically enforces approval gating on sensitive fields (passwords/OTP/message send).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        text: { type: "STRING", description: "Text to type." },
+        element_index: { type: "INTEGER" },
+        x: { type: "NUMBER" },
+        y: { type: "NUMBER" },
+        append: { type: "BOOLEAN" },
+        submit_enter: { type: "BOOLEAN", description: "When true, presses Enter after typing." },
+        observation_id: { type: "STRING" },
+        device_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+        approval_id: { type: "STRING" },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "press_back",
+    description: "Press the Android system Back navigation action and observe the updated screen.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING" },
+        observation_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "press_home",
+    description: "Press the Android system Home button and observe the launcher/home screen.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING" },
+        observation_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "press_enter",
+    description: "Send the Android Enter/IME Search key on the active input/screen and observe the updated screen.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING" },
+        observation_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+        approval_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "wait_for_screen",
+    description:
+      "Poll live Android screen observations up to timeout_ms until an expected app package, visible text, or visual screen transition appears.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING" },
+        timeout_ms: { type: "INTEGER" },
+        expected_package: { type: "STRING" },
+        expected_text: { type: "STRING" },
+        require_change: { type: "BOOLEAN" },
+        after_observation_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "inspect_screen",
+    description:
+      "Capture and analyze the current Android device screen, returning foreground app, detected UI elements (optionally filtered by text/desc/id), login/2FA/CAPTCHA detection, and the attached live screenshot for Vision grounding.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING" },
+        filter_text: { type: "STRING", description: "Optional substring to filter matching UI elements." },
+        task_id: { type: "STRING" },
+      },
+    },
+  },
+  {
+    name: "execute_android_action",
+    description:
+      "Execute any grounded ARTEMIS Android UI action or bounded action_sequence (click, double_tap, long_press, swipe, scroll, type_text, clear_text, keyboard_action, back, home, recents, app_launch, app_switch, action_sequence) with safety/approval enforcement and PNG diff verification.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          enum: [
+            "click",
+            "double_tap",
+            "long_press",
+            "swipe",
+            "scroll",
+            "type_text",
+            "clear_text",
+            "keyboard_action",
+            "back",
+            "home",
+            "recents",
+            "app_launch",
+            "app_switch",
+            "action_sequence",
+          ],
+        },
+        device_id: { type: "STRING" },
+        observation_id: { type: "STRING" },
+        element_index: { type: "INTEGER" },
+        x: { type: "NUMBER" },
+        y: { type: "NUMBER" },
+        end_x: { type: "NUMBER" },
+        end_y: { type: "NUMBER" },
+        direction: { type: "STRING", enum: ["up", "down", "left", "right"] },
+        duration_ms: { type: "INTEGER" },
+        text: { type: "STRING" },
+        key: { type: "STRING" },
+        package_name: { type: "STRING" },
+        activity_name: { type: "STRING" },
+        append: { type: "BOOLEAN" },
+        sensitive_category: { type: "STRING" },
+        approval_id: { type: "STRING" },
+        task_id: { type: "STRING" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "verify_android_action",
+    description:
+      "Independently verify a prior Android action using real PNG visual diff, foreground package check, visible UI text confirmation, and login-wall detection before reporting completion.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        device_id: { type: "STRING" },
+        before_observation_id: { type: "STRING" },
+        expected_package: { type: "STRING" },
+        expected_text: { type: "STRING" },
+        expected_change: { type: "BOOLEAN" },
+      },
+    },
+  },
+  {
+    name: "request_popup",
+    description:
+      "Open a contextual interactive popup inside Eren's chat UI when a task genuinely requires API key setup, AI provider connection, Android pairing, Cloud Browser config, MCP config, OAuth authorization, tool setup, sensitive action approval, missing structured parameters, workflow config, diagnostics, error resolution, or feature settings. Never use for ordinary chat, never ask for secrets in plain chat text, and never repeat an already completed or dismissed popup unless the user explicitly asks again.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        popup_type: {
+          type: "STRING",
+          enum: [
+            "api_key_config",
+            "ai_provider_connect",
+            "android_device_pairing",
+            "cloud_browser_config",
+            "mcp_server_config",
+            "oauth_authorization",
+            "tool_integration_setup",
+            "permission_approval",
+            "missing_parameters",
+            "workflow_config",
+            "connection_diagnostics",
+            "error_resolution",
+            "feature_settings",
+          ],
+          description: "The contextual popup category to display inside chat.",
+        },
+        title: { type: "STRING", description: "Clear, concise popup title." },
+        explanation: {
+          type: "STRING",
+          description: "Why this configuration, connection, permission, or input is needed right now.",
+        },
+        provider: {
+          type: "STRING",
+          description: "Target provider/integration (e.g. gemini, groq, android_device_host, google_workspace, instagram_professional, github, mcp).",
+        },
+        capability_id: { type: "STRING", description: "Related capability ID if applicable." },
+        related_tool: { type: "STRING", description: "Tool requiring configuration or approval." },
+        server_id: { type: "STRING", description: "Target MCP server ID if applicable." },
+        approval_id: { type: "STRING", description: "Existing approval ID if gating a pending action." },
+        task_id: { type: "STRING", description: "Associated autonomy task ID." },
+        params_hash: { type: "STRING", description: "Canonical parameter hash for approval binding." },
+        action_summary: {
+          type: "STRING",
+          description: "Human-readable summary of the exact sensitive action awaiting user approval.",
+        },
+        risk_tier: {
+          type: "STRING",
+          enum: ["low", "medium", "high"],
+        },
+        force_reopen: {
+          type: "BOOLEAN",
+          description: "Only set true when the user explicitly asks to configure/pair again after previously cancelling.",
+        },
+        fields: {
+          type: "ARRAY",
+          description: "Optional custom field definitions for missing_parameters, workflow_config, or feature_settings popups.",
+          items: {
+            type: "OBJECT",
+            properties: {
+              name: { type: "STRING" },
+              label: { type: "STRING" },
+              type: {
+                type: "STRING",
+                enum: ["text", "password", "select", "url", "textarea", "checkbox", "number"],
+              },
+              required: { type: "BOOLEAN" },
+              sensitive: { type: "BOOLEAN" },
+              placeholder: { type: "STRING" },
+              helper_text: { type: "STRING" },
+              default_value: { type: "STRING" },
+            },
+          },
+        },
+      },
+      required: ["popup_type", "explanation"],
+    },
+  },
 ] as const;
+
+export const EREN_ANDROID_TOOL_NAMES = new Set([
+  "get_connected_devices",
+  "get_device_status",
+  "get_device_screenshot",
+  "open_app",
+  "tap",
+  "long_press",
+  "swipe",
+  "scroll",
+  "type_text",
+  "press_back",
+  "press_home",
+  "press_enter",
+  "wait_for_screen",
+  "inspect_screen",
+  "execute_android_action",
+  "verify_android_action",
+]);
 
 const SHELL_ONLY_TOOL_NAMES = new Set([
   "run_command",
   "start_process",
   "read_process_logs",
   "stop_process",
+  "read_command_output",
 ]);
+
+const GEMMA_CORE_TOOL_NAMES = new Set([
+  "list_files",
+  "read_file",
+  "search_files",
+  "edit_file",
+  "write_file",
+  "delete_file",
+  "rename_file",
+  "run_check",
+  "run_command",
+  "start_process",
+  "read_process_logs",
+  "stop_process",
+  "read_command_output",
+  "update_plan",
+  "preview_check",
+  "download_file",
+  "set_env",
+  "db_execute",
+  "db_inspect",
+  "search_memory",
+  "save_memory",
+  "get_project_context",
+  "discover_capabilities",
+  "request_popup",
+]);
+
+function trimGemmaDescription(raw: unknown, maxChars: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (!normalized) return undefined;
+  if (normalized.length <= maxChars) return normalized;
+  const firstSentenceEnd = normalized.search(/\.\s/);
+  if (firstSentenceEnd > 18 && firstSentenceEnd + 1 <= maxChars) {
+    return normalized.slice(0, firstSentenceEnd + 1);
+  }
+  return `${normalized.slice(0, Math.max(16, maxChars - 1)).trimEnd()}…`;
+}
+
+function compactSchemaNodeForGemma(node: unknown, depth = 0): unknown {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => compactSchemaNodeForGemma(item, depth + 1));
+  }
+  const record = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "description") {
+      const shortened = trimGemmaDescription(value, depth === 0 ? 105 : 64);
+      if (shortened) out.description = shortened;
+      continue;
+    }
+    if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
+      const compactProps: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(value as Record<string, unknown>)) {
+        compactProps[propName] = compactSchemaNodeForGemma(propSchema, depth + 1);
+      }
+      out.properties = compactProps;
+      continue;
+    }
+    if (key === "items") {
+      out.items = compactSchemaNodeForGemma(value, depth + 1);
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+export function compactToolDeclarationForGemma<T extends { name: string; description?: string; parameters?: unknown }>(
+  decl: T,
+): T {
+  return {
+    ...decl,
+    ...(typeof decl.description === "string"
+      ? { description: trimGemmaDescription(decl.description, 110) ?? decl.description }
+      : {}),
+    ...(decl.parameters
+      ? { parameters: compactSchemaNodeForGemma(decl.parameters, 0) }
+      : {}),
+  };
+}
 
 export function getErenFunctionDeclarations() {
   if (isShellTerminalMode()) {
     return [...EREN_FUNCTION_DECLARATIONS];
   }
   return EREN_FUNCTION_DECLARATIONS.filter((decl) => !SHELL_ONLY_TOOL_NAMES.has(decl.name));
+}
+
+export function getErenFunctionDeclarationsForModel(
+  modelId?: string,
+  taskText?: string,
+) {
+  const baseDeclarations = getErenFunctionDeclarations();
+  const isGemma = typeof modelId === "string" && modelId.trim().toLowerCase().includes("gemma");
+  if (!isGemma) {
+    return baseDeclarations;
+  }
+
+  const allowedNames = new Set(GEMMA_CORE_TOOL_NAMES);
+  const taskLower = (taskText ?? "").toLowerCase();
+  if (/\b(mcp|connector|server tool|external tool|integration|github|slack|linear|notion|supabase)\b/.test(taskLower)) {
+    allowedNames.add("execute_mcp_tool");
+  }
+  if (/\b(titan|sub-?agent|parallel agent|swarm|delegate)\b/.test(taskLower)) {
+    allowedNames.add("summon_titan");
+  }
+  if (/\b(workflow|pipeline|automate|schedule|cron)\b/.test(taskLower)) {
+    allowedNames.add("plan_intent_workflow");
+  }
+  if (/\b(memory|memories|preference|preferences|forget|remember|project context)\b/.test(taskLower)) {
+    allowedNames.add("update_memory");
+    allowedNames.add("delete_memory");
+    allowedNames.add("update_project_context");
+    allowedNames.add("get_memory_preferences");
+  }
+  if (/\b(design\s*dna|visual\s*asset|stock\s*photo|unsplash|pexels|iconify|palette|font\s*system)\b/.test(taskLower)) {
+    allowedNames.add("search_visual_assets");
+    allowedNames.add("get_design_dna");
+    allowedNames.add("establish_design_dna");
+  }
+
+  return baseDeclarations
+    .filter((decl) => allowedNames.has(decl.name))
+    .map((decl) => compactToolDeclarationForGemma(decl));
 }
 
 export function assertErenSafePath(input: unknown): string {
@@ -1441,6 +2039,280 @@ function recordChangedFileOnSession(
     entry,
   ];
   session.canUndo = true;
+}
+
+interface ShellUndoFileEntry {
+  content: string | null;
+  sha256: string | null;
+  oversized: boolean;
+  isBinary?: boolean;
+  byteLength?: number;
+}
+
+const SHELL_UNDO_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".npm-cache",
+  ".cosmic-db",
+]);
+const SHELL_UNDO_MAX_FILES = 600;
+const SHELL_UNDO_MAX_FILE_BYTES = 512 * 1024;
+const SHELL_UNDO_MAX_BINARY_BYTES = 50 * 1024 * 1024;
+const SHELL_UNDO_MAX_TOTAL_BYTES = 6 * 1024 * 1024;
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+async function snapshotWorkspaceForShellUndo(
+  workspaceOwnerId: string,
+  projectId: string,
+): Promise<Map<string, ShellUndoFileEntry>> {
+  const root = await ensureWorkspace(workspaceOwnerId, projectId);
+  const files = new Map<string, ShellUndoFileEntry>();
+  let totalBytes = 0;
+
+  const walk = async (dir: string): Promise<void> => {
+    if (files.size >= SHELL_UNDO_MAX_FILES) return;
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (files.size >= SHELL_UNDO_MAX_FILES) return;
+      if (SHELL_UNDO_SKIP_DIRS.has(entry.name)) continue;
+      if (entry.isSymbolicLink()) continue;
+      const abs = path.join(dir, entry.name);
+      const rel = path.relative(root, abs).replaceAll("\\", "/");
+      if (!rel || PROTECTED_PATH_PATTERN.test(rel)) continue;
+      if (entry.isDirectory()) {
+        await walk(abs);
+      } else if (entry.isFile()) {
+        try {
+          const stat = await fs.lstat(abs);
+          if (isBinaryPath(rel)) {
+            if (stat.size <= SHELL_UNDO_MAX_BINARY_BYTES) {
+              const buf = await fs.readFile(abs);
+              files.set(rel, {
+                content: null,
+                sha256: sha256Buffer(buf),
+                oversized: true,
+                isBinary: true,
+                byteLength: buf.byteLength,
+              });
+            } else {
+              files.set(rel, { content: null, sha256: null, oversized: true, isBinary: true, byteLength: stat.size });
+            }
+            continue;
+          }
+          if (stat.size > SHELL_UNDO_MAX_FILE_BYTES || totalBytes + stat.size > SHELL_UNDO_MAX_TOTAL_BYTES) {
+            files.set(rel, { content: null, sha256: null, oversized: true, byteLength: stat.size });
+            continue;
+          }
+          const buf = await fs.readFile(abs);
+          if (isBinaryBuffer(buf)) {
+            files.set(rel, {
+              content: null,
+              sha256: sha256Buffer(buf),
+              oversized: true,
+              isBinary: true,
+              byteLength: buf.byteLength,
+            });
+            continue;
+          }
+          const text = buf.toString("utf8");
+          totalBytes += buf.byteLength;
+          files.set(rel, {
+            content: text,
+            sha256: sha256Text(text),
+            oversized: false,
+            isBinary: false,
+            byteLength: buf.byteLength,
+          });
+        } catch {
+          // ignore unreadable entry
+        }
+      }
+    }
+  };
+
+  await walk(root);
+  return files;
+}
+
+async function reconcileShellUndoChanges(input: {
+  session: ErenSessionState;
+  preSnapshot: Map<string, ShellUndoFileEntry>;
+  readSet: Set<string>;
+  config?: ErenLoopConfig;
+  onEvent?: (type: "file_changed", message: string, data?: Record<string, unknown>) => void;
+}): Promise<string[]> {
+  const { session, preSnapshot, readSet, config, onEvent } = input;
+  const postSnapshot = await snapshotWorkspaceForShellUndo(
+    session.workspaceOwnerId,
+    session.projectId,
+  );
+  const changedPaths: string[] = [];
+  const allPaths = new Set<string>([...preSnapshot.keys(), ...postSnapshot.keys()]);
+
+  for (const relPath of allPaths) {
+    const before = preSnapshot.get(relPath);
+    const after = postSnapshot.get(relPath);
+
+    if (!before && after) {
+      // File created by shell command (text or binary artifact)
+      if (!after.isBinary) {
+        await recordUndoBaselineSnapshot({
+          sessionId: session.id,
+          ownerId: session.ownerId,
+          workspaceOwnerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          relativePath: relPath,
+          existed: false,
+          content: null,
+          sha256: null,
+          maxUndoFiles: config?.maxUndoFiles,
+          maxUndoBytes: config?.maxUndoBytes,
+        });
+        invalidateWorkspaceLanguageServiceFile(
+          session.workspaceOwnerId,
+          session.projectId,
+          relPath,
+        );
+      }
+      const diffMeta = after.content !== null
+        ? buildUnifiedDiff(relPath, null, after.content)
+        : { diff: "", addedLines: 0, removedLines: 0 };
+      recordChangedFileOnSession(session, {
+        path: relPath,
+        operation: "create",
+        beforeSha256: null,
+        afterSha256: after.sha256,
+        diff: diffMeta.diff,
+        addedLines: diffMeta.addedLines,
+        removedLines: diffMeta.removedLines,
+        updatedAt: new Date().toISOString(),
+      });
+      onEvent?.("file_changed", `Created ${relPath}`, {
+        filePath: relPath,
+        operation: "create",
+        diff: diffMeta.diff,
+        addedLines: diffMeta.addedLines,
+        removedLines: diffMeta.removedLines,
+      });
+      changedPaths.push(relPath);
+      continue;
+    }
+
+    if (before && !after) {
+      // File deleted by shell command
+      if (!before.oversized) {
+        await recordUndoBaselineSnapshot({
+          sessionId: session.id,
+          ownerId: session.ownerId,
+          workspaceOwnerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          relativePath: relPath,
+          existed: true,
+          content: before.content,
+          sha256: before.sha256,
+          maxUndoFiles: config?.maxUndoFiles,
+          maxUndoBytes: config?.maxUndoBytes,
+        });
+      }
+      invalidateWorkspaceLanguageServiceFile(
+        session.workspaceOwnerId,
+        session.projectId,
+        relPath,
+      );
+      readSet.delete(relPath);
+      const diffMeta = before.content !== null
+        ? buildUnifiedDiff(relPath, before.content, null)
+        : { diff: "", addedLines: 0, removedLines: 0 };
+      recordChangedFileOnSession(session, {
+        path: relPath,
+        operation: "delete",
+        beforeSha256: before.sha256,
+        afterSha256: null,
+        diff: diffMeta.diff,
+        addedLines: diffMeta.addedLines,
+        removedLines: diffMeta.removedLines,
+        updatedAt: new Date().toISOString(),
+      });
+      onEvent?.("file_changed", `Deleted ${relPath}`, {
+        filePath: relPath,
+        operation: "delete",
+        diff: diffMeta.diff,
+        addedLines: diffMeta.addedLines,
+        removedLines: diffMeta.removedLines,
+      });
+      changedPaths.push(relPath);
+      continue;
+    }
+
+    const textChanged =
+      before &&
+      after &&
+      !before.oversized &&
+      !after.oversized &&
+      before.sha256 !== after.sha256;
+    const binaryChanged =
+      before &&
+      after &&
+      before.isBinary &&
+      after.isBinary &&
+      before.sha256 &&
+      after.sha256 &&
+      before.sha256 !== after.sha256;
+
+    if (before && after && (textChanged || binaryChanged)) {
+      if (!before.oversized) {
+        await recordUndoBaselineSnapshot({
+          sessionId: session.id,
+          ownerId: session.ownerId,
+          workspaceOwnerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          relativePath: relPath,
+          existed: true,
+          content: before.content,
+          sha256: before.sha256,
+          maxUndoFiles: config?.maxUndoFiles,
+          maxUndoBytes: config?.maxUndoBytes,
+        });
+      }
+      invalidateWorkspaceLanguageServiceFile(
+        session.workspaceOwnerId,
+        session.projectId,
+        relPath,
+      );
+      const diffMeta =
+        before.content !== null && after.content !== null
+          ? buildUnifiedDiff(relPath, before.content, after.content)
+          : { diff: "", addedLines: 0, removedLines: 0 };
+      recordChangedFileOnSession(session, {
+        path: relPath,
+        operation: "edit",
+        beforeSha256: before.sha256,
+        afterSha256: after.sha256,
+        diff: diffMeta.diff,
+        addedLines: diffMeta.addedLines,
+        removedLines: diffMeta.removedLines,
+        updatedAt: new Date().toISOString(),
+      });
+      onEvent?.("file_changed", `Edited ${relPath}`, {
+        filePath: relPath,
+        operation: "edit",
+        diff: diffMeta.diff,
+        addedLines: diffMeta.addedLines,
+        removedLines: diffMeta.removedLines,
+      });
+      changedPaths.push(relPath);
+    }
+  }
+
+  return changedPaths;
 }
 
 export function buildSecretFreeCheckEnv(): NodeJS.ProcessEnv {
@@ -1801,6 +2673,16 @@ export function isMutatingTool(toolName: string): boolean {
     toolName === "update_memory" ||
     toolName === "delete_memory" ||
     toolName === "update_project_context" ||
+    toolName === "open_app" ||
+    toolName === "tap" ||
+    toolName === "long_press" ||
+    toolName === "swipe" ||
+    toolName === "scroll" ||
+    toolName === "type_text" ||
+    toolName === "press_back" ||
+    toolName === "press_home" ||
+    toolName === "press_enter" ||
+    toolName === "execute_android_action" ||
     isEren7bMutatingTool(toolName)
   );
 }
@@ -2620,7 +3502,13 @@ export async function executeErenToolCall(input: {
   config?: ErenLoopConfig;
   signal?: AbortSignal;
   onEvent?: (
-    type: "file_changed" | "check_completed" | "plan_updated" | "terminal_output",
+    type:
+      | "file_changed"
+      | "check_completed"
+      | "plan_updated"
+      | "terminal_output"
+      | "android_action"
+      | "android_approval_required",
     message: string,
     extra?: Record<string, unknown>,
   ) => void;
@@ -3173,11 +4061,16 @@ export async function executeErenToolCall(input: {
         if (commandMatchesDenyList(rawCommand)) {
           throw new Error("Command matches the terminal deny list (sudo, rm -rf /, curl|sh, ...).");
         }
+        const preShellSnapshot = await snapshotWorkspaceForShellUndo(
+          session.workspaceOwnerId,
+          session.projectId,
+        );
         const result = await runCommand({
           userId: session.ownerId,
           projectId: session.projectId,
+          sessionId: session.id,
           command: rawCommand,
-          cwd: typeof args.cwd === "string" ? args.cwd : ".",
+          cwd: typeof args.cwd === "string" && args.cwd.trim() ? args.cwd : undefined,
           timeoutMs: typeof args.timeout_ms === "number" && args.timeout_ms > 0 ? args.timeout_ms : DEFAULT_COMMAND_TIMEOUT_MS,
           signal,
           onOutput: (chunk) => {
@@ -3188,12 +4081,53 @@ export async function executeErenToolCall(input: {
             });
           },
         });
-        const payload = { ...result };
+        const shellChangedPaths = await reconcileShellUndoChanges({
+          session,
+          preSnapshot: preShellSnapshot,
+          readSet,
+          config,
+          onEvent: onEvent
+            ? (type, message, data) => onEvent(type, message, data)
+            : undefined,
+        });
+        const payload = {
+          ...result,
+          ...(shellChangedPaths.length > 0 ? { changedFiles: shellChangedPaths } : {}),
+        };
         const statusSummary = result.recovery
           ? `run_command failed (exit ${result.exitCode}, ${result.recovery.category}) (${result.durationMs}ms)`
           : `run_command completed (exit ${result.exitCode}) (${result.durationMs}ms)`;
         onEvent?.("check_completed", statusSummary, payload);
         output = payload;
+        break;
+      }
+
+      case "read_command_output": {
+        if (!isShellTerminalMode()) {
+          throw new Error("read_command_output is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
+        }
+        const rawOutputId = typeof args.output_id === "string" ? args.output_id.trim() : "";
+        if (!rawOutputId) {
+          throw new Error("read_command_output requires an 'output_id' argument.");
+        }
+        const res = readCommandOutput({
+          userId: session.ownerId,
+          ownerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          outputId: rawOutputId,
+          startLine: typeof args.start_line === "number" ? args.start_line : undefined,
+          endLine: typeof args.end_line === "number" ? args.end_line : undefined,
+          search: typeof args.search === "string" ? args.search : undefined,
+        });
+        if (!res) {
+          throw new Error(`Command output '${rawOutputId}' not found (it may have rotated out of memory).`);
+        }
+        onEvent?.(
+          "check_completed",
+          `read_command_output '${rawOutputId}' (${res.startLine}-${res.endLine} of ${res.totalLines})`,
+          res,
+        );
+        output = res;
         break;
       }
 
@@ -3217,7 +4151,13 @@ export async function executeErenToolCall(input: {
           projectId: session.projectId,
           name: rawName,
           command: rawCommand,
-          cwd: typeof args.cwd === "string" ? args.cwd : ".",
+          cwd: typeof args.cwd === "string" && args.cwd.trim() ? args.cwd : ".",
+          waitForListening:
+            typeof args.wait_for_listening === "boolean" ? args.wait_for_listening : undefined,
+          readinessTimeoutMs:
+            typeof args.readiness_timeout_ms === "number" && args.readiness_timeout_ms > 0
+              ? args.readiness_timeout_ms
+              : undefined,
           onOutput: (chunk) => {
             if (signal?.aborted) return;
             if (session.status !== "running" && session.status !== "queued") return;
@@ -3247,6 +4187,7 @@ export async function executeErenToolCall(input: {
         if (!rawName) {
           throw new Error("read_process_logs requires a 'name' argument.");
         }
+        await checkProcessHealth(session.projectId, session.workspaceOwnerId, rawName);
         const result = readProcessLogs({
           userId: session.ownerId,
           projectId: session.projectId,
@@ -3513,6 +4454,135 @@ export async function executeErenToolCall(input: {
           pendingUserAnswer: true,
           question,
           options,
+        };
+        break;
+      }
+
+      case "request_popup": {
+        const validTypes = new Set<ErenPopupType>([
+          "api_key_config",
+          "ai_provider_connect",
+          "android_device_pairing",
+          "cloud_browser_config",
+          "mcp_server_config",
+          "oauth_authorization",
+          "tool_integration_setup",
+          "permission_approval",
+          "missing_parameters",
+          "workflow_config",
+          "connection_diagnostics",
+          "error_resolution",
+          "feature_settings",
+        ]);
+        const rawType = typeof args.popup_type === "string" ? args.popup_type.trim() : "";
+        if (!validTypes.has(rawType as ErenPopupType)) {
+          throw new Error(`Invalid popup_type '${rawType}'.`);
+        }
+        const popupType = rawType as ErenPopupType;
+        const provider = typeof args.provider === "string" ? args.provider.trim() : undefined;
+        const capabilityId = typeof args.capability_id === "string" ? args.capability_id.trim() : undefined;
+        const relatedTool = typeof args.related_tool === "string" ? args.related_tool.trim() : undefined;
+        const serverId = typeof args.server_id === "string" ? args.server_id.trim() : undefined;
+        const forceReopen = args.force_reopen === true;
+
+        const customFields: ErenPopupField[] | undefined = Array.isArray(args.fields)
+          ? args.fields
+              .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+              .slice(0, 12)
+              .map((f) => {
+                const rawFieldType = typeof f.type === "string" ? f.type : "text";
+                const fieldType: ErenPopupField["type"] =
+                  rawFieldType === "password" ||
+                  rawFieldType === "select" ||
+                  rawFieldType === "url" ||
+                  rawFieldType === "textarea" ||
+                  rawFieldType === "checkbox" ||
+                  rawFieldType === "number"
+                    ? rawFieldType
+                    : "text";
+                return {
+                  name: typeof f.name === "string" && f.name.trim() ? f.name.trim() : `field_${Math.random().toString(36).slice(2, 7)}`,
+                  label: typeof f.label === "string" && f.label.trim() ? f.label.trim() : "Value",
+                  type: fieldType,
+                  required: f.required !== false,
+                  sensitive: f.sensitive === true || fieldType === "password",
+                  ...(typeof f.placeholder === "string" ? { placeholder: f.placeholder } : {}),
+                  ...(typeof f.helper_text === "string" ? { helperText: f.helper_text } : {}),
+                  ...(f.default_value !== undefined ? { defaultValue: String(f.default_value) } : {}),
+                };
+              })
+          : undefined;
+
+        const popupRequest = buildPopupRequest({
+          popupType,
+          title: typeof args.title === "string" ? args.title : undefined,
+          explanation: typeof args.explanation === "string" ? args.explanation : undefined,
+          requiredFields: customFields,
+          provider,
+          capabilityId,
+          relatedTool,
+          serverId,
+          approvalId: typeof args.approval_id === "string" ? args.approval_id.trim() : undefined,
+          taskId: typeof args.task_id === "string" ? args.task_id.trim() : undefined,
+          paramsHash: typeof args.params_hash === "string" ? args.params_hash.trim() : undefined,
+          actionSummary: typeof args.action_summary === "string" ? args.action_summary.trim() : undefined,
+          riskTier:
+            args.risk_tier === "low" || args.risk_tier === "medium" || args.risk_tier === "high"
+              ? args.risk_tier
+              : undefined,
+          originalTaskId: session.id,
+          triggerSource:
+            popupType === "permission_approval" ? "approval_gate" : "tool_call",
+        });
+
+        const dismissKey = popupDismissalKey(popupRequest);
+        if (!forceReopen && (session.dismissedPopupKeys ?? []).includes(dismissKey)) {
+          output = {
+            ok: false,
+            dismissedPreviously: true,
+            popupType,
+            message:
+              `The user previously cancelled/dismissed '${popupRequest.title}'. Do not reopen this popup automatically; explain honestly what remains unavailable unless the user requests it again.`,
+          };
+          break;
+        }
+
+        if (!forceReopen) {
+          const liveStatus = await getErenLiveStatusSnapshot(session.ownerId);
+          if (popupType === "android_device_pairing" && liveStatus.android.onlineDevices > 0) {
+            output = {
+              ok: true,
+              alreadyConnected: true,
+              onlineDevices: liveStatus.android.onlineDevices,
+              selectedDevice: liveStatus.android.selectedDevice,
+              message:
+                "An Android Device Host is already paired and online. Proceed directly with ARTEMIS Android tools without opening a pairing popup.",
+            };
+            break;
+          }
+          if (popupType === "oauth_authorization" && provider) {
+            const alreadyOauth =
+              provider === "github"
+                ? liveStatus.externalIntegrations.github.connected
+                : liveStatus.externalIntegrations.integrations.some(
+                    (i) => i.provider === provider && i.status === "connected" && i.eligible,
+                  );
+            if (alreadyOauth) {
+              output = {
+                ok: true,
+                alreadyConnected: true,
+                provider,
+                message: `Integration '${provider}' is already connected and verified. Proceed without opening an OAuth popup.`,
+              };
+              break;
+            }
+          }
+        }
+
+        output = {
+          ok: true,
+          pendingUserPopup: true,
+          popupRequest,
         };
         break;
       }
@@ -4011,6 +5081,7 @@ export async function executeErenToolCall(input: {
         if (usedIterations >= requestedMax) {
           output = {
             ok: false,
+            verdict: "BLOCKED",
             capReached: true,
             should_stop: true,
             stop_reason: "max_iterations_reached",
@@ -4042,6 +5113,7 @@ export async function executeErenToolCall(input: {
         output = {
           ok: report.status === "passed",
           status: report.status,
+          verdict: report.verdict,
           verification_status: report.verification_status,
           overall_summary: report.overall_summary,
           iteration: report.iteration,
@@ -4155,6 +5227,103 @@ export async function executeErenToolCall(input: {
           };
           break;
         }
+        if (action === "android_device_diagnose") {
+          const diagnostics = await diagnoseAndroidDeviceForUser({
+            userId: session.ownerId,
+            deviceId:
+              typeof args.device_id === "string" ? args.device_id.trim() : null,
+          });
+          output = { ok: true, action, diagnostics };
+          break;
+        }
+        if (action === "android_device_observe") {
+          const observation = await observeAndroidDeviceForUser({
+            userId: session.ownerId,
+            deviceId:
+              typeof args.device_id === "string" ? args.device_id.trim() : null,
+            taskId:
+              typeof args.task_id === "string" ? args.task_id.trim() : null,
+          });
+          session.activeEnvironment = "ANDROID_DEVICE_HOST";
+          session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+          if (observation.screenshotBase64) {
+            mediaAttachments.push({
+              mimeType: observation.screenshotMimeType || "image/png",
+              data: observation.screenshotBase64,
+              label: `android-device-${observation.deviceId}`,
+            });
+          }
+          output = {
+            ok: true,
+            action,
+            observation: summarizeAndroidObservationForTool(observation),
+          };
+          break;
+        }
+        if (action === "android_device_act") {
+          const androidAction =
+            typeof args.android_action === "string"
+              ? (args.android_action.trim() as AndroidActionName)
+              : null;
+          if (!androidAction) {
+            throw new Error("android_action is required for android_device_act.");
+          }
+          const targetAndroidDevice = await getUserAndroidDevice(
+            session.ownerId,
+            typeof args.device_id === "string" && args.device_id.trim()
+              ? args.device_id.trim()
+              : null,
+          );
+          if (!targetAndroidDevice) {
+            throw new Error("No Android device selected or connected for this user.");
+          }
+          const result = await executeAndroidDeviceAction({
+            userId: session.ownerId,
+            deviceId: targetAndroidDevice.id,
+            request: {
+              action: androidAction,
+              observationId:
+                typeof args.observation_id === "string"
+                  ? args.observation_id.trim()
+                  : undefined,
+              taskId:
+                typeof args.task_id === "string"
+                  ? args.task_id.trim()
+                  : undefined,
+              elementIndex:
+                typeof args.element_index === "number"
+                  ? args.element_index
+                  : undefined,
+              normalizedCoordinates:
+                typeof args.x === "number" && typeof args.y === "number"
+                  ? [args.x, args.y]
+                  : undefined,
+              text: typeof args.text === "string" ? args.text : undefined,
+              packageName:
+                typeof args.text === "string" && androidAction === "app_launch"
+                  ? args.text.trim()
+                  : undefined,
+              direction:
+                args.direction === "up" ||
+                args.direction === "down" ||
+                args.direction === "left" ||
+                args.direction === "right"
+                  ? args.direction
+                  : undefined,
+            },
+          });
+          session.activeEnvironment = "ANDROID_DEVICE_HOST";
+          session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+          if (result.afterObservation?.screenshotBase64) {
+            mediaAttachments.push({
+              mimeType: result.afterObservation.screenshotMimeType || "image/png",
+              data: result.afterObservation.screenshotBase64,
+              label: `android-after-${androidAction}`,
+            });
+          }
+          output = { ok: result.ok, action, result };
+          break;
+        }
         if (action === "create_or_run" || action === "request_handoff") {
           const goal = typeof args.goal === "string" ? args.goal.trim() : "";
           if (!goal) {
@@ -4168,6 +5337,26 @@ export async function executeErenToolCall(input: {
               : typeof args.preferred_channel === "string"
                 ? (args.preferred_channel as ExecutionChannel)
                 : undefined;
+          if (preferredChannel === "ANDROID_DEVICE_HOST") {
+            const androidTask = await submitAndroidDeviceTask({
+              userId: session.ownerId,
+              projectId: session.projectId,
+              erenSessionId: session.id,
+              goal,
+              deviceId:
+                typeof args.device_id === "string" ? args.device_id.trim() : null,
+            });
+            session.activeAutonomyTaskId = androidTask.task.id;
+            session.activeEnvironment = androidTask.task.executionChannel || "ANDROID_DEVICE_HOST";
+            session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+            output = {
+              ok: true,
+              action,
+              task: androidTask.task,
+              observationId: androidTask.observation?.observationId ?? null,
+            };
+            break;
+          }
           const created = await createMobileAutonomyTask({
             userId: session.ownerId,
             projectId: session.projectId,
@@ -4213,13 +5402,43 @@ export async function executeErenToolCall(input: {
                 : undefined,
             autoExecute: true,
           });
+          session.activeAutonomyTaskId = created.task.id;
+          session.activeEnvironment = created.task.channel;
+          session.unifiedEnvironment =
+            created.task.channel === "OFFICIAL_API"
+              ? "OFFICIAL_INTEGRATION"
+              : (created.task.channel as ErenSessionState["unifiedEnvironment"]);
+          if (created.task.verificationStatus) {
+            session.latestVerificationStatus = created.task.verificationStatus;
+          }
+          const metaTargetUrl =
+            typeof created.task.metadata?.targetUrl === "string"
+              ? created.task.metadata.targetUrl
+              : typeof created.task.handoffRequest?.targetUrl === "string"
+                ? created.task.handoffRequest.targetUrl
+                : undefined;
+          const taskBrowserSessionId =
+            typeof created.task.browserSessionId === "string"
+              ? created.task.browserSessionId
+              : typeof created.task.metadata?.browserSessionId === "string"
+                ? created.task.metadata.browserSessionId
+                : undefined;
+          if (taskBrowserSessionId) {
+            session.activeBrowserSessionId = taskBrowserSessionId;
+          }
+          if (metaTargetUrl) {
+            session.latestBrowserUrl = metaTargetUrl;
+          }
           onEvent?.(
             "plan_updated",
-            `Mobile autonomy task ${created.task.id} -> ${created.task.status} (${created.task.channel})`,
+            `Eren routed task ${created.task.id} via ${session.unifiedEnvironment} -> ${created.task.status}`,
             {
               mobileAutonomyTaskId: created.task.id,
+              unifiedEnvironment: session.unifiedEnvironment,
               status: created.task.status,
               channel: created.task.channel,
+              verificationStatus: created.task.verificationStatus,
+              ...(taskBrowserSessionId ? { browserSessionId: taskBrowserSessionId } : {}),
             },
           );
           output = {
@@ -4239,6 +5458,7 @@ export async function executeErenToolCall(input: {
           const created = await createAutonomousWorkflow({
             userId: session.ownerId,
             projectId: session.projectId,
+            erenSessionId: session.id,
             title: typeof args.title === "string" ? args.title.trim() : undefined,
             objective,
             domain:
@@ -4257,6 +5477,7 @@ export async function executeErenToolCall(input: {
                 ? args.max_runtime_ms
                 : undefined,
           });
+          session.activeAutonomyTaskId = created.taskId;
           const workflow = await advanceWorkflowExecution({
             userId: session.ownerId,
             workflowId: created.workflow.workflowId,
@@ -4324,10 +5545,55 @@ export async function executeErenToolCall(input: {
         }
         const action =
           typeof args.action === "string" ? args.action.trim() : "";
-        const browserSessionId =
-          typeof args.browser_session_id === "string"
+        let browserSessionId =
+          (typeof args.browser_session_id === "string"
             ? args.browser_session_id.trim()
-            : "";
+            : "") ||
+          session.activeBrowserSessionId ||
+          "";
+
+        const workspaceBaseDir = await ensureWorkspace(
+          session.workspaceOwnerId,
+          session.projectId,
+        );
+        const workspaceBrowserPolicy = {
+          allowWorkspaceDownloads: true,
+          downloadRootDir: path.join(workspaceBaseDir, "downloads"),
+          downloadRelativeBase: "downloads",
+          maxDownloadBytes: 10 * 1024 * 1024,
+        };
+
+        const recordBrowserDownloads = (
+          downloads?: Array<{
+            relativePath: string;
+            filename: string;
+            byteLength: number;
+            sha256: string;
+            sourceUrl: string;
+            savedAt: string;
+          }>,
+        ) => {
+          if (!downloads || downloads.length === 0) return;
+          for (const dl of downloads) {
+            recordChangedFileOnSession(session, {
+              path: dl.relativePath,
+              operation: "create",
+              beforeSha256: null,
+              afterSha256: dl.sha256,
+              diff: "",
+              addedLines: 0,
+              removedLines: 0,
+              updatedAt: dl.savedAt,
+            });
+            onEvent?.("file_changed", `Downloaded ${dl.relativePath} (${dl.byteLength} bytes)`, {
+              filePath: dl.relativePath,
+              operation: "create",
+              diff: "",
+              addedLines: 0,
+              removedLines: 0,
+            });
+          }
+        };
 
         if (action === "list_sessions") {
           const sessions = await defaultCloudBrowserManager.listSessions(
@@ -4338,15 +5604,18 @@ export async function executeErenToolCall(input: {
           break;
         }
 
-        if (action === "open_session") {
+        if (
+          action === "open_session" ||
+          (action === "navigate" && !browserSessionId)
+        ) {
           const opened = await defaultCloudBrowserManager.openSession({
             userId: session.ownerId,
             projectId: session.projectId,
             erenSessionId: session.id,
             autonomyTaskId:
-              typeof args.autonomy_task_id === "string"
+              typeof args.autonomy_task_id === "string" && args.autonomy_task_id.trim()
                 ? args.autonomy_task_id.trim()
-                : undefined,
+                : session.activeAutonomyTaskId,
             url: typeof args.url === "string" ? args.url.trim() : undefined,
             viewportPreset:
               args.viewport_preset === "mobile" ||
@@ -4354,6 +5623,7 @@ export async function executeErenToolCall(input: {
               args.viewport_preset === "desktop"
                 ? (args.viewport_preset as BrowserViewportPreset)
                 : "desktop",
+            policyOptions: workspaceBrowserPolicy,
           });
           const shot = opened.observation.screenshotId
             ? await defaultCloudBrowserManager.getScreenshot(
@@ -4373,12 +5643,19 @@ export async function executeErenToolCall(input: {
             });
           }
           const activeTab = opened.tabs.find((t) => t.active) ?? opened.tabs[0];
+          session.activeEnvironment = "CLOUD_BROWSER";
+          session.unifiedEnvironment = "CLOUD_BROWSER";
+          session.activeBrowserSessionId = opened.session.id;
+          session.activeTabId = activeTab?.id ?? undefined;
+          session.latestBrowserUrl = opened.observation.url;
+          session.latestScreenshotId = opened.observation.screenshotId ?? null;
+          session.latestVerificationStatus = "REAL";
           onEvent?.("plan_updated", `Opened Cloud Browser session ${opened.session.id}`, {
             browserSessionId: opened.session.id,
             url: opened.observation.url,
             tabId: activeTab?.id ?? "",
             tabTitle: opened.observation.title,
-            actionType: "open_session",
+            actionType: action === "navigate" ? "navigate" : "open_session",
             status: opened.session.status,
             screenshotId: opened.observation.screenshotId,
           });
@@ -4390,8 +5667,8 @@ export async function executeErenToolCall(input: {
             activeTabId: activeTab?.id ?? "",
             tabCount: opened.tabs.length,
             tabTitle: opened.observation.title,
-            action: "open_session",
-            actionType: "open_session",
+            action: action === "navigate" ? "navigate" : "open_session",
+            actionType: action === "navigate" ? "navigate" : "open_session",
             targetDescription: opened.observation.url,
             status: opened.session.status,
             verificationStatus: "REAL",
@@ -4416,7 +5693,7 @@ export async function executeErenToolCall(input: {
           break;
         }
 
-        if (!browserSessionId) {
+        if (!browserSessionId && action !== "computer_use") {
           throw new Error(
             `browser_session_id is required for cloud_browser action '${action}'.`,
           );
@@ -4451,6 +5728,21 @@ export async function executeErenToolCall(input: {
             session.ownerId,
             browserSessionId,
           );
+          if (session.activeAutonomyTaskId) {
+            try {
+              const taskEngine = await import("../mobile-autonomy/task-engine");
+              await taskEngine
+                .pauseMobileAutonomyTask(
+                  session.ownerId,
+                  session.activeAutonomyTaskId,
+                  "Paused via Eren cloud_browser tool.",
+                  { skipBrowserSync: true, skipErenSync: true },
+                )
+                .catch(() => undefined);
+            } catch {
+              // Non-fatal
+            }
+          }
           output = {
             ok: true,
             browserSessionId,
@@ -4467,6 +5759,19 @@ export async function executeErenToolCall(input: {
             session.ownerId,
             browserSessionId,
           );
+          if (session.activeAutonomyTaskId) {
+            try {
+              const taskEngine = await import("../mobile-autonomy/task-engine");
+              await taskEngine
+                .resumeMobileAutonomyTask(session.ownerId, session.activeAutonomyTaskId, {
+                  skipBrowserSync: true,
+                  skipErenSync: true,
+                })
+                .catch(() => undefined);
+            } catch {
+              // Non-fatal
+            }
+          }
           output = {
             ok: true,
             browserSessionId,
@@ -4489,6 +5794,10 @@ export async function executeErenToolCall(input: {
             session.ownerId,
             browserSessionId,
           );
+          if (session.activeBrowserSessionId === browserSessionId) {
+            session.activeBrowserSessionId = undefined;
+            session.activeTabId = undefined;
+          }
           output = {
             ok: Boolean(closed),
             browserSessionId,
@@ -4508,14 +5817,15 @@ export async function executeErenToolCall(input: {
             userId: session.ownerId,
             projectId: session.projectId,
             autonomyTaskId:
-              typeof args.autonomy_task_id === "string"
+              typeof args.autonomy_task_id === "string" && args.autonomy_task_id.trim()
                 ? args.autonomy_task_id.trim()
-                : undefined,
+                : session.activeAutonomyTaskId,
             erenSessionId: session.id,
             goal: goalText,
             url: typeof args.url === "string" ? args.url.trim() : undefined,
             browserManager: defaultCloudBrowserManager,
-            browserSessionId,
+            browserSessionId: browserSessionId || undefined,
+            policyOptions: workspaceBrowserPolicy,
             viewportPreset:
               args.viewport_preset === "mobile" ||
               args.viewport_preset === "tablet" ||
@@ -4547,6 +5857,14 @@ export async function executeErenToolCall(input: {
               });
             }
           }
+          recordBrowserDownloads(cuRes.capturedDownloads);
+          session.activeEnvironment = cuRes.handoffRequired ? "HUMAN_HANDOFF" : "CLOUD_BROWSER";
+          session.unifiedEnvironment = cuRes.handoffRequired ? "HUMAN_HANDOFF" : "CLOUD_BROWSER";
+          session.activeBrowserSessionId = cuRes.browserSessionId;
+          if (cuRes.activeTabId) session.activeTabId = cuRes.activeTabId;
+          if (cuRes.url) session.latestBrowserUrl = cuRes.url;
+          if (cuRes.latestScreenshotId) session.latestScreenshotId = cuRes.latestScreenshotId;
+          if (cuRes.verificationStatus) session.latestVerificationStatus = cuRes.verificationStatus;
           output = {
             ...cuRes,
             action: "computer_use",
@@ -4678,7 +5996,9 @@ export async function executeErenToolCall(input: {
           session.ownerId,
           browserSessionId,
           actionReq,
+          { policyOptions: workspaceBrowserPolicy },
         );
+        recordBrowserDownloads(res.capturedDownloads);
         if (res.observation?.screenshotId) {
           const shot = await defaultCloudBrowserManager.getScreenshot(
             session.ownerId,
@@ -4699,6 +6019,13 @@ export async function executeErenToolCall(input: {
         const detailAfter = await defaultCloudBrowserManager
           .getSessionDetail(session.ownerId, browserSessionId)
           .catch(() => null);
+        session.activeEnvironment = res.handoffRequired ? "HUMAN_HANDOFF" : "CLOUD_BROWSER";
+        session.unifiedEnvironment = res.handoffRequired ? "HUMAN_HANDOFF" : "CLOUD_BROWSER";
+        session.activeBrowserSessionId = res.browserSessionId;
+        session.activeTabId = res.tabId;
+        session.latestBrowserUrl = res.url;
+        session.latestScreenshotId = res.observation?.screenshotId ?? session.latestScreenshotId ?? null;
+        session.latestVerificationStatus = res.verification.status;
         output = {
           ok: res.ok,
           browserSessionId: res.browserSessionId,
@@ -4714,6 +6041,7 @@ export async function executeErenToolCall(input: {
           durationMs: res.durationMs,
           verificationStatus: res.verification.status,
           verification: res.verification,
+          ...(res.capturedDownloads ? { capturedDownloads: res.capturedDownloads } : {}),
           ...(res.grounding
             ? {
                 grounding: {
@@ -5029,6 +6357,10 @@ export async function executeErenToolCall(input: {
             availability: c.availability,
             availabilityReason: c.availabilityReason ?? null,
             approvalRequired: c.approvalRequired,
+            popupType: c.popupProfile.popupType,
+            preflightStatus: c.popupProfile.preflightStatus,
+            requiredConfig: c.popupProfile.requiredConfig,
+            requiredConnections: c.popupProfile.requiredConnections,
           })),
         };
         break;
@@ -5101,6 +6433,543 @@ export async function executeErenToolCall(input: {
             rationale: m.rationale,
           })),
           workflowPlan: planned.workflowPlan,
+        };
+        break;
+      }
+
+      case "get_connected_devices": {
+        const selection = await resolveAndroidDeviceSelectionForUser(session.ownerId);
+        if (selection.hasOnlineDevice) {
+          session.activeEnvironment = "ANDROID_DEVICE_HOST";
+          session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+        }
+        output = {
+          ok: true,
+          environment: "ANDROID_DEVICE_HOST",
+          hasAnyHost: selection.hasAnyHost,
+          hasConnectedHost: selection.hasConnectedHost,
+          hasOnlineDevice: selection.hasOnlineDevice,
+          requiresSelection: selection.requiresSelection,
+          selectedDeviceId: selection.selectedDevice?.id ?? null,
+          hosts: selection.hosts.map((h) => ({
+            id: h.id,
+            hostName: h.hostName,
+            platform: h.platform,
+            status: h.status,
+            adbVersion: h.adbVersion ?? null,
+            lastHeartbeatAt: h.lastHeartbeatAt,
+          })),
+          devices: selection.devices.map((d) => ({
+            id: d.id,
+            hostId: d.hostId,
+            serial: d.serial,
+            transport: d.transport,
+            model: d.model,
+            manufacturer: d.manufacturer ?? null,
+            androidVersion: d.androidVersion ?? null,
+            connectionState: d.connectionState,
+            activeBackend: d.activeBackend,
+            screenWidth: d.screenWidth,
+            screenHeight: d.screenHeight,
+            foregroundPackage: d.foregroundPackage ?? null,
+            foregroundActivity: d.foregroundActivity ?? null,
+            selectedForUser: d.selectedForUser,
+          })),
+          guidance: !selection.hasAnyHost
+            ? "No Android Device Host is paired. Ask the user to pair one in Live Cockpit -> Android Device."
+            : !selection.hasConnectedHost
+              ? "Paired Android host is disconnected. Ask the user to run `eren-android-host connect`."
+              : !selection.hasOnlineDevice
+                ? selection.requiresSelection
+                  ? "Multiple online Android devices detected. Ask the user which device to operate."
+                  : "Connected host reports no online Android devices. Check USB debugging or start an emulator."
+                : `Ready on ${selection.selectedDevice!.model} (${selection.selectedDevice!.serial}).`,
+        };
+        break;
+      }
+
+      case "get_device_status": {
+        const preferredId =
+          typeof args.device_id === "string" && args.device_id.trim()
+            ? args.device_id.trim()
+            : undefined;
+        const selection = await resolveAndroidDeviceSelectionForUser(
+          session.ownerId,
+          preferredId,
+        );
+        if (!selection.hasOnlineDevice || !selection.selectedDevice) {
+          output = {
+            ok: false,
+            errorCode: selection.requiresSelection
+              ? "MULTIPLE_ANDROID_DEVICES"
+              : "NO_ANDROID_DEVICE_CONNECTED",
+            requiresSelection: selection.requiresSelection,
+            devices: selection.onlineDevices.map((d) => ({
+              id: d.id,
+              model: d.model,
+              serial: d.serial,
+              transport: d.transport,
+            })),
+            error: selection.requiresSelection
+              ? "Multiple Android devices are connected; ask the user to select a device_id."
+              : "No paired Android device is currently online via ANDROID_DEVICE_HOST.",
+          };
+          break;
+        }
+        const diagnostics =
+          args.run_diagnostics === true
+            ? await diagnoseAndroidDeviceForUser({
+                userId: session.ownerId,
+                deviceId: selection.selectedDevice.id,
+              }).catch(() => null)
+            : null;
+        session.activeEnvironment = "ANDROID_DEVICE_HOST";
+        session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+        output = {
+          ok: true,
+          device: selection.selectedDevice,
+          diagnostics,
+        };
+        break;
+      }
+
+      case "get_device_screenshot":
+      case "inspect_screen": {
+        const preferredId =
+          typeof args.device_id === "string" && args.device_id.trim()
+            ? args.device_id.trim()
+            : undefined;
+        const selection = await resolveAndroidDeviceSelectionForUser(
+          session.ownerId,
+          preferredId,
+        );
+        if (!selection.hasOnlineDevice || !selection.selectedDevice) {
+          output = {
+            ok: false,
+            errorCode: selection.requiresSelection
+              ? "MULTIPLE_ANDROID_DEVICES"
+              : "NO_ANDROID_DEVICE_CONNECTED",
+            requiresSelection: selection.requiresSelection,
+            devices: selection.onlineDevices.map((d) => ({
+              id: d.id,
+              model: d.model,
+              serial: d.serial,
+            })),
+            error: selection.requiresSelection
+              ? "Multiple Android devices are connected; ask the user which device to inspect."
+              : "No paired Android device is currently online via ANDROID_DEVICE_HOST.",
+          };
+          break;
+        }
+        const obs = await observeAndroidDeviceForUser({
+          userId: session.ownerId,
+          deviceId: selection.selectedDevice.id,
+          taskId:
+            typeof args.task_id === "string" && args.task_id.trim()
+              ? args.task_id.trim()
+              : null,
+        });
+        session.activeEnvironment = "ANDROID_DEVICE_HOST";
+        session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+        if (obs.screenshotBase64) {
+          mediaAttachments.push({
+            mimeType: obs.screenshotMimeType || "image/png",
+            data: obs.screenshotBase64,
+            label: `android-screen-${obs.deviceId}`,
+          });
+        }
+        const summary = summarizeAndroidObservationForTool(obs);
+        const filterText =
+          typeof args.filter_text === "string" ? args.filter_text.trim().toLowerCase() : "";
+        const filteredElements = filterText
+          ? summary.elements.filter(
+              (el) =>
+                el.text.toLowerCase().includes(filterText) ||
+                el.contentDesc.toLowerCase().includes(filterText) ||
+                el.resourceId.toLowerCase().includes(filterText),
+            )
+          : summary.elements;
+        output = {
+          ok: true,
+          device: {
+            id: selection.selectedDevice.id,
+            model: selection.selectedDevice.model,
+            serial: selection.selectedDevice.serial,
+          },
+          observation: {
+            ...summary,
+            elements: filteredElements,
+          },
+        };
+        break;
+      }
+
+      case "wait_for_screen": {
+        const preferredId =
+          typeof args.device_id === "string" && args.device_id.trim()
+            ? args.device_id.trim()
+            : undefined;
+        const selection = await resolveAndroidDeviceSelectionForUser(
+          session.ownerId,
+          preferredId,
+        );
+        if (!selection.hasOnlineDevice || !selection.selectedDevice) {
+          output = {
+            ok: false,
+            errorCode: selection.requiresSelection
+              ? "MULTIPLE_ANDROID_DEVICES"
+              : "NO_ANDROID_DEVICE_CONNECTED",
+            error: selection.requiresSelection
+              ? "Multiple Android devices are connected; specify device_id."
+              : "No paired Android device is currently online via ANDROID_DEVICE_HOST.",
+          };
+          break;
+        }
+        const waited = await waitForAndroidScreen({
+          userId: session.ownerId,
+          deviceId: selection.selectedDevice.id,
+          taskId:
+            typeof args.task_id === "string" && args.task_id.trim()
+              ? args.task_id.trim()
+              : null,
+          timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
+          expectedPackage:
+            typeof args.expected_package === "string"
+              ? args.expected_package.trim()
+              : undefined,
+          expectedText:
+            typeof args.expected_text === "string" ? args.expected_text.trim() : undefined,
+          requireChangeFromObservationId:
+            args.require_change === true && typeof args.after_observation_id === "string"
+              ? args.after_observation_id.trim()
+              : undefined,
+        });
+        session.activeEnvironment = "ANDROID_DEVICE_HOST";
+        session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+        if (waited.observation.screenshotBase64) {
+          mediaAttachments.push({
+            mimeType: waited.observation.screenshotMimeType || "image/png",
+            data: waited.observation.screenshotBase64,
+            label: `android-wait-${waited.observation.deviceId}`,
+          });
+        }
+        output = {
+          ok: waited.matched,
+          matched: waited.matched,
+          reason: waited.reason,
+          attempts: waited.attempts,
+          loginWall: waited.loginWall,
+          observation: summarizeAndroidObservationForTool(waited.observation),
+        };
+        break;
+      }
+
+      case "verify_android_action": {
+        const preferredId =
+          typeof args.device_id === "string" && args.device_id.trim()
+            ? args.device_id.trim()
+            : undefined;
+        const selection = await resolveAndroidDeviceSelectionForUser(
+          session.ownerId,
+          preferredId,
+        );
+        if (!selection.hasOnlineDevice || !selection.selectedDevice) {
+          output = {
+            ok: false,
+            verificationStatus: "NOT_VERIFIED",
+            errorCode: selection.requiresSelection
+              ? "MULTIPLE_ANDROID_DEVICES"
+              : "NO_ANDROID_DEVICE_CONNECTED",
+            error: selection.requiresSelection
+              ? "Multiple Android devices are connected; specify device_id."
+              : "No paired Android device is currently online via ANDROID_DEVICE_HOST.",
+          };
+          break;
+        }
+        const verified = await verifyAndroidScreenAction({
+          userId: session.ownerId,
+          deviceId: selection.selectedDevice.id,
+          beforeObservationId:
+            typeof args.before_observation_id === "string"
+              ? args.before_observation_id.trim()
+              : undefined,
+          expectedPackage:
+            typeof args.expected_package === "string"
+              ? args.expected_package.trim()
+              : undefined,
+          expectedText:
+            typeof args.expected_text === "string" ? args.expected_text.trim() : undefined,
+          expectedChange:
+            typeof args.expected_change === "boolean" ? args.expected_change : undefined,
+        });
+        session.activeEnvironment = "ANDROID_DEVICE_HOST";
+        session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+        if (verified.afterObservation.screenshotBase64) {
+          mediaAttachments.push({
+            mimeType: verified.afterObservation.screenshotMimeType || "image/png",
+            data: verified.afterObservation.screenshotBase64,
+            label: `android-verify-${selection.selectedDevice.id}`,
+          });
+        }
+        output = {
+          ok: verified.verified,
+          verified: verified.verified,
+          verificationStatus: verified.verificationStatus,
+          summary: verified.summary,
+          uiDiff: verified.uiDiff,
+          loginWall: verified.loginWall,
+          observation: summarizeAndroidObservationForTool(verified.afterObservation),
+        };
+        break;
+      }
+
+      case "open_app":
+      case "tap":
+      case "long_press":
+      case "swipe":
+      case "scroll":
+      case "type_text":
+      case "press_back":
+      case "press_home":
+      case "press_enter":
+      case "execute_android_action": {
+        const preferredId =
+          typeof args.device_id === "string" && args.device_id.trim()
+            ? args.device_id.trim()
+            : undefined;
+        const selection = await resolveAndroidDeviceSelectionForUser(
+          session.ownerId,
+          preferredId,
+        );
+        if (!selection.hasOnlineDevice || !selection.selectedDevice) {
+          output = {
+            ok: false,
+            verificationStatus: "NOT_VERIFIED",
+            errorCode: selection.requiresSelection
+              ? "MULTIPLE_ANDROID_DEVICES"
+              : "NO_ANDROID_DEVICE_CONNECTED",
+            requiresSelection: selection.requiresSelection,
+            devices: selection.onlineDevices.map((d) => ({
+              id: d.id,
+              model: d.model,
+              serial: d.serial,
+              transport: d.transport,
+            })),
+            error: selection.requiresSelection
+              ? "Multiple Android devices are connected; ask the user to choose one before executing Android actions."
+              : "No paired Android device is currently online via ANDROID_DEVICE_HOST. Ask the user to pair and connect one in Live Cockpit -> Android Device.",
+          };
+          break;
+        }
+
+        const device = selection.selectedDevice;
+        let mappedAction: AndroidActionName;
+        let resolvedPackageName: string | undefined;
+        if (toolName === "open_app") {
+          mappedAction = "app_launch";
+          const rawApp = typeof args.app === "string" ? args.app : "";
+          const pkgRes = resolveAndroidPackageName(rawApp);
+          resolvedPackageName = pkgRes.packageName ?? rawApp.trim();
+        } else if (toolName === "tap") {
+          mappedAction = "click";
+        } else if (toolName === "long_press") {
+          mappedAction = "long_press";
+        } else if (toolName === "swipe") {
+          mappedAction = "swipe";
+        } else if (toolName === "scroll") {
+          mappedAction = "scroll";
+        } else if (toolName === "type_text") {
+          mappedAction = "type_text";
+        } else if (toolName === "press_back") {
+          mappedAction = "back";
+        } else if (toolName === "press_home") {
+          mappedAction = "home";
+        } else if (toolName === "press_enter") {
+          mappedAction = "keyboard_action";
+        } else {
+          mappedAction = (
+            typeof args.action === "string" ? args.action.trim() : ""
+          ) as AndroidActionName;
+        }
+
+        if (!mappedAction) {
+          throw new Error("execute_android_action requires a valid action.");
+        }
+
+        const startX =
+          typeof args.start_x === "number"
+            ? args.start_x
+            : typeof args.x === "number"
+              ? args.x
+              : undefined;
+        const startY =
+          typeof args.start_y === "number"
+            ? args.start_y
+            : typeof args.y === "number"
+              ? args.y
+              : undefined;
+        const endX = typeof args.end_x === "number" ? args.end_x : undefined;
+        const endY = typeof args.end_y === "number" ? args.end_y : undefined;
+
+        const rawPkg =
+          resolvedPackageName ??
+          (typeof args.package_name === "string" && args.package_name.trim()
+            ? resolveAndroidPackageName(args.package_name).packageName ??
+              args.package_name.trim()
+            : undefined);
+
+        const result = await executeAndroidDeviceAction({
+          userId: session.ownerId,
+          deviceId: device.id,
+          request: {
+            action: mappedAction,
+            observationId:
+              typeof args.observation_id === "string" && args.observation_id.trim()
+                ? args.observation_id.trim()
+                : undefined,
+            taskId:
+              typeof args.task_id === "string" && args.task_id.trim()
+                ? args.task_id.trim()
+                : undefined,
+            elementIndex:
+              typeof args.element_index === "number" ? args.element_index : undefined,
+            normalizedCoordinates:
+              startX !== undefined && startY !== undefined ? [startX, startY] : undefined,
+            normalizedEndCoordinates:
+              endX !== undefined && endY !== undefined ? [endX, endY] : undefined,
+            direction:
+              args.direction === "up" ||
+              args.direction === "down" ||
+              args.direction === "left" ||
+              args.direction === "right"
+                ? args.direction
+                : undefined,
+            durationMs:
+              typeof args.duration_ms === "number" ? args.duration_ms : undefined,
+            text: typeof args.text === "string" ? args.text : undefined,
+            append: typeof args.append === "boolean" ? args.append : undefined,
+            key:
+              toolName === "press_enter"
+                ? "ENTER"
+                : typeof args.key === "string" && args.key.trim()
+                  ? args.key.trim()
+                  : undefined,
+            packageName: rawPkg,
+            activityName:
+              typeof args.activity_name === "string" && args.activity_name.trim()
+                ? args.activity_name.trim()
+                : undefined,
+            sensitiveCategory:
+              typeof args.sensitive_category === "string" && args.sensitive_category.trim()
+                ? (args.sensitive_category.trim() as never)
+                : undefined,
+            approvalId:
+              typeof args.approval_id === "string" && args.approval_id.trim()
+                ? args.approval_id.trim()
+                : undefined,
+          },
+        });
+
+        let finalResult = result;
+        if (
+          toolName === "type_text" &&
+          args.submit_enter === true &&
+          result.ok &&
+          result.afterObservation
+        ) {
+          finalResult = await executeAndroidDeviceAction({
+            userId: session.ownerId,
+            deviceId: device.id,
+            request: {
+              action: "keyboard_action",
+              key: "ENTER",
+              observationId: result.afterObservation.observationId,
+              taskId:
+                typeof args.task_id === "string" && args.task_id.trim()
+                  ? args.task_id.trim()
+                  : undefined,
+              approvalId:
+                typeof args.approval_id === "string" && args.approval_id.trim()
+                  ? args.approval_id.trim()
+                  : undefined,
+            },
+          });
+        }
+
+        session.activeEnvironment = "ANDROID_DEVICE_HOST";
+        session.unifiedEnvironment = "ANDROID_DEVICE_HOST";
+
+        if (finalResult.afterObservation?.screenshotBase64) {
+          mediaAttachments.push({
+            mimeType: finalResult.afterObservation.screenshotMimeType || "image/png",
+            data: finalResult.afterObservation.screenshotBase64,
+            label: `android-after-${toolName}`,
+          });
+        }
+
+        if (finalResult.requiresApproval) {
+          onEvent?.(
+            "android_approval_required",
+            finalResult.error || `Approval required before Android action '${finalResult.action}'`,
+            {
+              deviceId: device.id,
+              approvalId: finalResult.approvalId,
+              paramsHash: finalResult.paramsHash,
+              action: finalResult.action,
+              matchedElement: finalResult.matchedElement,
+            },
+          );
+        } else {
+          onEvent?.(
+            "android_action",
+            `Android ${toolName} (${finalResult.action}) -> ${finalResult.ok ? finalResult.verificationStatus : finalResult.errorCode || "FAILED"}`,
+            {
+              deviceId: device.id,
+              action: finalResult.action,
+              ok: finalResult.ok,
+              verificationStatus: finalResult.verificationStatus,
+              resolvedNormalizedPoint: finalResult.resolvedNormalizedPoint,
+              endNormalizedPoint: finalResult.endNormalizedPoint,
+              matchedElement: finalResult.matchedElement,
+              foregroundPackage:
+                finalResult.afterObservation?.foregroundPackage ?? device.foregroundPackage,
+            },
+          );
+        }
+
+        const afterObsSummary = finalResult.afterObservation
+          ? summarizeAndroidObservationForTool(finalResult.afterObservation)
+          : null;
+
+        output = {
+          ok: finalResult.ok,
+          device: {
+            id: device.id,
+            model: device.model,
+            serial: device.serial,
+          },
+          action: finalResult.action,
+          verificationStatus: finalResult.verificationStatus,
+          resolvedPixelPoint: finalResult.resolvedPixelPoint,
+          resolvedNormalizedPoint: finalResult.resolvedNormalizedPoint,
+          endNormalizedPoint: finalResult.endNormalizedPoint,
+          matchedElement: finalResult.matchedElement,
+          uiDiff: finalResult.uiDiff,
+          beforeObservationId: finalResult.beforeObservationId,
+          afterObservation: afterObsSummary,
+          loginWall: afterObsSummary
+            ? {
+                requiresLoginOrAuth: afterObsSummary.requiresLoginOrAuth,
+                signals: afterObsSummary.loginSignals,
+              }
+            : undefined,
+          requiresApproval: finalResult.requiresApproval,
+          approvalId: finalResult.approvalId,
+          paramsHash: finalResult.paramsHash,
+          policyCode: finalResult.policyCode,
+          errorCode: finalResult.errorCode,
+          error: finalResult.error,
+          durationMs: finalResult.durationMs,
         };
         break;
       }

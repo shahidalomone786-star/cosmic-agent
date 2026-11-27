@@ -86,8 +86,118 @@ export function isGemmaModel(modelId: string): boolean {
   return spec?.family === "gemma-4";
 }
 
-export function compactContentsForTpmLimit(contents: GeminiContent[]): GeminiContent[] {
+function summarizeToolResponseForGemma(
+  name: string,
+  response: Record<string, unknown> | undefined,
+  maxSnippetChars: number,
+): Record<string, unknown> {
+  if (!response || typeof response !== "object") {
+    return { stub: true, summary: `[compacted ${name} output]` };
+  }
+  const compact: Record<string, unknown> = { compacted: true };
+  for (const key of ["ok", "path", "from", "to", "exitCode", "status", "totalLines", "count", "error", "message"]) {
+    if (response[key] !== undefined) {
+      const val = response[key];
+      compact[key] =
+        typeof val === "string" && val.length > 220
+          ? `${val.slice(0, 220)}…`
+          : val;
+    }
+  }
+  const bodyKey =
+    typeof response.content === "string"
+      ? "content"
+      : typeof response.stdout === "string"
+        ? "stdout"
+        : typeof response.stderr === "string"
+          ? "stderr"
+          : typeof response.output === "string"
+            ? "output"
+            : typeof response.summary === "string"
+              ? "summary"
+              : undefined;
+  if (bodyKey && typeof response[bodyKey] === "string") {
+    const raw = response[bodyKey] as string;
+    if (raw.length <= maxSnippetChars) {
+      compact[bodyKey] = raw;
+    } else {
+      const head = Math.max(80, Math.floor(maxSnippetChars * 0.65));
+      const tail = Math.max(40, maxSnippetChars - head);
+      compact[bodyKey] = `${raw.slice(0, head)}\n... [${raw.length - head - tail} chars omitted for Gemma TPM budget] ...\n${raw.slice(-tail)}`;
+    }
+  } else if (Array.isArray(response.files)) {
+    const files = response.files.slice(0, 20);
+    compact.files = files;
+    if (response.files.length > 20) {
+      compact.truncatedFilesCount = response.files.length - 20;
+    }
+  } else if (Array.isArray(response.matches)) {
+    compact.matches = response.matches.slice(0, 12);
+    if (response.matches.length > 12) {
+      compact.truncatedMatchesCount = response.matches.length - 12;
+    }
+  }
+  if (Object.keys(compact).length <= 1) {
+    compact.summary = `[compacted ${name} output for 16K TPM guard]`;
+  }
+  return compact;
+}
+
+function capLatestTurnForGemmaTpm(
+  turn: GeminiContent,
+  maxTextChars: number,
+  maxToolSnippetChars: number,
+): GeminiContent {
+  return {
+    ...turn,
+    parts: turn.parts.map((part) => {
+      if (part.inlineData) {
+        return { text: "[omitted image attachment for 16K TPM guard]" };
+      }
+      if (part.functionResponse) {
+        return {
+          functionResponse: {
+            ...(part.functionResponse.id ? { id: part.functionResponse.id } : {}),
+            name: part.functionResponse.name,
+            response: summarizeToolResponseForGemma(
+              part.functionResponse.name,
+              part.functionResponse.response as Record<string, unknown> | undefined,
+              maxToolSnippetChars,
+            ),
+          },
+        };
+      }
+      if (typeof part.text === "string" && part.text.length > maxTextChars) {
+        const head = Math.floor(maxTextChars * 0.7);
+        const tail = Math.max(80, maxTextChars - head);
+        return {
+          ...part,
+          text: `${part.text.slice(0, head)}\n... [${part.text.length - head - tail} chars omitted for Gemma TPM guard] ...\n${part.text.slice(-tail)}`,
+        };
+      }
+      return part;
+    }),
+  };
+}
+
+/**
+ * Safely compacts multi-turn conversation history for Gemma's 16K TPM budget while
+ * strictly preserving alternating user/model roles and keeping every functionResponse
+ * paired with its preceding model functionCall (preventing HTTP 400 invalid turn errors).
+ */
+export function compactContentsForTpmLimit(
+  contents: GeminiContent[],
+  options?: {
+    maxTailPairs?: number;
+    olderSnippetChars?: number;
+    latestTextChars?: number;
+    latestToolSnippetChars?: number;
+  },
+): GeminiContent[] {
   const cloned = structuredClone(contents);
+  if (cloned.length === 0) return cloned;
+
+  const olderSnippetChars = options?.olderSnippetChars ?? 320;
   const preserveFromIdx = Math.max(0, cloned.length - 1);
 
   for (let i = 0; i < preserveFromIdx; i += 1) {
@@ -101,35 +211,193 @@ export function compactContentsForTpmLimit(contents: GeminiContent[]): GeminiCon
           functionResponse: {
             ...(part.functionResponse.id ? { id: part.functionResponse.id } : {}),
             name: part.functionResponse.name,
-            response: {
-              stub: true,
-              summary: `[compacted ${part.functionResponse.name} output for 16K TPM guard]`,
-            },
+            response: summarizeToolResponseForGemma(
+              part.functionResponse.name,
+              part.functionResponse.response as Record<string, unknown> | undefined,
+              olderSnippetChars,
+            ),
           },
         };
       }
-      if (typeof part.text === "string" && part.text.length > 500) {
-        return {
-          ...part,
-          text: `${part.text.slice(0, 500)}... [compacted for 16K TPM guard]`,
-        };
+      if (typeof part.text === "string") {
+        const limit = i === 0 ? 1_600 : 480;
+        if (part.text.length > limit) {
+          return {
+            ...part,
+            text: `${part.text.slice(0, limit)}... [compacted for 16K TPM guard]`,
+          };
+        }
       }
       return part;
     });
   }
 
-  // If still multiple turns, drop oldest turns beyond latest 2 user/model exchanges
-  if (cloned.length > 3) {
-    return [
-      {
-        role: "user",
-        parts: [{ text: "[Earlier conversation turns compacted to fit 16K TPM budget]" }],
-      },
-      ...cloned.slice(-2),
-    ];
+  if (options?.latestTextChars || options?.latestToolSnippetChars) {
+    cloned[cloned.length - 1] = capLatestTurnForGemmaTpm(
+      cloned[cloned.length - 1]!,
+      options.latestTextChars ?? 4_000,
+      options.latestToolSnippetChars ?? 3_200,
+    );
+  }
+
+  const maxTailPairs = Math.max(1, options?.maxTailPairs ?? 2);
+  // Keep turn 0 (initial user prompt) + up to maxTailPairs complete (model, user) pairs.
+  // Each pair is 2 turns: [model, user], so 1 + maxTailPairs * 2 turns total.
+  const maxAllowedTurns = 1 + maxTailPairs * 2;
+  if (cloned.length > maxAllowedTurns) {
+    const firstTurn = cloned[0]!;
+    // Find a valid tail start index that begins on a 'model' turn (preserving role alternation
+    // with turn 0 'user' and keeping every subsequent user functionResponse paired with its model functionCall).
+    let tailStart = Math.max(1, cloned.length - maxTailPairs * 2);
+    while (tailStart < cloned.length && cloned[tailStart]?.role !== "model") {
+      tailStart += 1;
+    }
+    if (tailStart < cloned.length) {
+      const mergedFirst: GeminiContent = {
+        role: firstTurn.role,
+        parts: [
+          ...firstTurn.parts,
+          { text: `\n[Note: ${tailStart - 1} earlier intermediate turn(s) compacted to stay within Gemma 16K TPM budget.]` },
+        ],
+      };
+      return [mergedFirst, ...cloned.slice(tailStart)];
+    }
   }
 
   return cloned;
+}
+
+function getDeclaredToolNameSet(
+  tools: Array<{ functionDeclarations: unknown[] }>,
+): Set<string> {
+  const names = new Set<string>();
+  for (const group of tools ?? []) {
+    for (const decl of group?.functionDeclarations ?? []) {
+      const name = (decl as { name?: unknown } | null)?.name;
+      if (typeof name === "string" && name.trim()) {
+        names.add(name.trim());
+      }
+    }
+  }
+  return names;
+}
+
+function parseGemmaKeyValueArgs(rawArgs: string): Record<string, unknown> | null {
+  const trimmed = rawArgs.trim();
+  if (!trimmed) return {};
+  // Replace Gemma 4's <|"|> string delimiters with standard JSON quotes before parsing
+  const normalized = trimmed.replaceAll('<|"|>', '"');
+  try {
+    const parsed = JSON.parse(normalized);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Try quoting unquoted object keys (Gemma 4 native format: {path:"src/app.ts",limit:20})
+    try {
+      const jsonified = normalized.replace(
+        /([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)(\s*:)/g,
+        '$1"$2"$3',
+      );
+      const parsed = JSON.parse(jsonified);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Fallback parser for Gemma models when a turn accidentally emits a raw tool-call token
+ * (`<|tool_call>call:name{...}<tool_call|>`) or fenced JSON tool invocation in plain text
+ * instead of a native `functionCall` part. Strictly validates tool names against the
+ * declared tools for this turn.
+ */
+export function normalizeGemmaTextToolCalls(
+  parts: GeminiPart[],
+  tools: Array<{ functionDeclarations: unknown[] }>,
+): GeminiPart[] {
+  const hasNativeCall = parts.some(
+    (p) => Boolean(p.functionCall && typeof p.functionCall.name === "string"),
+  );
+  if (hasNativeCall) return parts;
+
+  const declaredNames = getDeclaredToolNameSet(tools);
+  if (declaredNames.size === 0) return parts;
+
+  const extractedCalls: GeminiPart[] = [];
+  const nextParts: GeminiPart[] = [];
+
+  for (const part of parts) {
+    if (part.thought || typeof part.text !== "string" || !part.text.trim()) {
+      nextParts.push(part);
+      continue;
+    }
+
+    let text = part.text;
+
+    // 1. Gemma 4 special-token tool call format: <|tool_call>call:tool_name{...}<tool_call|>
+    const specialRegex = /<\|tool_call>\s*call:([a-zA-Z0-9_]+)\s*(\{[\s\S]*?\})\s*<tool_call\|>/g;
+    text = text.replace(specialRegex, (full, rawName: string, rawArgs: string) => {
+      const name = rawName.trim();
+      if (!declaredNames.has(name)) return full;
+      const args = parseGemmaKeyValueArgs(rawArgs);
+      if (!args) return full;
+      extractedCalls.push({ functionCall: { name, args } });
+      return "";
+    });
+
+    // 2. Fenced tool_call / json block with {"name":"<declared>", "arguments"|"args":{...}}
+    if (extractedCalls.length === 0) {
+      const fencedRegex = /```(?:tool_call|json)\s*\n?([\s\S]*?)```/gi;
+      text = text.replace(fencedRegex, (full, body: string) => {
+        try {
+          const parsed = JSON.parse(body.trim()) as unknown;
+          const items = Array.isArray(parsed) ? parsed : [parsed];
+          const matched: GeminiPart[] = [];
+          for (const item of items) {
+            if (!item || typeof item !== "object" || Array.isArray(item)) return full;
+            const rec = item as Record<string, unknown>;
+            const candidateName =
+              typeof rec.name === "string"
+                ? rec.name.trim()
+                : typeof rec.tool === "string"
+                  ? rec.tool.trim()
+                  : "";
+            if (!candidateName || !declaredNames.has(candidateName)) return full;
+            const rawArgs = rec.arguments ?? rec.args ?? rec.parameters ?? {};
+            if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
+              return full;
+            }
+            matched.push({
+              functionCall: {
+                name: candidateName,
+                args: rawArgs as Record<string, unknown>,
+              },
+            });
+          }
+          if (matched.length > 0) {
+            extractedCalls.push(...matched);
+            return "";
+          }
+        } catch {
+          // Leave untouched if not valid JSON tool invocation
+        }
+        return full;
+      });
+    }
+
+    const cleaned = text.trim();
+    if (cleaned) {
+      nextParts.push({ ...part, text: cleaned });
+    }
+  }
+
+  if (extractedCalls.length === 0) return parts;
+  return [...nextParts, ...extractedCalls];
 }
 
 export function prepareErenModelRequest(input: {
@@ -160,23 +428,38 @@ export function prepareErenModelRequest(input: {
     });
 
     if (initialEstimate > GEMMA_4_TPM_SAFE_THRESHOLD) {
-      const compactedContents = compactContentsForTpmLimit(contentsToSend);
-      const compactedEstimate = estimateGeminiPayloadTokens({
-        systemInstruction: input.systemInstruction,
-        tools: input.tools,
-        contents: compactedContents,
-      });
+      // Progressive compaction passes keep Gemma on Gemma whenever feasible before escalating
+      const passes: Array<Parameters<typeof compactContentsForTpmLimit>[1]> = [
+        { maxTailPairs: 2, olderSnippetChars: 320 },
+        { maxTailPairs: 1, olderSnippetChars: 180, latestTextChars: 5_000, latestToolSnippetChars: 4_000 },
+        { maxTailPairs: 1, olderSnippetChars: 120, latestTextChars: 2_800, latestToolSnippetChars: 2_200 },
+      ];
 
-      if (compactedEstimate <= GEMMA_4_TPM_SAFE_THRESHOLD) {
-        contentsToSend = compactedContents;
-        compacted = true;
-      } else {
+      let fitted = false;
+      let lastEstimate = initialEstimate;
+      for (const passOpts of passes) {
+        const candidateContents = compactContentsForTpmLimit(contentsToSend, passOpts);
+        const estimate = estimateGeminiPayloadTokens({
+          systemInstruction: input.systemInstruction,
+          tools: input.tools,
+          contents: candidateContents,
+        });
+        lastEstimate = estimate;
+        if (estimate <= GEMMA_4_TPM_SAFE_THRESHOLD) {
+          contentsToSend = candidateContents;
+          compacted = true;
+          fitted = true;
+          break;
+        }
+      }
+
+      if (!fitted) {
         effectiveModel = DEFAULT_WORKHORSE_MODEL_ID;
         contentsToSend = structuredClone(input.contents);
         escalation = {
           fromModel: requestedModel,
           toModel: DEFAULT_WORKHORSE_MODEL_ID,
-          reason: `Payload (~${compactedEstimate} tokens after compaction) exceeds ${spec?.displayName ?? requestedModel} 16K TPM safe threshold (${GEMMA_4_TPM_SAFE_THRESHOLD} tokens); escalated to ${DEFAULT_WORKHORSE_MODEL_ID}.`,
+          reason: `Payload (~${lastEstimate} tokens after compaction) exceeds ${spec?.displayName ?? requestedModel} 16K TPM safe threshold (${GEMMA_4_TPM_SAFE_THRESHOLD} tokens); escalated to ${DEFAULT_WORKHORSE_MODEL_ID}.`,
         };
       }
     }
@@ -184,14 +467,27 @@ export function prepareErenModelRequest(input: {
 
   const effectiveSpec = getFreeCodingModel(effectiveModel);
   const apiModelId = effectiveSpec?.apiModelId ?? effectiveModel;
+  const hasTools =
+    Array.isArray(input.tools) &&
+    input.tools.some(
+      (group) =>
+        Array.isArray(group?.functionDeclarations) &&
+        group.functionDeclarations.length > 0,
+    );
+  const effectiveTemperature =
+    typeof input.temperature === "number"
+      ? input.temperature
+      : isGemmaModel(effectiveModel) && hasTools
+        ? 0.2
+        : undefined;
   const rawGenConfig: Record<string, unknown> | undefined =
-    input.responseMimeType || typeof input.temperature === "number"
+    input.responseMimeType || typeof effectiveTemperature === "number"
       ? {
           ...(input.responseMimeType && !isGemmaModel(effectiveModel)
             ? { responseMimeType: input.responseMimeType }
             : {}),
-          ...(typeof input.temperature === "number"
-            ? { temperature: input.temperature }
+          ...(typeof effectiveTemperature === "number"
+            ? { temperature: effectiveTemperature }
             : {}),
         }
       : undefined;
@@ -217,6 +513,7 @@ export function buildErenGeminiRequestBody(input: {
   tools: Array<{ functionDeclarations: unknown[] }>;
   contents: GeminiContent[];
   generationConfig?: Record<string, unknown>;
+  inlineSystemInstruction?: boolean;
 }) {
   const hasTools =
     Array.isArray(input.tools) &&
@@ -225,12 +522,31 @@ export function buildErenGeminiRequestBody(input: {
         Array.isArray(group?.functionDeclarations) &&
         group.functionDeclarations.length > 0,
     );
+
+  let contents = input.contents;
+  let includeSystemField = Boolean(input.systemInstruction);
+  if (input.inlineSystemInstruction && input.systemInstruction) {
+    includeSystemField = false;
+    const cloned = structuredClone(input.contents);
+    const sysPrefix = `[SYSTEM INSTRUCTIONS]\n${input.systemInstruction}\n[/SYSTEM INSTRUCTIONS]\n\n`;
+    if (cloned.length > 0 && cloned[0]!.role === "user") {
+      cloned[0]!.parts = [{ text: sysPrefix }, ...cloned[0]!.parts];
+    } else {
+      cloned.unshift({ role: "user", parts: [{ text: sysPrefix }] });
+    }
+    contents = cloned;
+  }
+
   return {
-    systemInstruction: {
-      parts: [{ text: input.systemInstruction }],
-    },
+    ...(includeSystemField
+      ? {
+          systemInstruction: {
+            parts: [{ text: input.systemInstruction }],
+          },
+        }
+      : {}),
     ...(hasTools ? { tools: input.tools } : {}),
-    contents: input.contents,
+    contents,
     ...(input.generationConfig && Object.keys(input.generationConfig).length > 0
       ? { generationConfig: input.generationConfig }
       : {}),
@@ -294,20 +610,35 @@ export class ErenGeminiClient implements ErenModelClient {
 
     const attemptLimit = Math.min(configured, MAX_ATTEMPTS);
     let lastError: GroqProviderError | undefined;
+    let lastRateLimitError: GroqProviderError | undefined;
+    let sawRateLimitOrCooldown = false;
     let totalAttemptsMade = 0;
 
     for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
       const candidateModelId = candidateModels[modelIdx]!;
       const candidateSpec = getFreeCodingModel(candidateModelId);
       const apiModelId = candidateSpec?.apiModelId ?? candidateModelId;
+      const hasTools =
+        Array.isArray(input.tools) &&
+        input.tools.some(
+          (group) =>
+            Array.isArray(group?.functionDeclarations) &&
+            group.functionDeclarations.length > 0,
+        );
+      const effectiveTemp =
+        typeof input.temperature === "number"
+          ? input.temperature
+          : isGemmaModel(candidateModelId) && hasTools
+            ? 0.2
+            : undefined;
       const rawGenConfig: Record<string, unknown> | undefined =
-        input.responseMimeType || typeof input.temperature === "number"
+        input.responseMimeType || typeof effectiveTemp === "number"
           ? {
               ...(input.responseMimeType && !isGemmaModel(candidateModelId)
                 ? { responseMimeType: input.responseMimeType }
                 : {}),
-              ...(typeof input.temperature === "number"
-                ? { temperature: input.temperature }
+              ...(typeof effectiveTemp === "number"
+                ? { temperature: effectiveTemp }
                 : {}),
             }
           : undefined;
@@ -335,6 +666,7 @@ export class ErenGeminiClient implements ErenModelClient {
 
         const lease = await acquireKeyLease(keyManager, candidateModelId);
         if (!lease) {
+          sawRateLimitOrCooldown = true;
           moveToNextModel = true;
           break;
         }
@@ -407,8 +739,12 @@ export class ErenGeminiClient implements ErenModelClient {
           });
 
           // Preserve the model's content parts structure while scrubbing leaked secrets
+          // For Gemma models, also rescue any text-wrapped tool call into a native functionCall part.
+          const normalizedRawParts = isGemmaModel(candidateModelId)
+            ? normalizeGemmaTextToolCalls(rawParts, input.tools)
+            : rawParts;
           const preservedParts: GeminiPart[] = redactSecretsInObject(
-            structuredClone(rawParts),
+            structuredClone(normalizedRawParts),
             [lease.secret],
           );
           const fallback: ErenModelTransition | undefined =
@@ -485,6 +821,8 @@ export class ErenGeminiClient implements ErenModelClient {
           );
 
           if (lastError.code === "rate_limited") {
+            sawRateLimitOrCooldown = true;
+            lastRateLimitError = lastError;
             keyManager.markRateLimited(
               lease.id,
               metadata,
@@ -492,6 +830,7 @@ export class ErenGeminiClient implements ErenModelClient {
               lastError.retryAfterMs,
             );
           } else if (lastError.code === "invalid_configuration") {
+            sawRateLimitOrCooldown = true;
             keyManager.markFailure(lease.id, true, metadata);
           } else if (lastError.code === "model_unavailable") {
             keyManager.recordAttempt?.(lease.id, metadata);
@@ -546,10 +885,15 @@ export class ErenGeminiClient implements ErenModelClient {
     if (
       keyManager.isUserKeyPool &&
       (!modelAttemptedAny(totalAttemptsMade, lastError) ||
+        sawRateLimitOrCooldown ||
         lastError?.code === "rate_limited" ||
         lastError?.code === "invalid_configuration")
     ) {
       throw new UserKeysExhaustedError();
+    }
+
+    if (sawRateLimitOrCooldown && lastRateLimitError) {
+      throw lastRateLimitError;
     }
 
     throw (
@@ -601,6 +945,8 @@ export class ErenGeminiClient implements ErenModelClient {
     const deadlineAt = input.deadlineAt ?? startedAt + 20_000;
     const attemptLimit = Math.min(configured, MAX_ATTEMPTS);
     let lastError: GroqProviderError | undefined;
+    let lastRateLimitError: GroqProviderError | undefined;
+    let sawRateLimitOrCooldown = false;
     let totalAttemptsMade = 0;
 
     for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
@@ -624,6 +970,7 @@ export class ErenGeminiClient implements ErenModelClient {
 
         const lease = await acquireKeyLease(keyManager, candidateModelId);
         if (!lease) {
+          sawRateLimitOrCooldown = true;
           moveToNextModel = true;
           break;
         }
@@ -786,6 +1133,8 @@ export class ErenGeminiClient implements ErenModelClient {
           );
 
           if (lastError.code === "rate_limited") {
+            sawRateLimitOrCooldown = true;
+            lastRateLimitError = lastError;
             keyManager.markRateLimited(
               lease.id,
               metadata,
@@ -793,6 +1142,7 @@ export class ErenGeminiClient implements ErenModelClient {
               lastError.retryAfterMs,
             );
           } else if (lastError.code === "invalid_configuration") {
+            sawRateLimitOrCooldown = true;
             keyManager.markFailure(lease.id, true, metadata);
           } else if (lastError.code === "model_unavailable") {
             keyManager.recordAttempt?.(lease.id, metadata);
@@ -850,10 +1200,15 @@ export class ErenGeminiClient implements ErenModelClient {
     if (
       keyManager.isUserKeyPool &&
       (!modelAttemptedAny(totalAttemptsMade, lastError) ||
+        sawRateLimitOrCooldown ||
         lastError?.code === "rate_limited" ||
         lastError?.code === "invalid_configuration")
     ) {
       throw new UserKeysExhaustedError();
+    }
+
+    if (sawRateLimitOrCooldown && lastRateLimitError) {
+      throw lastRateLimitError;
     }
 
     throw (
@@ -983,28 +1338,45 @@ export class ErenGeminiClient implements ErenModelClient {
 
     try {
       const endpoint = `${GEMINI_BASE_URL}/${encodeURIComponent(input.model)}:streamGenerateContent?alt=sse`;
-      // Keep systemInstruction and tools identical at the start of every request; no artificial maxOutputTokens
-      const requestBody = buildErenGeminiRequestBody({
-        systemInstruction: input.systemInstruction,
-        tools: input.tools,
-        contents: input.contents,
-        generationConfig: input.generationConfig,
-      });
+      const doStreamFetch = async (inlineSystemInstruction: boolean) => {
+        // Keep systemInstruction and tools identical at the start of every request; no artificial maxOutputTokens
+        const requestBody = buildErenGeminiRequestBody({
+          systemInstruction: input.systemInstruction,
+          tools: input.tools,
+          contents: input.contents,
+          generationConfig: input.generationConfig,
+          inlineSystemInstruction,
+        });
+        return fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream, application/json",
+            "User-Agent": "aistudio-build",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify(requestBody),
+          signal: controller.signal,
+        });
+      };
 
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream, application/json",
-          "User-Agent": "aistudio-build",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-      });
+      let response = await doStreamFetch(false);
 
       if (!response.ok) {
-        throw await this.buildHttpError(response, input.model, "Gemini rejected the request");
+        const httpErr = await this.buildHttpError(response, input.model, "Gemini rejected the request");
+        // Older Gemma 3 models reject developer/systemInstruction with HTTP 400; fold into user turn and retry once.
+        if (
+          isGemmaModel(input.model) &&
+          httpErr.httpStatus === 400 &&
+          /developer instruction|system.?instruction/i.test(httpErr.providerDetail ?? httpErr.message)
+        ) {
+          response = await doStreamFetch(true);
+          if (!response.ok) {
+            throw await this.buildHttpError(response, input.model, "Gemini rejected the request");
+          }
+        } else {
+          throw httpErr;
+        }
       }
 
       const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
