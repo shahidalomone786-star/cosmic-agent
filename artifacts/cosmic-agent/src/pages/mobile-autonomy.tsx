@@ -115,6 +115,7 @@ export interface MobileAutonomyTaskRecord {
   resourceUsage?: MobileAutonomyResourceUsage;
   resourceBudgets?: MobileAutonomyResourceBudgets;
   browserSessionId?: string | null;
+  erenSessionId?: string | null;
   activeTabId?: string | null;
   deadlineAt: string | null;
   workerId?: string | null;
@@ -1078,90 +1079,117 @@ export function MobileAutonomyView({
     event.preventDefault();
     const goal = goalInput.trim();
     if (!goal) {
-      showToast('err', 'Enter a task goal to launch an autonomy run.');
+      showToast('err', 'Enter a task goal to launch an Eren run.');
       return;
     }
     setCreatingTask(true);
     try {
+      const surface: 'pwa' | 'website' =
+        bridge.isStandalonePwa || bridge.isAndroidChrome ? 'pwa' : 'website';
+      const primaryUrl = targetUrlInput.trim();
+      const parsedUrls = workflowUrlsInput
+        .split(/[\s,\n]+/)
+        .map((u) => u.trim())
+        .filter(Boolean);
+      if (primaryUrl && !parsedUrls.includes(primaryUrl)) {
+        parsedUrls.unshift(primaryUrl);
+      }
+
+      const routingHints: string[] = [];
+      if (titleInput.trim()) routingHints.push(`Title: ${titleInput.trim()}`);
       if (composerMode === 'workflow') {
-        const parsedUrls = workflowUrlsInput
-          .split(/[\s,\n]+/)
-          .map((u) => u.trim())
-          .filter(Boolean);
-        const primaryUrl = targetUrlInput.trim();
-        if (primaryUrl && !parsedUrls.includes(primaryUrl)) {
-          parsedUrls.unshift(primaryUrl);
+        routingHints.push('Use multi-step autonomous workflow orchestration if needed.');
+        if (workflowDomainInput !== 'AUTO') {
+          routingHints.push(`Domain hint: ${workflowDomainInput}.`);
         }
-        const wfRes = await maFetchJson<{
-          workflow: WorkflowStateSnapshot;
-          taskId: string | null;
-        }>('/api/mobile-autonomy/workflows', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: titleInput.trim() || undefined,
-            objective: goal,
-            domain: workflowDomainInput === 'AUTO' ? undefined : workflowDomainInput,
-            urls: parsedUrls.length > 0 ? parsedUrls : undefined,
-            targetUrl: primaryUrl || undefined,
-            publishRequested: workflowGatedAction && workflowDomainInput !== 'communication',
-            sendRequested: workflowGatedAction && workflowDomainInput === 'communication',
-            maxRuntimeMs: maxRuntimeMsInput,
-            sourceSurface:
-              bridge.isStandalonePwa || bridge.isAndroidChrome ? 'pwa' : 'website',
-            autoExecute: true,
-          }),
-        });
-        const nextTaskId = wfRes.taskId || wfRes.workflow.taskId || '';
-        setGoalInput('');
-        setTitleInput('');
-        setTargetUrlInput('');
-        setWorkflowUrlsInput('');
-        if (nextTaskId) {
-          setSelectedTaskId(nextTaskId);
+        if (parsedUrls.length > 0) {
+          routingHints.push(`Target URLs: ${parsedUrls.join(', ')}`);
         }
+        if (workflowGatedAction) {
+          routingHints.push('Require explicit approval before publishing or sending.');
+        }
+      } else {
+        if (channelInput !== 'AUTO') {
+          routingHints.push(`Preferred environment hint: ${channelInput}.`);
+        }
+        if (primaryUrl) {
+          routingHints.push(`Target URL: ${primaryUrl}`);
+        }
+      }
+
+      const unifiedPrompt =
+        routingHints.length > 0 ? `${goal}\n\n[${routingHints.join(' ')}]` : goal;
+
+      const erenRes = await maFetchJson<{
+        sessionId: string;
+        status: string;
+        session?: {
+          id?: string;
+          summary?: string;
+          executionGate?: {
+            executionAllowed?: boolean;
+            requiresClarification?: boolean;
+            clarifyingQuestion?: string | null;
+          };
+        };
+        syncedAutonomyTask?: { task: MobileAutonomyTaskRecord };
+      }>('/api/eren/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task: unifiedPrompt,
+          syncAutonomyTask: true,
+          sourceSurface: surface,
+          ...(composerMode === 'workflow'
+            ? {
+                workflowSpec: {
+                  title: titleInput.trim() || undefined,
+                  objective: goal,
+                  domain: workflowDomainInput === 'AUTO' ? undefined : workflowDomainInput,
+                  urls: parsedUrls.length > 0 ? parsedUrls : undefined,
+                  targetUrl: primaryUrl || parsedUrls[0] || undefined,
+                  publishRequested: workflowGatedAction,
+                  sendRequested: workflowGatedAction,
+                  maxRuntimeMs: maxRuntimeMsInput,
+                  autoExecute: true,
+                },
+              }
+            : {}),
+        }),
+      });
+
+      const syncedTask = erenRes.syncedAutonomyTask?.task;
+      setGoalInput('');
+      setTitleInput('');
+      setTargetUrlInput('');
+      setWorkflowUrlsInput('');
+
+      if (syncedTask?.id) {
+        setSelectedTaskId(syncedTask.id);
         await refreshAll();
-        if (nextTaskId) {
-          await loadTaskDetail(nextTaskId);
-        }
+        await loadTaskDetail(syncedTask.id);
         showToast(
           'ok',
-          `Workflow ${wfRes.workflow.workflowId} (${wfRes.workflow.executionPlan.domain}) status: ${formatStatusLabel(wfRes.workflow.status)}.`,
+          `Routed via Eren (${erenRes.sessionId}) -> Task ${syncedTask.id} (${formatStatusLabel(syncedTask.status)}).`,
         );
       } else {
-        const res = await maFetchJson<{ task: MobileAutonomyTaskRecord }>(
-          '/api/mobile-autonomy/tasks',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              title: titleInput.trim() || undefined,
-              goal,
-              preferredChannel: channelInput === 'AUTO' ? undefined : channelInput,
-              targetUrl: targetUrlInput.trim() || undefined,
-              executionMode: executionModeInput,
-              modelCategory: modelCategoryInput === 'AUTO' ? undefined : modelCategoryInput,
-              observationMode: observationModeInput,
-              maxRuntimeMs: maxRuntimeMsInput,
-              sourceSurface:
-                bridge.isStandalonePwa || bridge.isAndroidChrome ? 'pwa' : 'website',
-              autoExecute: true,
-            }),
-          },
-        );
-        setGoalInput('');
-        setTitleInput('');
-        setTargetUrlInput('');
-        setSelectedTaskId(res.task.id);
         await refreshAll();
-        await loadTaskDetail(res.task.id);
-        showToast(
-          'ok',
-          `Task ${res.task.id} routed via ${getChannelLabel(res.task.channel)} (${formatStatusLabel(res.task.status)}).`,
-        );
+        const gate = erenRes.session?.executionGate;
+        if (gate?.requiresClarification) {
+          showToast(
+            'ok',
+            gate.clarifyingQuestion ||
+              `Eren session ${erenRes.sessionId} asked for clarification before starting execution.`,
+          );
+        } else {
+          showToast(
+            'ok',
+            `Handled conversationally by Eren session ${erenRes.sessionId} (no unnecessary autonomy task created).`,
+          );
+        }
       }
     } catch (err) {
-      showToast('err', err instanceof Error ? err.message : 'Failed to create autonomy task.');
+      showToast('err', err instanceof Error ? err.message : 'Failed to route request to Eren.');
     } finally {
       setCreatingTask(false);
     }
@@ -1411,7 +1439,7 @@ export function MobileAutonomyView({
               <span className="repo-kicker">
                 <AppIcon name="chrome.globe" size={12} />
                 <span className="ak-kicker-text">
-                  Web-Native Mobile Autonomy · HTTPS &amp; Android Chrome PWA · {user.email}
+                  Eren Unified Runtime · HTTPS &amp; Android Chrome PWA · {user.email}
                 </span>
               </span>
               <h1>Mobile Autonomy Console</h1>
@@ -1420,6 +1448,14 @@ export function MobileAutonomyView({
         </div>
 
         <div className="ak-header-right">
+          <Link
+            href="/?mode=eren"
+            className="ak-secondary-btn"
+            data-testid="link-ma-eren-workspace"
+          >
+            <AppIcon name="chrome.arrowLeft" size={14} />
+            <span>Eren Workspace</span>
+          </Link>
           <Link
             href="/eren/live"
             className="ak-secondary-btn"
@@ -1625,9 +1661,9 @@ export function MobileAutonomyView({
         <section className="ma-card ma-composer-card">
           <div className="ma-card-head">
             <div>
-              <h2>Dispatch Autonomy Task or Workflow</h2>
+              <h2>Eren Task &amp; Workflow Bridge</h2>
               <p className="ma-muted">
-                Eren plans dependency-aware workflows and routes execution across Cloud Browser, Official APIs, Android Web Bridge, or Human Handoff.
+                Eren owns all planning, routing, and execution across Cloud Browser, Official Integrations, MCP, Android Web Bridge, and Human Handoff.
               </p>
             </div>
           </div>
@@ -1985,6 +2021,18 @@ export function MobileAutonomyView({
                       </span>
                       <span>·</span>
                       <span className="ma-verification-tag">{activeTask.verificationStatus}</span>
+                      {activeTask.erenSessionId && (
+                        <>
+                          <span>·</span>
+                          <Link
+                            href="/?mode=eren"
+                            className="ma-surface-tag"
+                            data-testid="detail-eren-session-link"
+                          >
+                            Eren {activeTask.erenSessionId.slice(0, 10)}
+                          </Link>
+                        </>
+                      )}
                       <span>·</span>
                       <span className="ma-sse-state" data-testid="sse-connection-state">
                         <span

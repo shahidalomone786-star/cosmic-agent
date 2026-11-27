@@ -44,6 +44,13 @@ export interface ErenPreviewInfo {
     name: string | null;
     port: number | null;
     startedAt: number | null;
+    state?: 'starting' | 'running' | 'healthy' | 'stopped' | 'completed' | 'crashed' | 'failed';
+    healthStatus?: 'unknown' | 'starting' | 'listening' | 'unhealthy' | 'stopped';
+    pid?: number | null;
+    exitCode?: number | null;
+    failureReason?: string | null;
+    restartCount?: number;
+    lastRestartAt?: number | null;
   };
 }
 
@@ -406,6 +413,9 @@ export function ErenLivePreviewPanel({
                 running?: boolean;
                 name?: string;
                 port?: number;
+                state?: string;
+                exitCode?: number | null;
+                failureReason?: string | null;
                 line?: string;
                 chunk?: string;
               };
@@ -427,8 +437,22 @@ export function ErenLivePreviewPanel({
                 void fetchInfoAndFiles();
                 if (payload.running === true || payload.event === 'started') {
                   hasLoadErrorRef.current = false;
+                  setDevServerError(null);
                   setStatus('updating');
                   setReloadNonce((n) => n + 1);
+                } else if (
+                  payload.state === 'crashed' ||
+                  payload.state === 'failed' ||
+                  payload.event === 'crashed' ||
+                  payload.event === 'failed'
+                ) {
+                  setStatus('error');
+                  setDevServerError(
+                    payload.failureReason ??
+                      (typeof payload.exitCode === 'number'
+                        ? `Dev server exited unexpectedly (exit code ${payload.exitCode}).`
+                        : 'Dev server stopped unexpectedly.'),
+                  );
                 }
               } else if (payload.type === 'process_log' && (payload.line ?? payload.chunk)) {
                 const textPayload = payload.line ?? payload.chunk ?? '';
@@ -864,13 +888,32 @@ export function ErenLivePreviewPanel({
         </div>
       </div>
 
-      {info?.hasDevScript && (
+      {(info?.hasDevScript || devServerError || info?.devServer?.state === 'crashed' || info?.devServer?.state === 'failed') && (
         <div className="eren-live-devserver-bar" data-testid="bar-eren-devserver">
-          {info.devServer.running ? (
+          {info?.devServer.running ? (
             <>
-              <span className="eren-live-devserver-text">
-                Dev server running on port {info.devServer.port ?? '—'}
-              </span>
+              <div className="eren-live-devserver-info">
+                <span className="eren-live-devserver-text">
+                  Dev server running on port {info.devServer.port ?? '—'}
+                </span>
+                <span className="eren-live-devserver-meta" data-testid="eren-devserver-lifecycle">
+                  <span>State: {info.devServer.state ?? 'running'}</span>
+                  <span>Health: {info.devServer.healthStatus ?? 'listening'}</span>
+                  {typeof info.devServer.pid === 'number' && <span>PID: {info.devServer.pid}</span>}
+                  {typeof info.devServer.restartCount === 'number' && info.devServer.restartCount > 0 && (
+                    <span>
+                      Restarts: {info.devServer.restartCount}
+                      {info.devServer.lastRestartAt
+                        ? ` (${new Date(info.devServer.lastRestartAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})`
+                        : ''}
+                    </span>
+                  )}
+                  <span>Path: /{pagePath || info.defaultEntryPath || 'index.html'}</span>
+                  {consoleCounts.errors > 0 && (
+                    <span className="is-error">Console errors: {consoleCounts.errors}</span>
+                  )}
+                </span>
+              </div>
               <button
                 type="button"
                 className="eren-live-devserver-btn is-stop"
@@ -884,7 +927,7 @@ export function ErenLivePreviewPanel({
                 <span>{devServerBusy ? 'Stopping…' : 'Stop server'}</span>
               </button>
             </>
-          ) : info.terminalMode === 'shell' ? (
+          ) : info?.hasDevScript && info.terminalMode === 'shell' ? (
             <>
               <span className="eren-live-devserver-text">
                 Project defines "{info.devScriptName}" script
@@ -902,7 +945,7 @@ export function ErenLivePreviewPanel({
                 <span>{devServerBusy ? 'Starting…' : 'Start preview'}</span>
               </button>
             </>
-          ) : (
+          ) : info?.hasDevScript ? (
             <span
               className="eren-live-devserver-notice"
               data-testid="eren-preview-devserver-notice"
@@ -910,9 +953,20 @@ export function ErenLivePreviewPanel({
               <AppIcon name="states.warning" size={13} />
               <span>{EREN_DEV_SERVER_DISABLED_MESSAGE}</span>
             </span>
-          )}
-          {devServerError && (
-            <span className="eren-live-devserver-error">{devServerError}</span>
+          ) : null}
+          {(devServerError || info?.devServer?.state === 'crashed' || info?.devServer?.state === 'failed' || info?.devServer?.failureReason) && (
+            <div className="eren-live-devserver-error" data-testid="eren-devserver-crash">
+              <span>
+                State: {info?.devServer?.state ?? 'error'}
+                {typeof info?.devServer?.exitCode === 'number' ? ` · Exit code: ${info.devServer.exitCode}` : ''}
+                {typeof info?.devServer?.restartCount === 'number' && info.devServer.restartCount > 0
+                  ? ` · Restarts: ${info.devServer.restartCount}`
+                  : ''}
+              </span>
+              {(devServerError || info?.devServer?.failureReason) && (
+                <span> — {devServerError || info?.devServer?.failureReason}</span>
+              )}
+            </div>
           )}
         </div>
       )}

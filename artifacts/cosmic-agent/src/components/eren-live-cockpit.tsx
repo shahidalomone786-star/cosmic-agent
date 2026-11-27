@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  ExternalLink,
   Eye,
   EyeOff,
   Gamepad2,
@@ -13,6 +14,7 @@ import {
   MousePointerClick,
   Pause,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -41,6 +43,7 @@ import type {
   CloudBrowserPublicSession,
   CloudBrowserPublicTab,
 } from '@/components/cloud-browser-preview-panel';
+import { AndroidDeviceCockpit } from '@/components/android-device-cockpit';
 
 export interface LiveTimelineEvent {
   id: string;
@@ -113,6 +116,8 @@ interface LinkedAutonomyTask {
   status: string;
   currentStep: string | null;
   executionChannel?: string;
+  stepCount?: number;
+  maxSteps?: number;
 }
 
 interface LiveStateResponse {
@@ -166,13 +171,47 @@ function buildWebSocketUrl(sessionId: string): string {
   return token ? `${base}?sessionToken=${encodeURIComponent(token)}` : base;
 }
 
+interface UnifiedEnvironmentRecord {
+  id: string;
+  label: string;
+  available: boolean;
+  status: string;
+  reason?: string;
+  supportsVisualInteraction?: boolean;
+  requiresUserGesture?: boolean;
+}
+
+interface McpServerSummary {
+  id: string;
+  name: string;
+  status?: string;
+  enabled?: boolean;
+  toolsCount?: number;
+}
+
+export interface ErenLiveCockpitProps {
+  initialSessionId?: string;
+  initialTaskId?: string;
+  embedded?: boolean;
+  erenSessionId?: string;
+  activeEnvironment?: string;
+  verificationStatus?: 'REAL' | 'FIXTURE' | 'NOT_VERIFIED';
+  initialPanel?: 'timeline' | 'controls' | 'metrics' | 'audit' | 'bridge';
+  onSelectSessionId?: (sessionId: string) => void;
+  onDismiss?: () => void;
+}
+
 export function ErenLiveCockpit({
   initialSessionId = '',
   initialTaskId = '',
-}: {
-  initialSessionId?: string;
-  initialTaskId?: string;
-}) {
+  embedded = false,
+  erenSessionId = '',
+  activeEnvironment = '',
+  verificationStatus,
+  initialPanel = 'timeline',
+  onSelectSessionId,
+  onDismiss,
+}: ErenLiveCockpitProps) {
   const [sessions, setSessions] = useState<ExtendedSessionRecord[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState(initialSessionId);
   const [activeSession, setActiveSession] = useState<ExtendedSessionRecord | null>(null);
@@ -184,6 +223,8 @@ export function ErenLiveCockpit({
   const [metrics, setMetrics] = useState<LiveStreamMetrics | null>(null);
   const [canvasInfo, setCanvasInfo] = useState<CanvasCompatibilityInfo | null>(null);
   const [androidBoundary, setAndroidBoundary] = useState<AndroidCapabilityBoundaryAudit | null>(null);
+  const [unifiedEnvironments, setUnifiedEnvironments] = useState<UnifiedEnvironmentRecord[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerSummary[]>([]);
 
   const [connState, setConnState] = useState<ConnectionState>('disconnected');
   const [overlayVisible, setOverlayVisible] = useState(true);
@@ -201,7 +242,10 @@ export function ErenLiveCockpit({
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [statusNotice, setStatusNotice] = useState('');
-  const [mobilePanel, setMobilePanel] = useState<'timeline' | 'controls' | 'metrics' | 'audit'>('timeline');
+  const [mobilePanel, setMobilePanel] = useState<'timeline' | 'controls' | 'metrics' | 'audit' | 'bridge'>(initialPanel);
+  const [surfaceMode, setSurfaceMode] = useState<'cloud_browser' | 'android_device'>(
+    activeEnvironment === 'ANDROID_DEVICE_HOST' ? 'android_device' : 'cloud_browser',
+  );
   const [evidenceLightbox, setEvidenceLightbox] = useState<{
     screenshotId: string;
     src: string;
@@ -217,11 +261,12 @@ export function ErenLiveCockpit({
   const activeSessionStatusRef = useRef<string | undefined>(undefined);
   activeSessionStatusRef.current = activeSession?.status;
 
-  // Heartbeat tick for stale-frame age calculation
+  // Heartbeat tick for stale-frame age calculation (disabled when idle with no live frame)
   useEffect(() => {
+    if (!frame?.capturedAt) return;
     const timer = window.setInterval(() => setNowTickMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [frame?.capturedAt]);
 
   const apiFetchJson = useCallback(async <T,>(url: string, init?: RequestInit): Promise<T> => {
     const res = await fetch(url, withSessionInit(init));
@@ -321,11 +366,53 @@ export function ErenLiveCockpit({
   );
 
   useEffect(() => {
+    if (initialSessionId && initialSessionId !== selectedSessionId) {
+      setSelectedSessionId(initialSessionId);
+    }
+  }, [initialSessionId, selectedSessionId]);
+
+  useEffect(() => {
+    if (
+      activeEnvironment === 'ANDROID_DEVICE_HOST' ||
+      linkedTask?.executionChannel === 'ANDROID_DEVICE_HOST'
+    ) {
+      setSurfaceMode('android_device');
+    }
+  }, [activeEnvironment, linkedTask?.executionChannel]);
+
+  const handleSelectSession = useCallback(
+    (nextId: string) => {
+      setSelectedSessionId(nextId);
+      onSelectSessionId?.(nextId);
+    },
+    [onSelectSessionId],
+  );
+
+  const loadUnifiedEnvironmentSummary = useCallback(async () => {
+    try {
+      const envRes = await apiFetchJson<{
+        unifiedEnvironmentList?: UnifiedEnvironmentRecord[];
+        environmentList?: UnifiedEnvironmentRecord[];
+      }>('/api/mobile-autonomy/environments');
+      setUnifiedEnvironments(envRes.unifiedEnvironmentList ?? envRes.environmentList ?? []);
+    } catch {
+      // ignore optional summary errors
+    }
+    try {
+      const mcpRes = await apiFetchJson<{ servers?: McpServerSummary[] }>('/api/mcp-store/servers');
+      setMcpServers(Array.isArray(mcpRes.servers) ? mcpRes.servers : []);
+    } catch {
+      // ignore optional summary errors
+    }
+  }, [apiFetchJson]);
+
+  useEffect(() => {
     void loadSessionsList();
+    void loadUnifiedEnvironmentSummary();
     apiFetchJson<AndroidCapabilityBoundaryAudit>('/api/eren/browser/capabilities/android-boundary')
       .then(setAndroidBoundary)
       .catch(() => undefined);
-  }, [apiFetchJson, loadSessionsList]);
+  }, [apiFetchJson, loadSessionsList, loadUnifiedEnvironmentSummary]);
 
   const cleanupTransport = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -668,7 +755,7 @@ export function ErenLiveCockpit({
         },
       );
       await loadSessionsList();
-      setSelectedSessionId(created.session.id);
+      handleSelectSession(created.session.id);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to launch Cloud Browser session.');
     } finally {
@@ -716,7 +803,35 @@ export function ErenLiveCockpit({
       | 'reject',
     note?: string,
   ) => {
-    if (!selectedSessionId) return;
+    if (!selectedSessionId) {
+      if (
+        erenSessionId &&
+        (command === 'pause' || command === 'resume' || command === 'stop')
+      ) {
+        setBusy(true);
+        setErrorMsg('');
+        setStatusNotice('');
+        try {
+          const endpoint =
+            command === 'stop'
+              ? `/api/eren/sessions/${encodeURIComponent(erenSessionId)}/cancel`
+              : `/api/eren/sessions/${encodeURIComponent(erenSessionId)}/${command}`;
+          const res = await apiFetchJson<{ status: string }>(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              command === 'pause' ? { reason: note || 'Paused from Live Control.' } : {},
+            ),
+          });
+          setStatusNotice(`Applied "${command}" to Eren run (${res.status}).`);
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : 'Eren control command failed.');
+        } finally {
+          setBusy(false);
+        }
+      }
+      return;
+    }
     setBusy(true);
     setErrorMsg('');
     setStatusNotice('');
@@ -725,6 +840,8 @@ export function ErenLiveCockpit({
         session: ExtendedSessionRecord;
         taskSynced: boolean;
         taskStatus?: string | null;
+        erenSynced?: boolean;
+        erenStatus?: string | null;
       }>(
         `/api/eren/browser/sessions/${encodeURIComponent(selectedSessionId)}/task-control`,
         {
@@ -740,8 +857,15 @@ export function ErenLiveCockpit({
         },
       );
       setActiveSession(res.session);
+      const syncParts: string[] = [];
+      if (res.taskSynced && res.taskStatus) {
+        syncParts.push(`task -> ${res.taskStatus}`);
+      }
+      if (res.erenSynced && res.erenStatus) {
+        syncParts.push(`Eren -> ${res.erenStatus}`);
+      }
       setStatusNotice(
-        `Applied "${command}"${res.taskSynced ? ` (synced linked task -> ${res.taskStatus})` : ''}.`,
+        `Applied "${command}"${syncParts.length ? ` (synced ${syncParts.join(', ')})` : ''}.`,
       );
       void loadLiveState(selectedSessionId);
       void loadSessionsList();
@@ -860,114 +984,286 @@ export function ErenLiveCockpit({
       frameAgeMs > 5_000,
   );
 
+  const latestVerifiedStatus =
+    verificationStatus ??
+    (timeline.length > 0 ? timeline[timeline.length - 1]?.verificationStatus : undefined) ??
+    'NOT_VERIFIED';
+  const resolvedEnvironmentName =
+    activeEnvironment ||
+    linkedTask?.executionChannel ||
+    (selectedSessionId ? 'CLOUD_BROWSER' : 'UNIFIED');
+
   return (
     <div
       data-testid="eren-live-cockpit"
-      className="min-h-dvh w-full overflow-x-hidden bg-[#09090b] text-zinc-100"
+      className={
+        embedded
+          ? 'flex min-h-0 w-full flex-1 flex-col overflow-y-auto overflow-x-hidden bg-[var(--bg)] text-[var(--text)]'
+          : 'min-h-dvh w-full overflow-x-hidden bg-[var(--bg)] text-[var(--text)]'
+      }
     >
-      {/* Compact Sticky Top Bar (< 15% mobile height) */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 px-3 py-2 backdrop-blur md:px-5">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <Link
-              href="/"
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 md:min-h-[34px]"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Workspace</span>
-            </Link>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="truncate text-sm font-semibold tracking-tight text-zinc-100">
-                  Eren Live Visual Cockpit
-                </span>
-                <span
-                  data-testid="connection-status-badge"
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] ${
-                    connState === 'connected_ws'
-                      ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
-                      : connState === 'connected_sse'
-                        ? 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30'
-                        : connState === 'paused_hidden'
-                          ? 'bg-zinc-800 text-zinc-300'
-                          : 'bg-rose-500/15 text-rose-300 ring-1 ring-rose-500/30'
-                  }`}
-                >
-                  {connState === 'connected_ws' ? (
-                    <>
-                      <Wifi className="h-3 w-3" /> WS Adaptive JPEG
-                    </>
-                  ) : connState === 'connected_sse' ? (
-                    <>
-                      <Activity className="h-3 w-3" /> SSE Fallback
-                    </>
-                  ) : connState === 'reconnecting' ? (
-                    <>
-                      <RefreshCw className="h-3 w-3 animate-spin" /> Reconnecting
-                    </>
-                  ) : connState === 'paused_hidden' ? (
-                    <>
-                      <EyeOff className="h-3 w-3" /> Hidden Paused
-                    </>
-                  ) : (
-                    <>
-                      <WifiOff className="h-3 w-3" /> Offline
-                    </>
-                  )}
-                </span>
-              </div>
-              <p className="hidden truncate font-mono text-[10px] text-zinc-400 sm:block">
-                Cloud Browser Execution · Real-time Adaptive Frame &amp; Action Stream
-              </p>
+      {/* Top Bar: Embedded Dock Strip or Standalone Page Header */}
+      {embedded ? (
+        <div
+          data-testid="embedded-live-cockpit-bar"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface)] px-3 py-2"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-[var(--text)] whitespace-nowrap">
+                Eren Live Control
+              </span>
+              <span aria-hidden="true" className="text-[var(--faint)]">·</span>
+              <span
+                data-testid="cockpit-active-environment"
+                className="font-mono text-[11px] text-[var(--muted)] whitespace-nowrap"
+              >
+                {resolvedEnvironmentName}
+              </span>
+              <span aria-hidden="true" className="text-[var(--faint)]">·</span>
+              <span
+                data-testid="cockpit-verification-status"
+                className="font-mono text-[11px] font-medium text-[var(--text)] whitespace-nowrap"
+              >
+                {latestVerifiedStatus}
+              </span>
+              <span aria-hidden="true" className="text-[var(--faint)]">·</span>
+              <span
+                data-testid="connection-status-badge"
+                className={`inline-flex items-center gap-1 font-mono text-[11px] whitespace-nowrap ${
+                  connState === 'connected_ws'
+                    ? 'text-[var(--green)]'
+                    : connState === 'connected_sse'
+                      ? 'text-[var(--warning)]'
+                      : connState === 'paused_hidden'
+                        ? 'text-[var(--muted)]'
+                        : 'text-[var(--danger)]'
+                }`}
+              >
+                {connState === 'connected_ws' ? (
+                  <>
+                    <Wifi className="h-3 w-3" /> Live WS
+                  </>
+                ) : connState === 'connected_sse' ? (
+                  <>
+                    <Activity className="h-3 w-3" /> SSE Fallback
+                  </>
+                ) : connState === 'reconnecting' ? (
+                  <>
+                    <RefreshCw className="h-3 w-3 animate-spin" /> Reconnecting
+                  </>
+                ) : connState === 'paused_hidden' ? (
+                  <>
+                    <EyeOff className="h-3 w-3" /> Hidden Paused
+                  </>
+                ) : (
+                  <>
+                    <WifiOff className="h-3 w-3" /> Offline
+                  </>
+                )}
+              </span>
             </div>
+            {erenSessionId && (
+              <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--muted)]">
+                Eren Run: {erenSessionId}
+              </div>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <select
               aria-label="Select Cloud Browser session"
               data-testid="select-live-session"
               value={selectedSessionId}
-              onChange={(e) => setSelectedSessionId(e.target.value)}
-              className="min-h-[44px] max-w-[230px] rounded-md border border-zinc-800 bg-zinc-900 px-2.5 font-mono text-xs text-zinc-200 md:min-h-[34px]"
+              onChange={(e) => handleSelectSession(e.target.value)}
+              className="min-h-[34px] max-w-[180px] rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-2 font-mono text-[11px] text-[var(--text)]"
             >
               <option value="">Select session…</option>
               {sessions.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.id} ({s.status}) · {s.viewport.width}x{s.viewport.height}
+                  {s.id} ({s.status})
                 </option>
               ))}
             </select>
-
             <Link
-              href="/mobile-autonomy"
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-3 text-xs text-zinc-200 hover:bg-zinc-800 md:min-h-[34px]"
+              href={selectedSessionId ? `/eren/live?sessionId=${encodeURIComponent(selectedSessionId)}` : '/eren/live'}
+              className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-2.5 text-[11px] font-medium text-[var(--text)] hover:bg-[var(--surface-3)] whitespace-nowrap shrink-0"
+              title="Open full-screen Live Control"
             >
-              <Smartphone className="h-3.5 w-3.5" />
-              <span>PWA Hub</span>
+              <ExternalLink className="h-3 w-3" />
+              <span>Expand</span>
             </Link>
+            {onDismiss && (
+              <button
+                type="button"
+                onClick={onDismiss}
+                aria-label="Close live control panel"
+                className="inline-flex min-h-[34px] min-w-[34px] items-center justify-center rounded-md border border-[var(--line)] bg-[var(--surface-2)] text-[var(--muted)] hover:bg-[var(--surface-3)] hover:text-[var(--text)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
-      </header>
+      ) : (
+        <header className="sticky top-0 z-30 border-b border-[var(--line)] bg-[var(--surface)]/95 px-3 py-2 backdrop-blur md:px-5">
+          <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Link
+                href="/"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-3)] whitespace-nowrap shrink-0 md:min-h-[34px]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Workspace</span>
+              </Link>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="truncate text-sm font-semibold tracking-tight text-[var(--text)]">
+                    Eren Live Visual Control
+                  </span>
+                  <span aria-hidden="true" className="text-[var(--faint)]">·</span>
+                  <span
+                    data-testid="cockpit-active-environment"
+                    className="font-mono text-[11px] text-[var(--muted)] whitespace-nowrap"
+                  >
+                    {resolvedEnvironmentName}
+                  </span>
+                  <span aria-hidden="true" className="text-[var(--faint)]">·</span>
+                  <span
+                    data-testid="connection-status-badge"
+                    className={`inline-flex items-center gap-1 font-mono text-[11px] whitespace-nowrap ${
+                      connState === 'connected_ws'
+                        ? 'text-[var(--green)]'
+                        : connState === 'connected_sse'
+                          ? 'text-[var(--warning)]'
+                          : connState === 'paused_hidden'
+                            ? 'text-[var(--muted)]'
+                            : 'text-[var(--danger)]'
+                    }`}
+                  >
+                    {connState === 'connected_ws' ? (
+                      <>
+                        <Wifi className="h-3 w-3" /> WS Adaptive JPEG
+                      </>
+                    ) : connState === 'connected_sse' ? (
+                      <>
+                        <Activity className="h-3 w-3" /> SSE Fallback
+                      </>
+                    ) : connState === 'reconnecting' ? (
+                      <>
+                        <RefreshCw className="h-3 w-3 animate-spin" /> Reconnecting
+                      </>
+                    ) : connState === 'paused_hidden' ? (
+                      <>
+                        <EyeOff className="h-3 w-3" /> Hidden Paused
+                      </>
+                    ) : (
+                      <>
+                        <WifiOff className="h-3 w-3" /> Offline
+                      </>
+                    )}
+                  </span>
+                </div>
+                <p className="hidden truncate font-mono text-[10px] text-[var(--muted)] sm:block">
+                  Unified Eren Execution · Visual Browser, Android Device Host (ARTEMIS), Android PWA Bridge, MCP &amp; Human Handoff
+                </p>
+              </div>
+            </div>
 
-      <main className="mx-auto max-w-[1600px] space-y-3 p-3 md:p-4">
-        {/* Quick Session Launcher */}
-        <form
-          onSubmit={handleOpenNewSession}
-          className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950 p-2.5"
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Select Cloud Browser session"
+                data-testid="select-live-session"
+                value={selectedSessionId}
+                onChange={(e) => handleSelectSession(e.target.value)}
+                className="min-h-[44px] max-w-[230px] rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text)] md:min-h-[34px]"
+              >
+                <option value="">Select session…</option>
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.id} ({s.status}) · {s.viewport.width}x{s.viewport.height}
+                  </option>
+                ))}
+              </select>
+
+              <Link
+                href="/mobile-autonomy"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-3 text-xs text-[var(--text)] hover:bg-[var(--surface-3)] whitespace-nowrap shrink-0 md:min-h-[34px]"
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                <span>PWA Hub</span>
+              </Link>
+            </div>
+          </div>
+        </header>
+      )}
+
+      <main className={embedded ? 'w-full space-y-2.5 p-2.5' : 'mx-auto max-w-[1600px] space-y-3 p-3 md:p-4'}>
+        {/* Execution Surface Switcher (Unified Cockpit: Cloud Browser + Android Device Host) */}
+        <div
+          role="tablist"
+          aria-label="Execution surface"
+          className="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface)] p-1 text-xs"
         >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={surfaceMode === 'cloud_browser'}
+            data-testid="cockpit-surface-cloud-browser"
+            onClick={() => setSurfaceMode('cloud_browser')}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded px-3 font-medium whitespace-nowrap ${
+              surfaceMode === 'cloud_browser'
+                ? 'bg-[var(--surface-3)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            <Monitor className="h-3.5 w-3.5" />
+            Cloud Browser
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={surfaceMode === 'android_device'}
+            data-testid="cockpit-surface-android-device"
+            onClick={() => setSurfaceMode('android_device')}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded px-3 font-medium whitespace-nowrap ${
+              surfaceMode === 'android_device'
+                ? 'bg-[var(--surface-3)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            <Smartphone className="h-3.5 w-3.5" />
+            Android Device Host
+          </button>
+        </div>
+
+        {surfaceMode === 'android_device' ? (
+          <AndroidDeviceCockpit
+            erenSessionId={erenSessionId}
+            activeEnvironment={activeEnvironment || linkedTask?.executionChannel || 'ANDROID_DEVICE_HOST'}
+            verificationStatus={verificationStatus}
+            embedded={embedded}
+          />
+        ) : (
+          <>
+            {/* Quick Session Launcher */}
+            <form
+              onSubmit={handleOpenNewSession}
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5"
+            >
           <input
             type="url"
             value={launchUrl}
             onChange={(e) => setLaunchUrl(e.target.value)}
             placeholder="https://example.com"
             aria-label="Launch URL"
-            className="min-h-[44px] min-w-0 w-full flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-3 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 sm:w-auto sm:min-w-[200px] md:min-h-[36px]"
+            className="min-h-[44px] min-w-0 w-full flex-1 rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-3 font-mono text-xs text-[var(--text)] placeholder:text-[var(--muted)] sm:w-auto sm:min-w-[180px] md:min-h-[36px]"
           />
           <select
             aria-label="Viewport preset"
             value={launchViewportId}
             onChange={(e) => setLaunchViewportId(e.target.value)}
-            className="min-h-[44px] rounded-md border border-zinc-800 bg-zinc-900 px-2.5 font-mono text-xs text-zinc-200 md:min-h-[36px]"
+            className="min-h-[44px] rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text)] md:min-h-[36px]"
           >
             {VIEWPORT_PRESETS.map((p) => (
               <option key={p.id} value={p.id}>
@@ -979,7 +1275,7 @@ export function ErenLiveCockpit({
             type="submit"
             disabled={busy}
             data-testid="launch-live-session-btn"
-            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md bg-zinc-100 px-3.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-50 md:min-h-[36px]"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--text)] px-3.5 text-xs font-semibold text-[var(--bg)] hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 md:min-h-[36px]"
           >
             <Plus className="h-3.5 w-3.5" />
             Launch Session
@@ -989,13 +1285,13 @@ export function ErenLiveCockpit({
         {errorMsg && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--danger)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--danger)]"
           >
             <span>{errorMsg}</span>
             <button
               type="button"
               onClick={() => setErrorMsg('')}
-              className="rounded p-1 hover:bg-rose-900/50"
+              className="rounded p-1 hover:bg-[var(--surface-3)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1003,12 +1299,12 @@ export function ErenLiveCockpit({
         )}
 
         {statusNotice && (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200">
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--green)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--green)]">
             <span>{statusNotice}</span>
             <button
               type="button"
               onClick={() => setStatusNotice('')}
-              className="rounded p-1 hover:bg-emerald-900/40"
+              className="rounded p-1 hover:bg-[var(--surface-3)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1019,18 +1315,18 @@ export function ErenLiveCockpit({
         {activeSession?.pendingApproval && (
           <section
             data-testid="live-approval-banner"
-            className="rounded-lg border border-amber-500/50 bg-amber-950/30 p-3 text-xs"
+            className="rounded-lg border border-[var(--warning)] bg-[var(--surface)] p-3 text-xs"
           >
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <div className="font-semibold text-amber-200">
+                <div className="font-semibold text-[var(--warning)]">
                   Approval Required: {activeSession.pendingApproval.category}
                 </div>
-                <p className="mt-1 text-zinc-200">
+                <p className="mt-1 text-[var(--text)]">
                   {activeSession.pendingApproval.reason ||
                     activeSession.pendingApproval.summary}
                 </p>
-                <p className="mt-1 font-mono text-[11px] text-amber-300/90">
+                <p className="mt-1 font-mono text-[11px] text-[var(--muted)]">
                   Target: {activeSession.pendingApproval.targetDescription} · URL:{' '}
                   {activeSession.pendingApproval.url}
                 </p>
@@ -1041,7 +1337,7 @@ export function ErenLiveCockpit({
                   disabled={busy}
                   data-testid="approve-action-btn"
                   onClick={() => void handleSharedControl('approve')}
-                  className="min-h-[44px] rounded-md bg-emerald-500 px-3.5 font-semibold text-zinc-950 hover:bg-emerald-400 md:min-h-[34px]"
+                  className="min-h-[44px] rounded-md bg-emerald-600 px-3.5 font-semibold text-white hover:bg-emerald-500 whitespace-nowrap shrink-0 md:min-h-[34px]"
                 >
                   Approve
                 </button>
@@ -1050,7 +1346,7 @@ export function ErenLiveCockpit({
                   disabled={busy}
                   data-testid="reject-action-btn"
                   onClick={() => void handleSharedControl('reject', 'Rejected from Live Cockpit')}
-                  className="min-h-[44px] rounded-md border border-rose-500/50 bg-rose-950/60 px-3.5 font-semibold text-rose-200 hover:bg-rose-900/60 md:min-h-[34px]"
+                  className="min-h-[44px] rounded-md border border-[var(--danger)] bg-[var(--surface-2)] px-3.5 font-semibold text-[var(--danger)] hover:bg-[var(--surface-3)] whitespace-nowrap shrink-0 md:min-h-[34px]"
                 >
                   Reject
                 </button>
@@ -1062,12 +1358,12 @@ export function ErenLiveCockpit({
         {activeSession?.pendingHandoff && (
           <section
             data-testid="live-handoff-banner"
-            className="rounded-lg border border-sky-500/45 bg-sky-950/30 p-3 text-xs"
+            className="rounded-lg border border-sky-500/45 bg-[var(--surface)] p-3 text-xs"
           >
-            <div className="font-semibold text-sky-200">
+            <div className="font-semibold text-[var(--text)]">
               Human Handoff Requested ({activeSession.pendingHandoff.reason})
             </div>
-            <p className="mt-1 text-zinc-200">
+            <p className="mt-1 text-[var(--muted)]">
               {activeSession.pendingHandoff.message ||
                 activeSession.pendingHandoff.instruction}
             </p>
@@ -1077,7 +1373,7 @@ export function ErenLiveCockpit({
                 value={handoffNote}
                 onChange={(e) => setHandoffNote(e.target.value)}
                 placeholder="Note or selected candidate…"
-                className="min-h-[44px] min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-3 text-xs text-zinc-100 sm:min-w-[200px] md:min-h-[34px]"
+                className="min-h-[44px] min-w-0 flex-1 rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-3 text-xs text-[var(--text)] sm:min-w-[200px] md:min-h-[34px]"
               />
               <button
                 type="button"
@@ -1088,7 +1384,7 @@ export function ErenLiveCockpit({
                     handoffNote || 'Resolved manually in Live Cockpit.',
                   )
                 }
-                className="min-h-[44px] rounded-md bg-sky-400 px-3.5 font-semibold text-zinc-950 hover:bg-sky-300 md:min-h-[34px]"
+                className="min-h-[44px] rounded-md bg-sky-600 px-3.5 font-semibold text-white hover:bg-sky-500 whitespace-nowrap shrink-0 md:min-h-[34px]"
               >
                 Resume From Handoff
               </button>
@@ -1097,11 +1393,17 @@ export function ErenLiveCockpit({
         )}
 
         {/* Main Split Cockpit Layout */}
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1.65fr)_minmax(340px,1fr)]">
+        <div
+          className={
+            embedded
+              ? 'grid grid-cols-1 gap-3'
+              : 'grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1.65fr)_minmax(340px,1fr)]'
+          }
+        >
           {/* LEFT COLUMN: Browser Chrome + Live Screen Viewer + Direct Input */}
           <div className="min-w-0 space-y-2.5">
             {/* Multi-Tab Bar + Address Controls */}
-            <div className="min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 p-2">
+            <div className="min-w-0 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2">
               <div className="mb-2 flex items-center gap-1 overflow-x-auto pb-1">
                 {tabs.map((tab) => (
                   <div
@@ -1109,8 +1411,8 @@ export function ErenLiveCockpit({
                     data-testid={`browser-tab-${tab.id}`}
                     className={`flex min-h-[36px] shrink-0 items-center gap-1.5 rounded border px-2.5 text-xs ${
                       tab.active
-                        ? 'border-zinc-600 bg-zinc-800 text-zinc-100'
-                        : 'border-zinc-800/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                        ? 'border-[var(--accent)] bg-[var(--surface-3)] text-[var(--text)] font-medium'
+                        : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)]'
                     }`}
                   >
                     <button
@@ -1130,7 +1432,7 @@ export function ErenLiveCockpit({
                         onClick={() =>
                           void runBrowserAction({ action: 'tab_close', tabId: tab.id })
                         }
-                        className="rounded p-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-zinc-200"
+                        className="rounded p-0.5 text-[var(--muted)] hover:bg-[var(--surface-3)] hover:text-[var(--text)]"
                       >
                         <X className="h-3 w-3" />
                       </button>
@@ -1142,7 +1444,7 @@ export function ErenLiveCockpit({
                   disabled={!selectedSessionId || busy}
                   data-testid="open-tab-btn"
                   onClick={() => void runBrowserAction({ action: 'tab_open', url: 'about:blank' })}
-                  className="inline-flex min-h-[36px] items-center gap-1 rounded border border-dashed border-zinc-800 px-2.5 text-xs text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded border border-dashed border-[var(--line)] px-2.5 text-xs text-[var(--muted)] hover:text-[var(--text)] whitespace-nowrap shrink-0"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Tab
@@ -1156,7 +1458,7 @@ export function ErenLiveCockpit({
                   aria-label="Back"
                   data-testid="nav-back-btn"
                   onClick={() => void runBrowserAction({ action: 'go_back' })}
-                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 md:min-h-[34px] md:min-w-[34px]"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-[var(--line)] bg-[var(--surface-2)] text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-40 md:min-h-[34px] md:min-w-[34px]"
                 >
                   <ArrowLeft className="h-4 w-4" />
                 </button>
@@ -1166,7 +1468,7 @@ export function ErenLiveCockpit({
                   aria-label="Forward"
                   data-testid="nav-forward-btn"
                   onClick={() => void runBrowserAction({ action: 'go_forward' })}
-                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 md:min-h-[34px] md:min-w-[34px]"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-[var(--line)] bg-[var(--surface-2)] text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-40 md:min-h-[34px] md:min-w-[34px]"
                 >
                   <ArrowRight className="h-4 w-4" />
                 </button>
@@ -1176,7 +1478,7 @@ export function ErenLiveCockpit({
                   aria-label="Refresh"
                   data-testid="nav-refresh-btn"
                   onClick={() => void runBrowserAction({ action: 'refresh' })}
-                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 md:min-h-[34px] md:min-w-[34px]"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-[var(--line)] bg-[var(--surface-2)] text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-40 md:min-h-[34px] md:min-w-[34px]"
                 >
                   <RefreshCw className="h-4 w-4" />
                 </button>
@@ -1199,12 +1501,12 @@ export function ErenLiveCockpit({
                     placeholder="Current URL…"
                     aria-label="Browser URL"
                     data-testid="cockpit-url-input"
-                    className="min-h-[44px] w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 font-mono text-xs text-zinc-200 md:min-h-[34px]"
+                    className="min-h-[44px] w-full rounded border border-[var(--line)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text)] md:min-h-[34px]"
                   />
                   <button
                     type="submit"
                     disabled={!selectedSessionId || busy}
-                    className="min-h-[44px] rounded border border-zinc-700 bg-zinc-800 px-3 text-xs font-medium text-zinc-100 hover:bg-zinc-700 md:min-h-[34px]"
+                    className="min-h-[44px] rounded border border-[var(--line)] bg-[var(--surface-3)] px-3 text-xs font-medium text-[var(--text)] hover:opacity-90 whitespace-nowrap shrink-0 md:min-h-[34px]"
                   >
                     Go
                   </button>
@@ -1213,15 +1515,15 @@ export function ErenLiveCockpit({
             </div>
 
             {/* Live Viewport Container */}
-            <div className="min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 p-2">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-zinc-400">
-                <div className="flex items-center gap-2">
+            <div className="min-w-0 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[var(--muted)]">
+                <div className="flex flex-wrap items-center gap-2">
                   {viewport.width >= 1000 ? (
-                    <Monitor className="h-3.5 w-3.5 text-zinc-400" />
+                    <Monitor className="h-3.5 w-3.5 text-[var(--muted)]" />
                   ) : viewport.width >= 600 ? (
-                    <Tablet className="h-3.5 w-3.5 text-zinc-400" />
+                    <Tablet className="h-3.5 w-3.5 text-[var(--muted)]" />
                   ) : (
-                    <Smartphone className="h-3.5 w-3.5 text-zinc-400" />
+                    <Smartphone className="h-3.5 w-3.5 text-[var(--muted)]" />
                   )}
                   <span className="tabular-nums">
                     {viewport.width}x{viewport.height}
@@ -1236,16 +1538,45 @@ export function ErenLiveCockpit({
                       · Seq #{frame.frameSeq} · Q{frame.jpegQuality ?? metrics?.jpegQuality ?? '—'}
                     </span>
                   )}
+                  {overlay && (overlay.lastClick || overlay.drag || overlay.keyboard || overlay.scroll || overlay.navigation || overlay.activeInputElement || overlay.cursor) && (
+                    <span
+                      data-testid="cockpit-active-action"
+                      className="max-w-[260px] truncate text-[var(--text)]"
+                    >
+                      ·{' '}
+                      {overlay.lastClick
+                        ? `${overlay.lastClick.clickCount > 1 ? 'double_click' : overlay.lastClick.button === 'right' ? 'right_click' : 'click'}: ${overlay.lastClick.label || 'viewport'} (${Math.round(overlay.lastClick.x)},${Math.round(overlay.lastClick.y)})`
+                        : overlay.drag
+                          ? `drag: ${overlay.drag.label || 'viewport'} (${Math.round(overlay.drag.fromX)},${Math.round(overlay.drag.fromY)}->${Math.round(overlay.drag.toX)},${Math.round(overlay.drag.toY)})`
+                          : overlay.keyboard
+                            ? `${overlay.keyboard.kind}: ${overlay.keyboard.isSensitive ? '[masked]' : overlay.keyboard.label}`
+                            : overlay.scroll
+                              ? `scroll: ${overlay.scroll.direction} (${Math.round(overlay.scroll.scrollX)},${Math.round(overlay.scroll.scrollY)})`
+                              : overlay.navigation
+                                ? `${overlay.navigation.transitionType}: ${overlay.navigation.title || overlay.navigation.url}`
+                                : overlay.activeInputElement
+                                  ? `focus: ${overlay.activeInputElement.accessibleName || overlay.activeInputElement.tag}`
+                                  : `cursor (${Math.round(overlay.cursor!.x)},${Math.round(overlay.cursor!.y)})`}
+                    </span>
+                  )}
+                  {linkedTask && (typeof linkedTask.stepCount === 'number' || linkedTask.currentStep) && (
+                    <span data-testid="cockpit-task-progress" className="tabular-nums text-[var(--text)]">
+                      ·{' '}
+                      {typeof linkedTask.stepCount === 'number'
+                        ? `Step ${linkedTask.stepCount}${typeof linkedTask.maxSteps === 'number' ? `/${linkedTask.maxSteps}` : ''}`
+                        : linkedTask.currentStep}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setOverlayVisible((v) => !v)}
-                    className={`rounded border px-2 py-1 text-[10px] ${
+                    className={`rounded border px-2 py-1 text-[10px] whitespace-nowrap shrink-0 ${
                       overlayVisible
-                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                        : 'border-zinc-800 text-zinc-400'
+                        ? 'border-[var(--green)] bg-[var(--surface-2)] text-[var(--green)] font-medium'
+                        : 'border-[var(--line)] text-[var(--muted)]'
                     }`}
                   >
                     {overlayVisible ? 'Overlay ON' : 'Overlay OFF'}
@@ -1253,10 +1584,10 @@ export function ErenLiveCockpit({
                   <button
                     type="button"
                     onClick={() => setInteractiveMode((v) => !v)}
-                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] ${
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] whitespace-nowrap shrink-0 ${
                       interactiveMode
-                        ? 'border-sky-500/40 bg-sky-500/10 text-sky-300'
-                        : 'border-zinc-800 text-zinc-400'
+                        ? 'border-[var(--accent)] bg-[var(--surface-3)] text-[var(--text)] font-medium'
+                        : 'border-[var(--line)] text-[var(--muted)]'
                     }`}
                   >
                     <MousePointerClick className="h-3 w-3" />
@@ -1269,7 +1600,7 @@ export function ErenLiveCockpit({
               {!liveObservationEnabled && (
                 <div
                   data-testid="live-observation-disabled-banner"
-                  className="mb-2 rounded border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200"
+                  className="mb-2 rounded border border-[var(--warning)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--warning)]"
                 >
                   Live observation is disabled by user privacy setting. No live screenshots are being captured or transmitted.
                 </div>
@@ -1278,14 +1609,14 @@ export function ErenLiveCockpit({
               {isFrameStale && (
                 <div
                   data-testid="stale-frame-warning"
-                  className="mb-2 rounded border border-rose-500/40 bg-rose-950/35 px-3 py-2 text-xs text-rose-200"
+                  className="mb-2 rounded border border-[var(--danger)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--danger)]"
                 >
                   Frame is stale ({Math.round((frameAgeMs ?? 0) / 1000)}s old) while reconnecting. Do not treat cached frames as live state.
                 </div>
               )}
 
               {/* Aspect-ratio-preserving Screen Frame + Visual Overlay */}
-              <div className="relative mx-auto flex max-h-[68vh] w-full items-center justify-center overflow-hidden rounded border border-zinc-800 bg-black">
+              <div className="relative mx-auto flex max-h-[68vh] w-full items-center justify-center overflow-hidden rounded border border-[var(--line)] bg-zinc-950">
                 <div
                   data-testid="live-viewport-stage"
                   className="relative w-full overflow-hidden"
@@ -1415,12 +1746,12 @@ export function ErenLiveCockpit({
                     value={typeInputText}
                     onChange={(e) => setTypeInputText(e.target.value)}
                     placeholder="Type text into active Cloud Browser focus…"
-                    className="min-h-[44px] w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-100 md:min-h-[34px]"
+                    className="min-h-[44px] w-full rounded border border-[var(--line)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text)] md:min-h-[34px]"
                   />
                   <button
                     type="submit"
                     disabled={!selectedSessionId || busy}
-                    className="min-h-[44px] rounded border border-zinc-700 bg-zinc-800 px-3 text-xs text-zinc-100 hover:bg-zinc-700 md:min-h-[34px]"
+                    className="min-h-[44px] rounded border border-[var(--line)] bg-[var(--surface-3)] px-3 text-xs text-[var(--text)] hover:opacity-90 whitespace-nowrap shrink-0 md:min-h-[34px]"
                   >
                     Type
                   </button>
@@ -1429,7 +1760,7 @@ export function ErenLiveCockpit({
                   type="button"
                   disabled={!selectedSessionId || busy}
                   onClick={() => void runBrowserAction({ action: 'press', key: 'Enter' })}
-                  className="min-h-[44px] rounded border border-zinc-800 bg-zinc-900 px-2.5 font-mono text-xs text-zinc-200 hover:bg-zinc-800 md:min-h-[34px]"
+                  className="min-h-[44px] rounded border border-[var(--line)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text)] hover:bg-[var(--surface-3)] whitespace-nowrap shrink-0 md:min-h-[34px]"
                 >
                   Enter
                 </button>
@@ -1443,7 +1774,7 @@ export function ErenLiveCockpit({
                       scrollPixels: 420,
                     })
                   }
-                  className="min-h-[44px] rounded border border-zinc-800 bg-zinc-900 px-2.5 font-mono text-xs text-zinc-200 hover:bg-zinc-800 md:min-h-[34px]"
+                  className="min-h-[44px] rounded border border-[var(--line)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text)] hover:bg-[var(--surface-3)] whitespace-nowrap shrink-0 md:min-h-[34px]"
                 >
                   Scroll ↓
                 </button>
@@ -1457,7 +1788,7 @@ export function ErenLiveCockpit({
                       scrollPixels: 420,
                     })
                   }
-                  className="min-h-[44px] rounded border border-zinc-800 bg-zinc-900 px-2.5 font-mono text-xs text-zinc-200 hover:bg-zinc-800 md:min-h-[34px]"
+                  className="min-h-[44px] rounded border border-[var(--line)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text)] hover:bg-[var(--surface-3)] whitespace-nowrap shrink-0 md:min-h-[34px]"
                 >
                   Scroll ↑
                 </button>
@@ -1468,17 +1799,17 @@ export function ErenLiveCockpit({
             {canvasInfo?.hasCanvas && (
               <section
                 data-testid="canvas-compatibility-banner"
-                className="rounded-lg border border-indigo-500/35 bg-indigo-950/20 p-3 text-xs"
+                className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 text-xs"
               >
-                <div className="flex items-center gap-2 font-semibold text-indigo-200">
-                  <Gamepad2 className="h-4 w-4" />
-                  Canvas / Interactive Surface Detected ({canvasInfo.canvasCount}) · Mode: Visual Coordinate Grounding
+                <div className="flex items-center gap-2 font-semibold text-[var(--text)]">
+                  <Gamepad2 className="h-4 w-4 text-[var(--muted)]" />
+                  Canvas / Interactive Surface Detected ({canvasInfo.canvasCount}) · Visual Coordinate Grounding
                 </div>
-                <p className="mt-1 text-zinc-300">
+                <p className="mt-1 text-[var(--muted)]">
                   Supported: {canvasInfo.supportedInteractions.join(' · ')}
                 </p>
                 {canvasInfo.limitations.length > 0 && (
-                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-zinc-400">
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--muted)]">
                     {canvasInfo.limitations.map((lim) => (
                       <li key={lim}>{lim}</li>
                     ))}
@@ -1488,32 +1819,32 @@ export function ErenLiveCockpit({
             )}
           </div>
 
-          {/* RIGHT COLUMN: Shared Controls + Timeline + Privacy + Telemetry + Audit */}
+          {/* RIGHT COLUMN: Shared Controls + Timeline + Privacy + Telemetry + Audit + Bridge/MCP */}
           <div className="min-w-0 space-y-3">
             {/* Shared Controls Card */}
-            <section className="min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
-              <div className="mb-2 flex items-center justify-between">
+            <section className="min-w-0 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
                 <div>
-                  <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  <span className="font-mono text-[10px] tracking-wider text-[var(--muted)]">
                     Execution &amp; Task Controls
                   </span>
-                  <div className="text-xs font-semibold text-zinc-100">
+                  <div className="text-xs font-semibold text-[var(--text)]">
                     Session: {activeSession?.status ?? 'none'}
                     {linkedTask ? ` · Task: ${linkedTask.status}` : ''}
                   </div>
                 </div>
                 {linkedTask && (
-                  <span className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                  <span className="font-mono text-[11px] text-[var(--muted)] whitespace-nowrap">
                     {linkedTask.executionChannel || 'CLOUD_BROWSER'}
                   </span>
                 )}
               </div>
 
               {linkedTask && (
-                <div className="mb-2.5 rounded border border-zinc-800/80 bg-zinc-900/50 p-2 text-xs">
-                  <div className="font-medium text-zinc-200">{linkedTask.title}</div>
+                <div className="mb-2.5 rounded border border-[var(--line)] bg-[var(--surface-2)] p-2 text-xs">
+                  <div className="font-medium text-[var(--text)]">{linkedTask.title}</div>
                   {linkedTask.currentStep && (
-                    <div className="mt-0.5 text-[11px] text-zinc-400">
+                    <div className="mt-0.5 text-[11px] text-[var(--muted)]">
                       Current step: {linkedTask.currentStep}
                     </div>
                   )}
@@ -1523,19 +1854,19 @@ export function ErenLiveCockpit({
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-2">
                 <button
                   type="button"
-                  disabled={!selectedSessionId || busy || activeSession?.status === 'paused' || activeSession?.status === 'closed'}
+                  disabled={(!selectedSessionId && !erenSessionId) || busy || activeSession?.status === 'paused' || activeSession?.status === 'closed'}
                   data-testid="control-pause-btn"
                   onClick={() => void handleSharedControl('pause')}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-40 md:min-h-[36px]"
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-[var(--line)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-40 whitespace-nowrap md:min-h-[36px]"
                 >
                   <Pause className="h-3.5 w-3.5" /> Pause
                 </button>
                 <button
                   type="button"
-                  disabled={!selectedSessionId || busy || activeSession?.status === 'closed'}
+                  disabled={(!selectedSessionId && !erenSessionId) || busy || activeSession?.status === 'closed'}
                   data-testid="control-resume-btn"
                   onClick={() => void handleSharedControl('resume')}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-40 md:min-h-[36px]"
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-[var(--line)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-40 whitespace-nowrap md:min-h-[36px]"
                 >
                   <Play className="h-3.5 w-3.5" /> Resume
                 </button>
@@ -1549,16 +1880,16 @@ export function ErenLiveCockpit({
                       'User requested manual inspection/handoff from Live Cockpit.',
                     )
                   }
-                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-sky-500/40 bg-sky-950/30 px-3 text-xs font-medium text-sky-200 hover:bg-sky-900/40 disabled:opacity-40 md:min-h-[36px]"
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-[var(--line)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-40 whitespace-nowrap md:min-h-[36px]"
                 >
                   <Hand className="h-3.5 w-3.5" /> Handoff
                 </button>
                 <button
                   type="button"
-                  disabled={!selectedSessionId || busy || activeSession?.status === 'closed'}
+                  disabled={(!selectedSessionId && !erenSessionId) || busy || activeSession?.status === 'closed'}
                   data-testid="control-stop-btn"
                   onClick={() => void handleSharedControl('stop')}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-rose-500/40 bg-rose-950/30 px-3 text-xs font-medium text-rose-200 hover:bg-rose-900/40 disabled:opacity-40 md:min-h-[36px]"
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded border border-[var(--danger)] bg-[var(--surface-2)] px-3 text-xs font-medium text-[var(--danger)] hover:bg-[var(--surface-3)] disabled:opacity-40 whitespace-nowrap md:min-h-[36px]"
                 >
                   <Square className="h-3.5 w-3.5" /> Stop
                 </button>
@@ -1566,13 +1897,14 @@ export function ErenLiveCockpit({
             </section>
 
             {/* Mobile/Desktop Panel Switcher */}
-            <div className="grid grid-cols-4 gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1 text-xs">
+            <div className="grid grid-cols-5 gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-1 text-xs">
               {(
                 [
                   { id: 'timeline', label: `Timeline (${timeline.length})` },
                   { id: 'controls', label: 'Privacy' },
                   { id: 'metrics', label: 'Metrics' },
                   { id: 'audit', label: 'Android' },
+                  { id: 'bridge', label: 'Bridge/MCP' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1580,10 +1912,10 @@ export function ErenLiveCockpit({
                   type="button"
                   data-testid={`cockpit-tab-${tab.id}`}
                   onClick={() => setMobilePanel(tab.id)}
-                  className={`min-h-[40px] rounded px-2 font-medium md:min-h-[32px] ${
+                  className={`min-h-[40px] truncate rounded px-1.5 font-medium md:min-h-[32px] ${
                     mobilePanel === tab.id
-                      ? 'bg-zinc-800 text-zinc-100'
-                      : 'text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-[var(--surface-3)] text-[var(--text)]'
+                      : 'text-[var(--muted)] hover:text-[var(--text)]'
                   }`}
                 >
                   {tab.label}
@@ -1595,10 +1927,10 @@ export function ErenLiveCockpit({
             {mobilePanel === 'timeline' && (
               <section
                 data-testid="action-timeline-panel"
-                className="max-h-[460px] overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5"
+                className="max-h-[460px] overflow-y-auto rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5"
               >
                 {timeline.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-zinc-500">
+                  <p className="py-6 text-center text-xs text-[var(--muted)]">
                     No recorded Cloud Browser actions yet. Every observed step appears here chronologically.
                   </p>
                 ) : (
@@ -1607,40 +1939,43 @@ export function ErenLiveCockpit({
                       <li
                         key={ev.id}
                         data-testid={`timeline-event-${ev.eventType}`}
-                        className="rounded border border-zinc-800/80 bg-zinc-900/50 p-2 text-xs"
+                        className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2 text-xs"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] font-semibold text-zinc-100">
+                          <span className="font-mono text-[11px] font-semibold text-[var(--text)] tabular-nums">
                             #{ev.sequence} {ev.eventType}
                           </span>
                           <div className="flex items-center gap-1.5 font-mono text-[10px] tabular-nums">
                             {typeof ev.durationMs === 'number' && (
-                              <span className="text-zinc-400">{ev.durationMs}ms</span>
+                              <span className="text-[var(--muted)]">{ev.durationMs}ms</span>
+                            )}
+                            {typeof ev.durationMs === 'number' && (
+                              <span aria-hidden="true" className="text-[var(--faint)]">·</span>
                             )}
                             <span
-                              className={`rounded px-1.5 py-0.5 ${
+                              className={`font-semibold ${
                                 ev.verificationStatus === 'REAL'
-                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  ? 'text-[var(--green)]'
                                   : ev.verificationStatus === 'FIXTURE'
-                                    ? 'bg-amber-500/15 text-amber-300'
-                                    : 'bg-zinc-800 text-zinc-400'
+                                    ? 'text-[var(--warning)]'
+                                    : 'text-[var(--muted)]'
                               }`}
                             >
                               {ev.verificationStatus}
                             </span>
                           </div>
                         </div>
-                        <div className="mt-1 truncate font-mono text-[11px] text-zinc-300">
+                        <div className="mt-1 truncate font-mono text-[11px] text-[var(--text)]">
                           {ev.target}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-zinc-400">{ev.result}</div>
-                        <div className="mt-1 flex items-center justify-between text-[10px] font-mono text-zinc-500">
+                        <div className="mt-0.5 text-[11px] text-[var(--muted)]">{ev.result}</div>
+                        <div className="mt-1 flex items-center justify-between text-[10px] font-mono text-[var(--muted)] tabular-nums">
                           <span>{formatTimeShort(ev.createdAt)}</span>
                           {ev.screenshotId && (
                             <button
                               type="button"
                               onClick={() => void openEvidenceLightbox(ev.screenshotId!)}
-                              className="inline-flex items-center gap-1 text-sky-300 hover:underline"
+                              className="inline-flex items-center gap-1 text-[var(--text)] underline-offset-2 hover:underline"
                             >
                               <Eye className="h-3 w-3" /> Evidence {ev.screenshotId.slice(0, 10)}
                             </button>
@@ -1657,16 +1992,16 @@ export function ErenLiveCockpit({
             {mobilePanel === 'controls' && (
               <section
                 data-testid="privacy-controls-panel"
-                className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs"
+                className="space-y-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 text-xs"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                    <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--green)]" />
                     <div>
-                      <div className="font-semibold text-zinc-100">
+                      <div className="font-semibold text-[var(--text)]">
                         Live Observation &amp; Frame Streaming
                       </div>
-                      <div className="text-[11px] text-zinc-400">
+                      <div className="text-[11px] text-[var(--muted)]">
                         Disabling immediately halts live frame capture and clears viewer.
                       </div>
                     </div>
@@ -1676,25 +2011,25 @@ export function ErenLiveCockpit({
                     disabled={!selectedSessionId || busy}
                     data-testid="toggle-live-observation-btn"
                     onClick={() => void handleTogglePrivacy(!liveObservationEnabled)}
-                    className={`min-h-[40px] rounded px-3 font-semibold ${
+                    className={`min-h-[40px] rounded border px-3 font-semibold whitespace-nowrap shrink-0 ${
                       liveObservationEnabled
-                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                        : 'bg-zinc-800 text-zinc-300'
+                        ? 'border-[var(--green)] bg-[var(--surface-2)] text-[var(--green)]'
+                        : 'border-[var(--line)] bg-[var(--surface-3)] text-[var(--muted)]'
                     }`}
                   >
                     {liveObservationEnabled ? 'Enabled' : 'Disabled'}
                   </button>
                 </div>
 
-                <div className="border-t border-zinc-800/80 pt-2.5">
-                  <label className="mb-1 block font-medium text-zinc-200">
+                <div className="border-t border-[var(--line)] pt-2.5">
+                  <label className="mb-1 block font-medium text-[var(--text)]">
                     Encrypted Evidence Retention Window
                   </label>
                   <select
                     disabled={!selectedSessionId}
                     value={activeSession?.screenshotRetentionMs ?? 86_400_000}
                     onChange={(e) => void handleRetentionChange(Number(e.target.value))}
-                    className="min-h-[40px] w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 font-mono text-xs text-zinc-100"
+                    className="min-h-[40px] w-full rounded border border-[var(--line)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text)]"
                   >
                     <option value={3_600_000}>1 hour</option>
                     <option value={86_400_000}>24 hours (default)</option>
@@ -1702,13 +2037,13 @@ export function ErenLiveCockpit({
                   </select>
                 </div>
 
-                <div className="border-t border-zinc-800/80 pt-2.5">
+                <div className="border-t border-[var(--line)] pt-2.5">
                   <button
                     type="button"
                     disabled={!selectedSessionId || busy}
                     data-testid="delete-evidence-btn"
                     onClick={() => void handleDeleteEvidence()}
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded border border-rose-500/40 bg-rose-950/35 px-3 font-medium text-rose-200 hover:bg-rose-900/40 disabled:opacity-40"
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded border border-[var(--danger)] bg-[var(--surface-2)] px-3 font-medium text-[var(--danger)] hover:bg-[var(--surface-3)] disabled:opacity-40"
                   >
                     <Trash2 className="h-3.5 w-3.5" /> Delete All Retained Evidence Now
                   </button>
@@ -1720,55 +2055,55 @@ export function ErenLiveCockpit({
             {mobilePanel === 'metrics' && (
               <section
                 data-testid="performance-metrics-panel"
-                className="rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs"
+                className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 text-xs"
               >
                 <div className="mb-2 flex items-center justify-between">
-                  <span className="font-semibold text-zinc-100">
+                  <span className="font-semibold text-[var(--text)]">
                     Measured Streaming Performance
                   </span>
-                  <span className="font-mono text-[10px] text-zinc-400">
+                  <span className="font-mono text-[10px] text-[var(--muted)]">
                     {metrics?.transport ?? connState}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
-                  <div className="rounded border border-zinc-800/80 bg-zinc-900/50 p-2">
-                    <div className="text-[10px] text-zinc-500">Capture Latency</div>
-                    <div className="text-zinc-100">
+                  <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2">
+                    <div className="text-[10px] text-[var(--muted)]">Capture Latency</div>
+                    <div className="text-[var(--text)]">
                       {metrics?.captureLatencyMs ?? frame?.captureLatencyMs ?? 0} ms (avg{' '}
                       {metrics?.avgCaptureLatencyMs ?? 0} ms)
                     </div>
                   </div>
-                  <div className="rounded border border-zinc-800/80 bg-zinc-900/50 p-2">
-                    <div className="text-[10px] text-zinc-500">Delivery / Render</div>
-                    <div className="text-zinc-100">
+                  <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2">
+                    <div className="text-[10px] text-[var(--muted)]">Delivery / Render</div>
+                    <div className="text-[var(--text)]">
                       {deliveryLatencyMs ?? '—'} ms / {renderLatencyMs ?? '—'} ms
                     </div>
                   </div>
-                  <div className="rounded border border-zinc-800/80 bg-zinc-900/50 p-2">
-                    <div className="text-[10px] text-zinc-500">Action-to-Screen</div>
-                    <div className="text-zinc-100">
+                  <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2">
+                    <div className="text-[10px] text-[var(--muted)]">Action-to-Screen</div>
+                    <div className="text-[var(--text)]">
                       {metrics?.actionToFrameLatencyMs !== null &&
                       metrics?.actionToFrameLatencyMs !== undefined
                         ? `${metrics.actionToFrameLatencyMs} ms`
                         : '—'}
                     </div>
                   </div>
-                  <div className="rounded border border-zinc-800/80 bg-zinc-900/50 p-2">
-                    <div className="text-[10px] text-zinc-500">FPS / JPEG Quality</div>
-                    <div className="text-zinc-100">
+                  <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2">
+                    <div className="text-[10px] text-[var(--muted)]">FPS / JPEG Quality</div>
+                    <div className="text-[var(--text)]">
                       {metrics?.fps ?? 0} fps · Q{metrics?.jpegQuality ?? '—'}
                     </div>
                   </div>
-                  <div className="rounded border border-zinc-800/80 bg-zinc-900/50 p-2">
-                    <div className="text-[10px] text-zinc-500">Dropped / Reconnect</div>
-                    <div className="text-zinc-100">
+                  <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2">
+                    <div className="text-[10px] text-[var(--muted)]">Dropped / Reconnect</div>
+                    <div className="text-[var(--text)]">
                       {metrics?.droppedFrames ?? 0} /{' '}
                       {reconnectTimeMs !== null ? `${reconnectTimeMs} ms` : '0 ms'}
                     </div>
                   </div>
-                  <div className="rounded border border-zinc-800/80 bg-zinc-900/50 p-2">
-                    <div className="text-[10px] text-zinc-500">Bandwidth / RSS</div>
-                    <div className="text-zinc-100">
+                  <div className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2">
+                    <div className="text-[10px] text-[var(--muted)]">Bandwidth / RSS</div>
+                    <div className="text-[var(--text)]">
                       {Math.round((metrics?.bandwidthBps ?? 0) / 1000)} kbps ·{' '}
                       {Math.round((metrics?.processRssBytes ?? 0) / (1024 * 1024))} MB
                     </div>
@@ -1779,8 +2114,99 @@ export function ErenLiveCockpit({
 
             {/* Android PWA Native Capability Boundary Audit */}
             {mobilePanel === 'audit' && <AndroidBoundaryAudit audit={androidBoundary} />}
+
+            {/* Unified Environments, Android Bridge & MCP Summary */}
+            {mobilePanel === 'bridge' && (
+              <section
+                data-testid="bridge-mcp-panel"
+                className="space-y-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Plug className="h-4 w-4 text-[var(--muted)]" />
+                    <span className="font-semibold text-[var(--text)]">
+                      Unified Execution Environments
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadUnifiedEnvironmentSummary()}
+                    className="rounded border border-[var(--line)] bg-[var(--surface-2)] px-2 py-1 text-[11px] text-[var(--text)] hover:bg-[var(--surface-3)]"
+                  >
+                    Refresh
+                  </button>
+                </div>
+
+                {unifiedEnvironments.length === 0 ? (
+                  <p className="text-[11px] text-[var(--muted)]">
+                    Environment registry loading…
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {unifiedEnvironments.map((env) => (
+                      <div
+                        key={env.id}
+                        className="rounded border border-[var(--line)] bg-[var(--surface-2)] p-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[var(--text)]">
+                            {env.label}
+                          </span>
+                          <span
+                            className={`font-mono text-[10px] font-semibold ${
+                              env.available ? 'text-[var(--green)]' : 'text-[var(--muted)]'
+                            }`}
+                          >
+                            {env.status}
+                          </span>
+                        </div>
+                        {env.reason && (
+                          <div className="mt-0.5 text-[11px] text-[var(--muted)]">
+                            {env.reason}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="border-t border-[var(--line)] pt-2.5">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="font-semibold text-[var(--text)]">
+                      Connected MCP Servers ({mcpServers.length})
+                    </span>
+                    <Link
+                      href="/mcp-store"
+                      className="text-[11px] text-[var(--text)] underline-offset-2 hover:underline"
+                    >
+                      Manage MCP
+                    </Link>
+                  </div>
+                  {mcpServers.length === 0 ? (
+                    <p className="text-[11px] text-[var(--muted)]">
+                      No custom MCP servers connected yet.
+                    </p>
+                  ) : (
+                    <ul className="space-y-1 text-[11px] text-[var(--muted)]">
+                      {mcpServers.slice(0, 6).map((srv) => (
+                        <li key={srv.id} className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-[var(--text)]">
+                            {srv.name}
+                          </span>
+                          <span className="font-mono text-[10px] shrink-0">
+                            {srv.status ?? (srv.enabled ? 'enabled' : 'disabled')}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </section>
+            )}
           </div>
         </div>
+          </>
+        )}
       </main>
 
       {/* Evidence Screenshot Lightbox */}
@@ -1792,19 +2218,19 @@ export function ErenLiveCockpit({
           onClick={() => setEvidenceLightbox(null)}
         >
           <div
-            className="max-h-[90vh] max-w-4xl overflow-auto rounded-lg border border-zinc-700 bg-zinc-950 p-3"
+            className="max-h-[90vh] max-w-4xl overflow-auto rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 text-[var(--text)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="mb-2 flex items-center justify-between gap-4 font-mono text-xs text-zinc-300">
+            <div className="mb-2 flex items-center justify-between gap-4 font-mono text-xs text-[var(--muted)]">
               <span className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                <CheckCircle2 className="h-3.5 w-3.5 text-[var(--green)]" />
                 Evidence {evidenceLightbox.screenshotId} ·{' '}
                 {formatTimeShort(evidenceLightbox.capturedAt)}
               </span>
               <button
                 type="button"
                 onClick={() => setEvidenceLightbox(null)}
-                className="rounded border border-zinc-800 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+                className="rounded border border-[var(--line)] px-2 py-1 text-[var(--text)] hover:bg-[var(--surface-3)]"
               >
                 Close
               </button>
@@ -1812,7 +2238,7 @@ export function ErenLiveCockpit({
             <img
               src={evidenceLightbox.src}
               alt={`Evidence ${evidenceLightbox.screenshotId}`}
-              className="max-h-[75vh] w-auto rounded border border-zinc-800"
+              className="max-h-[75vh] w-auto rounded border border-[var(--line)]"
             />
           </div>
         </div>

@@ -20,6 +20,7 @@ import {
   useComposerAppearance,
   type ComposerGlassStyle,
 } from '@/lib/composer-appearance';
+import { ComposerGlassSurface, useComposerGlassPointer } from '@/components/composer-glass-surface';
 
 const DISABLED_CLASSIFICATION = 'DISABLED — INTENTIONALLY RESTRICTED';
 
@@ -230,6 +231,7 @@ function Overview({
 
 function TextBoxAppearanceSection({ notify }: { notify: (message: string) => void }) {
   const { appearance, glassStyle, setAppearance, setGlassStyle } = useComposerAppearance();
+  const previewPointer = useComposerGlassPointer();
   const isGlass = appearance === 'glass';
   const activeModeMeta = COMPOSER_GLASS_MODES.find((item) => item.id === glassStyle) ?? COMPOSER_GLASS_MODES[0];
 
@@ -238,17 +240,17 @@ function TextBoxAppearanceSection({ notify }: { notify: (message: string) => voi
     setAppearance(next);
     notify(
       next === 'glass'
-        ? `Text Box Appearance: Premium Glassmorphism (${activeModeMeta.label})`
+        ? `Text Box Appearance: ${activeModeMeta.label} (${activeModeMeta.subtitle})`
         : 'Text Box Appearance: Standard solid surface',
     );
   };
 
-  const handleSelectStyle = (nextStyle: ComposerGlassStyle, label: string) => {
+  const handleSelectStyle = (nextStyle: ComposerGlassStyle, label: string, subtitle: string) => {
     if (!isGlass) {
       setAppearance('glass');
     }
     setGlassStyle(nextStyle);
-    notify(`Glassmorphism mode switched to ${label}.`);
+    notify(`Text box theme switched to ${label} · ${subtitle}.`);
   };
 
   return (
@@ -259,17 +261,17 @@ function TextBoxAppearanceSection({ notify }: { notify: (message: string) => voi
           <h2>Text Box Appearance</h2>
         </div>
         <span className="control-count">
-          {isGlass ? `Glass · ${activeModeMeta.label}` : 'Standard'}
+          {isGlass ? `${activeModeMeta.label} · ${activeModeMeta.subtitle}` : 'Standard'}
         </span>
       </div>
 
       <div className="tb-appearance-card">
         <div className="tb-appearance-toggle-row">
           <div className="tb-appearance-copy">
-            <strong>Premium Glassmorphism</strong>
+            <strong>Optical Glassmorphism</strong>
             <small>
               {isGlass
-                ? 'Translucent layered glass surface with backdrop blur and specular edges.'
+                ? `${activeModeMeta.label} (${activeModeMeta.subtitle}) — live optical refraction, diffusion, and specular edge lighting.`
                 : 'Disabled — using clean, solid-surface Standard Appearance.'}
             </small>
           </div>
@@ -302,7 +304,7 @@ function TextBoxAppearanceSection({ notify }: { notify: (message: string) => voi
               type="button"
               role="switch"
               aria-checked={isGlass}
-              aria-label="Toggle Premium Glassmorphism"
+              aria-label="Toggle Optical Glassmorphism"
               className={`tb-appearance-switch ${isGlass ? 'is-on' : ''}`}
               onClick={handleToggleGlass}
               data-testid="toggle-textbox-glassmorphism"
@@ -312,9 +314,54 @@ function TextBoxAppearanceSection({ notify }: { notify: (message: string) => voi
           </div>
         </div>
 
+        {/* Live interactive optical preview over real scrolling-style background content */}
+        <div className="tb-live-preview-stage" aria-label="Live text box optical preview">
+          <div className="tb-live-preview-backdrop" aria-hidden="true">
+            <div className="tb-preview-orb is-primary" />
+            <div className="tb-preview-orb is-secondary" />
+            <div className="tb-preview-doc-lines">
+              <span className="tb-preview-code-line is-accent">const opticalLayer = refract(&#123; ior: 1.52, dispersion: 0.14 &#125;);</span>
+              <span className="tb-preview-code-line">renderComposerSurface(canvas, &#123; mode: &apos;{isGlass ? glassStyle : 'standard'}&apos; &#125;);</span>
+              <span className="tb-preview-code-line is-muted">Live backdrop passes directly behind the glass text box as you scroll.</span>
+            </div>
+          </div>
+
+          <div
+            className="composer-wrap tb-live-preview-composer-wrap"
+            onPointerMove={previewPointer.onPointerMove}
+            onPointerLeave={previewPointer.onPointerLeave}
+          >
+            <div
+              className="composer composer-glass-shell is-collapsed tb-live-preview-shell"
+              data-composer-appearance={appearance}
+              data-composer-glass-style={glassStyle}
+              data-testid="textbox-live-preview"
+            >
+              <ComposerGlassSurface
+                ref={previewPointer.hostRef}
+                appearance={appearance}
+                glassStyle={glassStyle}
+              />
+              <div className="composer-input-row">
+                <span className="explore-trigger tb-preview-fake-btn" aria-hidden="true">
+                  <AppIcon name="chrome.compass" size={14} />
+                </span>
+                <span className="tb-preview-placeholder">
+                  {isGlass ? `${activeModeMeta.label} — ${activeModeMeta.subtitle}` : 'Standard solid text box'}
+                </span>
+              </div>
+              <div className="composer-actions-slot">
+                <span className="send-button tb-preview-send" aria-hidden="true">
+                  <AppIcon name="chrome.send" size={14} />
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div className={`tb-glass-modes-wrap ${!isGlass ? 'is-disabled' : ''}`}>
           <div className="tb-glass-modes-head">
-            <span>Glassmorphism Mode</span>
+            <span>Glassmorphism Theme</span>
             <small>{isGlass ? activeModeMeta.description : 'Switch to Glassmorphism above to customize glass style.'}</small>
           </div>
           <div className="tb-glass-modes-grid" role="radiogroup" aria-label="Glassmorphism style mode">
@@ -327,11 +374,15 @@ function TextBoxAppearanceSection({ notify }: { notify: (message: string) => voi
                   role="radio"
                   aria-checked={selected}
                   disabled={!isGlass}
-                  className={`tb-glass-mode-card is-${option.id} ${selected ? 'is-selected' : ''}`}
-                  onClick={() => handleSelectStyle(option.id, option.label)}
+                  className={`tb-glass-mode-card is-${option.id} ${option.featured ? 'is-featured' : ''} ${selected ? 'is-selected' : ''}`}
+                  onClick={() => handleSelectStyle(option.id, option.label, option.subtitle)}
                   data-testid={`button-glass-mode-${option.id}`}
                 >
                   <span className={`tb-glass-swatch is-${option.id}`} aria-hidden="true">
+                    <span className="tb-glass-swatch-scene">
+                      <span className="tb-swatch-beam" />
+                      <span className="tb-swatch-text">Aa 01</span>
+                    </span>
                     <span className="tb-glass-swatch-bar" />
                   </span>
                   <span className="tb-glass-mode-meta">
@@ -339,6 +390,7 @@ function TextBoxAppearanceSection({ notify }: { notify: (message: string) => voi
                       <strong>{option.label}</strong>
                       <em>{option.tag}</em>
                     </span>
+                    <span className="tb-glass-mode-subtitle">{option.subtitle}</span>
                     <small>{option.description}</small>
                   </span>
                 </button>

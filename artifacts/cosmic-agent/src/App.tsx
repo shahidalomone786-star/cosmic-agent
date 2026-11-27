@@ -15,6 +15,7 @@ import { ErrorBoundary } from '@/components/error-boundary';
 import { reportBrowserError } from '@/components/browser-error-overlay';
 import { captureSessionFromResponse, getStoredSessionToken, withSessionInit } from '@/lib/session-token';
 import { useComposerAppearance } from '@/lib/composer-appearance';
+import { ComposerGlassSurface, useComposerGlassPointer } from '@/components/composer-glass-surface';
 import { useAndroidWebBridge } from '@/lib/android-web-bridge';
 import { RepositoryPanel, type RepositoryRef } from '@/components/repository-panel';
 import { ResourceStatusPanel } from '@/components/resource-status-panel';
@@ -32,7 +33,7 @@ import {
   loadPreviewPanelState,
   savePreviewPanelState,
 } from '@/components/eren-live-preview-panel';
-import { CloudBrowserPreviewPanel } from '@/components/cloud-browser-preview-panel';
+import { ErenLiveCockpit } from '@/components/eren-live-cockpit';
 import type { Stage, ToolCall } from '@/components/agent-ui-foundation';
 import type { NarrativeItem, NarrativeRunData } from '@/components/narrative-run';
 import { acceptRufloLiveEvent, parseRufloSseBlock } from './ruflo-live-client';
@@ -43,6 +44,7 @@ import { AnimatedIcon, AppIcon } from './icons';
 import { Link, Route, Switch, useLocation, useParams, Router as WouterRouter } from 'wouter';
 
 import { PromptSkillsLibrary, type PromptItem, type SkillItem } from '@/components/prompt-skills-library';
+import { AuthBackdrop, AuthScreen } from '@/components/auth-screen';
 
 const PreviewPanel = lazy(() => import('@/components/preview-panel').then((module) => ({ default: module.PreviewPanel })));
 const AgentUiFoundationPreview = lazy(() => import('@/components/agent-ui-foundation').then((module) => ({ default: module.AgentUiFoundationPreview })));
@@ -166,18 +168,30 @@ type RufloConnectionState = 'connecting' | 'live' | 'reconnecting' | 'closed' | 
 type SessionUser = { id: string; email: string };
 type GitHubStatus = { connected: boolean; status: 'connected' | 'invalid' | 'rate_limited' | 'unavailable' | 'not_connected'; lastValidatedAt?: string | null };
 
+const APPROVED_EREN_MODEL_IDS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3-flash',
+  'gemini-2.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
+]);
+
 const fallbackModels: AiModel[] = [
-  { id: 'gemini-3.5-flash', displayName: 'Gemini 3.5 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: true },
+  { id: 'gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: true },
+  { id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: true },
   { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
-  { id: 'gemini-3.7-flash', displayName: 'Gemini 3.7 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
   { id: 'gemini-3.6-flash', displayName: 'Gemini 3.6 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
-  { id: 'gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
-  { id: 'gemini-3.1-flash-lite', displayName: 'Gemini 3.1 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
-  { id: 'gemini-3.1-pro-preview', displayName: 'Gemini 3.1 Pro Preview', provider: 'gemini', releaseStage: 'preview', capabilities: ['coding', 'reasoning'], contextWindow: 1048576, enabled: true, recommended: false },
-  { id: 'gemini-3-flash-preview', displayName: 'Gemini 3 Flash Preview', provider: 'gemini', releaseStage: 'preview', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
-  { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
   { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemini-3.1-flash-lite', displayName: 'Gemini 3.1 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
   { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: false },
+  { id: 'gemma-4-31b-it', displayName: 'Gemma 4 31B', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast', 'chat'], contextWindow: 131072, enabled: true, recommended: false },
+  { id: 'gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast', 'chat'], contextWindow: 131072, enabled: true, recommended: false },
   { id: 'openai/gpt-oss-120b', displayName: 'GPT OSS 120B', provider: 'groq', releaseStage: 'stable', capabilities: ['coding', 'reasoning'], contextWindow: 131072, enabled: true, recommended: true },
   { id: 'openai/gpt-oss-20b', displayName: 'GPT OSS 20B', provider: 'groq', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 131072, enabled: true, recommended: false },
 ];
@@ -262,62 +276,6 @@ async function apiJson<T>(url: string, options?: RequestInit): Promise<T> {
     throw error;
   }
   return body as T;
-}
-
-function AuthScreen({ onAuthenticated, theme, onToggleTheme }: { onAuthenticated: (user: SessionUser) => void; theme: ThemeMode; onToggleTheme: () => void }) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault(); setError(''); setBusy(true);
-    try {
-      const result = await apiJson<{ user: SessionUser }>(`/api/auth/${mode}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
-      onAuthenticated(result.user);
-      } catch (cause) { setError(friendlyAuthError(cause)); }
-    finally { setBusy(false); }
-  };
-  return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={onToggleTheme} /><section className="auth-card">
-     <div className="auth-brand"><ProductBrand expanded iconSize={17} /></div><AnonymousPrompt />
-    <div className="auth-heading"><span className="repo-kicker"><AppIcon name="chrome.login" size={12} /> Private workspace</span><h1>{mode === 'login' ? 'Welcome back' : 'Create your workspace'}</h1><p>{mode === 'login' ? 'Sign in to continue your private, reviewable coding sessions.' : 'Create an account to keep your sessions and integrations private.'}</p></div>
-     <form className="auth-form" onSubmit={submit}><label>Email<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required /></label><label>Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={8} required /></label>{error && <div className="auth-error" role="alert" aria-live="polite">{error}</div>}<button className="auth-submit" disabled={busy} aria-busy={busy}>{busy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={15} /> : <AppIcon name="chrome.login" size={15} />}{mode === 'login' ? 'Sign in' : 'Register'}</button></form>
-    <button className="auth-switch" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setError(''); }}>{mode === 'login' ? 'Need an account? Register' : 'Already have an account? Sign in'}</button>
-  </section></main>;
-}
-function AnonymousPrompt() {
-  const [prompt, setPrompt] = useState('');
-  const [answer, setAnswer] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!prompt.trim() || busy) return;
-    setBusy(true); setAnswer(''); setError('');
-    try {
-      const response = await fetch('/api/ai/chat/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: prompt.trim() }] }) });
-      if (!response.ok || !response.body) {
-        const body = await response.json().catch(() => null) as { error?: string } | null;
-        throw new Error(body?.error ?? 'Sign in to continue.');
-      }
-      const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; let text = '';
-      while (true) {
-        const chunk = await reader.read(); if (chunk.done) break;
-        buffer += decoder.decode(chunk.value, { stream: true });
-        const events = buffer.split('\n\n'); buffer = events.pop() ?? '';
-        for (const event of events) {
-          const line = event.split('\n').find((entry) => entry.startsWith('data: ')); if (!line) continue;
-          const data = line.slice(6); if (data === '[DONE]') continue;
-          const parsed = JSON.parse(data) as { token?: string; error?: string };
-          if (parsed.error) throw new Error(parsed.error);
-          if (parsed.token) { text += parsed.token; setAnswer(text); }
-        }
-      }
-      setPrompt('');
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Sign in to continue.'); }
-    finally { setBusy(false); }
-  };
-  return <div className="anonymous-prompt"><form onSubmit={submit}><label>Try one informational question<input value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask a general question…" disabled={busy} /></label><button className="auth-submit" disabled={busy || !prompt.trim()}>{busy ? <AnimatedIcon name="states.running" state="running" mode="loop" size={15} /> : <AppIcon name="chrome.send" size={15} />} Ask without signing in</button></form>{answer && <div className="anonymous-answer" role="status"><strong>Answer</strong><p>{answer}</p><small>Sign in to ask another question or use your private workspace.</small></div>}{error && <div className="auth-error" role="alert">{error}</div>}</div>;
 }
 
 function ComposerModePicker({ mode, open, isRunning = false, onToggle, onChange }: { mode: ComposerMode; open: boolean; isRunning?: boolean; onToggle: () => void; onChange: (mode: ComposerMode) => void }) {
@@ -513,6 +471,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   });
   const [composerMenuOpen, setComposerMenuOpen] = useState(false);
   const { appearance: composerAppearance, glassStyle: composerGlassStyle } = useComposerAppearance();
+  const composerGlassPointer = useComposerGlassPointer();
   const [isComposerExpanded, setIsComposerExpanded] = useState(false);
   const [composerMenuOverflowReady, setComposerMenuOverflowReady] = useState(false);
   const composerFormRef = useRef<HTMLFormElement>(null);
@@ -577,6 +536,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [erenPreviewTargetPath, setErenPreviewTargetPath] = useState<string | null>(null);
   const [erenPreviewDockTab, setErenPreviewDockTab] = useState<'app' | 'browser'>('app');
   const [erenBrowserSessionId, setErenBrowserSessionId] = useState<string>('');
+  const [erenUnifiedEnv, setErenUnifiedEnv] = useState<string>('');
+  const [erenVerificationStatus, setErenVerificationStatus] = useState<'REAL' | 'FIXTURE' | 'NOT_VERIFIED' | undefined>(undefined);
   const chatAppRef = useRef<HTMLDivElement>(null);
   const [editingId, setEditingId] = useState('');
   const [repository, setRepository] = useState<RepositoryRef | null>(() => {
@@ -844,31 +805,6 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     }
   };
 
-  useEffect(() => {
-    void loadSyncedTasks();
-    const onFocusOrOnline = () => {
-      void loadSyncedTasks();
-    };
-    window.addEventListener('focus', onFocusOrOnline);
-    window.addEventListener('online', onFocusOrOnline);
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void loadSyncedTasks();
-      }
-    }, 15_000);
-    return () => {
-      window.removeEventListener('focus', onFocusOrOnline);
-      window.removeEventListener('online', onFocusOrOnline);
-      window.clearInterval(interval);
-    };
-  }, [user.id, projectId]);
-
-  useEffect(() => {
-    if (syncedTasksOpen) {
-      void loadSyncedTasks();
-    }
-  }, [syncedTasksOpen]);
-
   const syncedNeedsActionCount = useMemo(
     () =>
       syncedTasks.filter(
@@ -887,27 +823,50 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     [syncedTasks],
   );
 
+  useEffect(() => {
+    void loadSyncedTasks();
+    const onFocusOrOnline = () => {
+      void loadSyncedTasks();
+    };
+    window.addEventListener('focus', onFocusOrOnline);
+    window.addEventListener('online', onFocusOrOnline);
+    return () => {
+      window.removeEventListener('focus', onFocusOrOnline);
+      window.removeEventListener('online', onFocusOrOnline);
+    };
+  }, [user.id, projectId]);
+
+  useEffect(() => {
+    if (!syncedTasksOpen && syncedActiveCount === 0 && erenStatus !== 'running') {
+      return;
+    }
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadSyncedTasks();
+      }
+    }, 15_000);
+    return () => window.clearInterval(interval);
+  }, [syncedTasksOpen, syncedActiveCount, erenStatus]);
+
+  useEffect(() => {
+    if (syncedTasksOpen) {
+      void loadSyncedTasks();
+    }
+  }, [syncedTasksOpen]);
+
   const launchSyncedWebsiteTask = async (event: FormEvent) => {
     event.preventDefault();
     const goal = syncedTaskGoal.trim();
     if (!goal || syncedTaskLaunching) return;
     setSyncedTaskLaunching(true);
     try {
-      const created = await apiJson<{ task: SyncedAutonomyTaskSummary }>('/api/mobile-autonomy/tasks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          goal,
-          projectId,
-          sourceSurface: 'website',
-          autoExecute: true,
-        }),
-      });
+      setComposerMode('eren');
       setSyncedTaskGoal('');
-      await loadSyncedTasks();
-      notify(`Synced task routed via ${created.task.selectedEnvironment || created.task.channel}.`);
+      setSyncedTasksOpen(false);
+      await startErenTurn(goal);
+      notify('Task routed through Eren.');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to launch synced task.');
+      notify(err instanceof Error ? err.message : 'Failed to launch task with Eren.');
     } finally {
       setSyncedTaskLaunching(false);
     }
@@ -1376,7 +1335,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       : composerMode === 'antigravity'
         ? 'Project-aware read and proposal mode'
         : composerMode === 'eren'
-          ? 'Eren: fast single agent, edits files directly, undo available'
+          ? 'Eren: unified AI agent for coding, visual browser, PWA & workflows'
         : composerMode === 'independent-agent'
           ? 'Incomplete agent — maybe available in the future'
       : 'Conversation and technical reasoning';
@@ -1403,6 +1362,13 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       erenClientRequestIdRef.current ?? createClientRequestId();
     erenClientRequestIdRef.current = clientRequestId;
 
+    const erenModelId =
+      selectedModel.provider === 'gemini' && APPROVED_EREN_MODEL_IDS.has(selectedModel.id)
+        ? selectedModel.id
+        : (models.find((model) => model.id === 'gemini-3.5-flash-lite')?.id ??
+          models.find((model) => model.provider === 'gemini' && APPROVED_EREN_MODEL_IDS.has(model.id))?.id ??
+          'gemini-3.5-flash-lite');
+
     try {
       const next = await apiJson<{
         sessionId: string;
@@ -1417,7 +1383,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
         body: JSON.stringify({
           task: text,
           projectId,
-          model: selectedModel.id,
+          model: erenModelId,
           clientRequestId,
           sourceSurface: 'website',
           ...(targetConvId ? { conversationId: targetConvId } : {}),
@@ -1443,7 +1409,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
             {
               id: next.conversationId,
               title: text.slice(0, 100),
-              modelId: selectedModel.id,
+              modelId: erenModelId,
               mode: 'eren',
               messages: [],
               updatedAt: Date.now(),
@@ -2007,6 +1973,16 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                        setErenPreviewOpen(true);
                      }
                    }}
+                   onOpenBrowserControl={(bsid: string) => {
+                     setErenBrowserSessionId(bsid);
+                     setErenPreviewDismissed(false);
+                     setErenPreviewDockTab('browser');
+                     setErenPreviewOpen(true);
+                   }}
+                   onExecutionMetadata={(meta) => {
+                     if (meta.unifiedEnvironment) setErenUnifiedEnv(meta.unifiedEnvironment);
+                     if (meta.verificationStatus) setErenVerificationStatus(meta.verificationStatus);
+                   }}
                    onOpenFile={(filePath: string) => {
                      if (isHtmlPreviewPath(filePath)) {
                        setErenPreviewDismissed(false);
@@ -2025,7 +2001,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                      if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
                      setErenPreviewOpen(true);
                    }}
-                   onOpenApiKeys={() => setLocation('/settings/api-keys')}
+
                  />
                ) : (
                  <ErenPanel
@@ -2042,6 +2018,16 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                        setErenPreviewOpen(true);
                      }
                    }}
+                   onOpenBrowserControl={(bsid) => {
+                     setErenBrowserSessionId(bsid);
+                     setErenPreviewDismissed(false);
+                     setErenPreviewDockTab('browser');
+                     setErenPreviewOpen(true);
+                   }}
+                   onExecutionMetadata={(meta) => {
+                     if (meta.unifiedEnvironment) setErenUnifiedEnv(meta.unifiedEnvironment);
+                     if (meta.verificationStatus) setErenVerificationStatus(meta.verificationStatus);
+                   }}
                    onOpenFile={(filePath: string) => {
                      if (isHtmlPreviewPath(filePath)) {
                        setErenPreviewDismissed(false);
@@ -2060,7 +2046,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                      if (firstHtml) setErenPreviewTargetPath(firstHtml.path);
                      setErenPreviewOpen(true);
                    }}
-                   onOpenApiKeys={() => setLocation('/settings/api-keys')}
+
                  />
                )
              )}
@@ -2137,6 +2123,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
            data-expanded={isComposerExpanded ? 'true' : 'false'}
            data-composer-appearance={composerAppearance}
            data-composer-glass-style={composerGlassStyle}
+           onPointerMove={composerGlassPointer.onPointerMove}
+           onPointerLeave={composerGlassPointer.onPointerLeave}
            onSubmit={handleSend}
            onClick={(event) => {
              if (isComposerExpanded) return;
@@ -2145,6 +2133,11 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
              expandComposer(true);
            }}
          >
+           <ComposerGlassSurface
+             ref={composerGlassPointer.hostRef}
+             appearance={composerAppearance}
+             glassStyle={composerGlassStyle}
+           />
            <div className="composer-input-row">
              <button type="button" className="explore-trigger" onClick={() => setExploreOpen(true)} aria-haspopup="dialog" aria-expanded={exploreOpen} title="Explore workspace"><AppIcon name="chrome.compass" size={15} /><span>Explore</span></button>
              <textarea
@@ -2312,13 +2305,16 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
               data-testid="button-dock-cloud-browser"
             >
               <AppIcon name="chrome.globe" size={13} />
-              <span>Cloud Browser</span>
+              <span>Live Control</span>
             </button>
           </div>
           {erenPreviewDockTab === 'browser' ? (
-            <CloudBrowserPreviewPanel
-              projectId={projectId}
-              browserSessionId={erenBrowserSessionId || undefined}
+            <ErenLiveCockpit
+              embedded
+              initialSessionId={erenBrowserSessionId}
+              erenSessionId={erenSessionId}
+              activeEnvironment={erenUnifiedEnv}
+              verificationStatus={erenVerificationStatus}
               onSelectSessionId={(sid) => setErenBrowserSessionId(sid)}
               onDismiss={() => {
                 setErenPreviewOpen(false);
@@ -2388,16 +2384,16 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                type="text"
                value={syncedTaskGoal}
                onChange={(e) => setSyncedTaskGoal(e.target.value)}
-               placeholder="Launch web or dual-env task (e.g. Open Instagram...)"
+               placeholder="Ask Eren to execute a web or dual-env task (e.g. Open Instagram...)"
                data-testid="input-website-synced-goal"
              />
              <button type="submit" className="prompt-edit-save" disabled={syncedTaskLaunching || !syncedTaskGoal.trim()} data-testid="button-launch-website-task">
-               {syncedTaskLaunching ? 'Routing…' : 'Launch'}
+               {syncedTaskLaunching ? 'Routing to Eren…' : 'Run in Eren'}
              </button>
            </form>
            <div className="synced-tasks-list" data-testid="synced-tasks-list">
              {syncedTasks.length === 0 ? (
-               <p className="ma-muted">No synced dual-environment tasks yet. Tasks started here or in Android PWA appear in both places.</p>
+               <p className="ma-muted">No synced Eren execution tasks yet. Tasks started via Eren here or in Android PWA stay synchronized.</p>
              ) : (
                syncedTasks.slice(0, 20).map((t) => (
                  <article key={t.id} className="synced-task-card" data-testid={`synced-task-${t.id}`}>
@@ -2815,13 +2811,91 @@ function App() {
   };
   useEffect(() => { checkAuthentication(); }, []);
   const logout = () => { setUser(null); queryClient.clear(); };
-  if (checking) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><AnimatedIcon name="states.running" state="running" mode="loop" size={22} /></main>;
-  if (authCheckError) return <main className="auth-shell"><ThemeToggle theme={theme} onToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')} /><section className="auth-card"><div className="auth-brand"><ProductBrand expanded iconSize={17} /></div><div className="auth-heading"><span className="repo-kicker"><AppIcon name="states.error" size={12} /> Session check</span><h1>We hit a connection problem</h1><p>{authCheckError}</p></div><button className="auth-submit" onClick={checkAuthentication}><AppIcon name="chrome.refresh" size={15} /> Try again</button></section></main>;
   const toggleTheme = () => {
     document.documentElement.classList.add('theme-switching');
     window.setTimeout(() => document.documentElement.classList.remove('theme-switching'), 360);
     setTheme((current) => current === 'dark' ? 'light' : 'dark');
   };
-  return <QueryClientProvider client={queryClient}><TooltipProvider>{user ? <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}><Router key={user.id} user={user} onLogout={logout} theme={theme} onToggleTheme={toggleTheme} /></WouterRouter> : <AuthScreen onAuthenticated={setUser} theme={theme} onToggleTheme={toggleTheme} />}<Toaster /></TooltipProvider></QueryClientProvider>;
+  const submitAuth = async (authMode: 'login' | 'register', email: string, password: string) => {
+    const result = await apiJson<{ user: SessionUser }>(`/api/auth/${authMode}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+    return result.user;
+  };
+  if (checking) {
+    return (
+      <main className="auth-shell">
+        <AuthBackdrop />
+        <header className="auth-topbar">
+          <div className="auth-topbar-actions">
+            <ThemeToggle theme={theme} onToggle={toggleTheme} />
+          </div>
+        </header>
+        <div className="auth-checking-loader" role="status" aria-live="polite">
+          <AnimatedIcon name="states.running" state="running" mode="loop" size={22} />
+          <span>Restoring workspace session…</span>
+        </div>
+      </main>
+    );
+  }
+  if (authCheckError) {
+    return (
+      <main className="auth-shell">
+        <AuthBackdrop />
+        <header className="auth-topbar">
+          <div className="auth-topbar-actions">
+            <ThemeToggle theme={theme} onToggle={toggleTheme} />
+          </div>
+        </header>
+        <div className="auth-stage">
+          <section className="auth-card auth-liquid-glass">
+            <div className="auth-glass-surface" aria-hidden="true">
+              <div className="auth-glass-bevel" />
+              <div className="auth-glass-meniscus" />
+              <div className="auth-glass-specular" />
+            </div>
+            <div className="auth-card-inner">
+              <div className="auth-brand"><ProductBrand expanded iconSize={18} /></div>
+              <div className="auth-heading">
+                <p className="auth-kicker">Session check</p>
+                <h1>We hit a connection problem</h1>
+                <p className="auth-subtitle">{authCheckError}</p>
+              </div>
+              <div className="auth-form">
+                <button className="auth-submit" onClick={checkAuthentication}>
+                  <AppIcon name="chrome.refresh" size={15} />
+                  <span>Try again</span>
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    );
+  }
+  return (
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        {user ? (
+          <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}>
+            <Router key={user.id} user={user} onLogout={logout} theme={theme} onToggleTheme={toggleTheme} />
+          </WouterRouter>
+        ) : (
+          <AuthScreen
+            onAuthenticated={setUser}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onSubmitAuth={submitAuth}
+            formatError={friendlyAuthError}
+            brand={<ProductBrand expanded iconSize={18} />}
+            themeToggle={<ThemeToggle theme={theme} onToggle={toggleTheme} />}
+          />
+        )}
+        <Toaster />
+      </TooltipProvider>
+    </QueryClientProvider>
+  );
 }
 export default App;
