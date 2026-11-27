@@ -13,6 +13,7 @@ import {
 } from "./browser-policy";
 import type {
   BrowserViewportSpec,
+  CapturedBrowserDownload,
   CloudBrowserPolicyOptions,
   NetworkIntelligenceSnapshot,
 } from "./browser-types";
@@ -142,6 +143,8 @@ export interface LiveSessionRuntime {
   idleTtlMs: number;
   disconnected: boolean;
   creatingExplicitTabCount?: number;
+  pendingCapturedDownloads?: CapturedBrowserDownload[];
+  inFlightDownloadPromises?: Promise<void>[];
 }
 
 export function findInstalledMsPlaywrightShell(): string | null {
@@ -317,13 +320,17 @@ export class BrowserLifecycleManager {
       });
     }
 
+    const policyOptions = input.policyOptions ?? {};
+    const acceptDownloads = Boolean(
+      policyOptions.allowWorkspaceDownloads && policyOptions.downloadRootDir,
+    );
     const contextOptions: Record<string, unknown> = {
       viewport: {
         width: input.viewport.width,
         height: input.viewport.height,
       },
       deviceScaleFactor: input.viewport.deviceScaleFactor,
-      acceptDownloads: false,
+      acceptDownloads,
       ignoreHTTPSErrors: false,
     };
     if (input.storageState) {
@@ -331,7 +338,6 @@ export class BrowserLifecycleManager {
     }
 
     const context = await browser.newContext(contextOptions);
-    const policyOptions = input.policyOptions ?? {};
     const runtime: LiveSessionRuntime = {
       browserSessionId: input.browserSessionId,
       userId: input.userId,
@@ -345,6 +351,8 @@ export class BrowserLifecycleManager {
       idleTtlMs: input.idleTtlMs ?? DEFAULT_IDLE_CONTEXT_TTL_MS,
       disconnected: false,
       creatingExplicitTabCount: 0,
+      pendingCapturedDownloads: [],
+      inFlightDownloadPromises: [],
     };
 
     browser.on?.("disconnected", () => {

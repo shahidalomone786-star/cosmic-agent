@@ -601,6 +601,15 @@ export interface BrowserTracePayload {
   error?: string;
 }
 
+export interface CapturedBrowserDownload {
+  relativePath: string;
+  filename: string;
+  byteLength: number;
+  sha256: string;
+  sourceUrl: string;
+  savedAt: string;
+}
+
 export interface BrowserActionResult {
   ok: boolean;
   status:
@@ -622,6 +631,7 @@ export interface BrowserActionResult {
   recoveryAttempts?: BrowserRecoveryAttempt[];
   approvalRequired?: BrowserApprovalGatePayload;
   handoffRequired?: BrowserHandoffPayload;
+  capturedDownloads?: CapturedBrowserDownload[];
   trace: BrowserTracePayload;
   modelCategory?: ModelRoutingCategory;
   failureClassification?: BrowserFailureClassification;
@@ -683,6 +693,10 @@ export interface CloudBrowserPolicyOptions {
    */
   allowedLocalOrigins?: string[];
   allowHttpForTest?: boolean;
+  allowWorkspaceDownloads?: boolean;
+  downloadRootDir?: string;
+  downloadRelativeBase?: string;
+  maxDownloadBytes?: number;
   maxSessionsPerUser?: number;
   maxTabsPerSession?: number;
   maxActionsPerTask?: number;

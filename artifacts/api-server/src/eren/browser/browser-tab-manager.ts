@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
 import {
   createEmptyNetworkTelemetry,
   type LiveSessionRuntime,
@@ -18,7 +20,26 @@ import {
 } from "./browser-session-storage";
 import type { CloudBrowserTabRecord } from "./browser-types";
 
-export function attachPageTelemetry(tabRuntime: LiveTabRuntime): void {
+const DISALLOWED_BROWSER_DOWNLOAD_EXTENSIONS =
+  /\.(exe|dll|so|dylib|bat|cmd|msi|com|scr|vbs|ps1|sh|bash|zsh|svg|html?|xhtml)$/i;
+const DEFAULT_MAX_BROWSER_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+
+function sanitizeBrowserDownloadFilename(rawName: string): string {
+  const base = path.posix
+    .basename(String(rawName || "").replaceAll("\\", "/"))
+    .replace(/[\0<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  if (!base || base === "." || base === "..") {
+    return `download-${crypto.randomUUID().slice(0, 8)}.bin`;
+  }
+  return base.slice(0, 120);
+}
+
+export function attachPageTelemetry(
+  tabRuntime: LiveTabRuntime,
+  runtime?: LiveSessionRuntime,
+): void {
   const { page, telemetry } = tabRuntime;
   const inflight = new Set<unknown>();
 
@@ -134,17 +155,90 @@ export function attachPageTelemetry(tabRuntime: LiveTabRuntime): void {
 
   page.on("download", (download: any) => {
     try {
-      const suggested =
+      const suggestedRaw =
         typeof download?.suggestedFilename === "function"
           ? String(download.suggestedFilename())
           : "unknown-file";
-      telemetry.blockedRequests = [
-        ...telemetry.blockedRequests.slice(-19),
-        `download blocked: ${scrubUntrustedBrowserText(suggested, 120)}`,
-      ];
-      if (typeof download?.cancel === "function") {
-        void Promise.resolve(download.cancel()).catch(() => undefined);
+      const safeName = sanitizeBrowserDownloadFilename(suggestedRaw);
+      const sourceUrl =
+        typeof download?.url === "function" ? redactUrlSecrets(String(download.url())) : "";
+
+      const policy = runtime?.policyOptions;
+      if (
+        !runtime ||
+        !policy?.allowWorkspaceDownloads ||
+        !policy?.downloadRootDir ||
+        DISALLOWED_BROWSER_DOWNLOAD_EXTENSIONS.test(safeName)
+      ) {
+        telemetry.blockedRequests = [
+          ...telemetry.blockedRequests.slice(-19),
+          `download blocked: ${scrubUntrustedBrowserText(suggestedRaw, 120)}`,
+        ];
+        if (typeof download?.cancel === "function") {
+          void Promise.resolve(download.cancel()).catch(() => undefined);
+        }
+        return;
       }
+
+      const maxBytes = policy.maxDownloadBytes ?? DEFAULT_MAX_BROWSER_DOWNLOAD_BYTES;
+      const rootDir = path.resolve(policy.downloadRootDir);
+      const relBase = (policy.downloadRelativeBase || "downloads")
+        .replaceAll("\\", "/")
+        .replace(/^\/+|\/+$/g, "");
+
+      const task = (async () => {
+        try {
+          await fs.mkdir(rootDir, { recursive: true });
+          const parsed = path.posix.parse(safeName);
+          let candidateName = safeName;
+          let destAbs = path.resolve(rootDir, candidateName);
+          for (let attempt = 1; attempt <= 25; attempt += 1) {
+            const exists = await fs.lstat(destAbs).then(() => true).catch(() => false);
+            if (!exists) break;
+            candidateName = `${parsed.name}-${attempt}${parsed.ext}`;
+            destAbs = path.resolve(rootDir, candidateName);
+          }
+          if (!destAbs.startsWith(`${rootDir}${path.sep}`)) {
+            throw new Error("Download destination escapes confined workspace directory.");
+          }
+          if (typeof download?.saveAs !== "function") {
+            throw new Error("Download object does not support saveAs.");
+          }
+          await download.saveAs(destAbs);
+          const stat = await fs.lstat(destAbs);
+          if (stat.size > maxBytes) {
+            await fs.unlink(destAbs).catch(() => undefined);
+            telemetry.blockedRequests = [
+              ...telemetry.blockedRequests.slice(-19),
+              `download blocked (exceeded max bytes): ${scrubUntrustedBrowserText(candidateName, 120)}`,
+            ];
+            return;
+          }
+          const buf = await fs.readFile(destAbs);
+          const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+          const relativePath = relBase ? `${relBase}/${candidateName}` : candidateName;
+          runtime.pendingCapturedDownloads = [
+            ...(runtime.pendingCapturedDownloads ?? []).slice(-19),
+            {
+              relativePath,
+              filename: candidateName,
+              byteLength: buf.byteLength,
+              sha256,
+              sourceUrl,
+              savedAt: new Date().toISOString(),
+            },
+          ];
+        } catch (err) {
+          telemetry.blockedRequests = [
+            ...telemetry.blockedRequests.slice(-19),
+            `download failed: ${scrubUntrustedBrowserText(err instanceof Error ? err.message : String(err), 120)}`,
+          ];
+        }
+      })();
+      runtime.inFlightDownloadPromises = [
+        ...(runtime.inFlightDownloadPromises ?? []),
+        task,
+      ];
     } catch {
       // ignore
     }
@@ -208,7 +302,7 @@ export async function createBrowserTab(input: {
     telemetry: createEmptyNetworkTelemetry(),
     history: [],
   };
-  attachPageTelemetry(tabRuntime);
+  attachPageTelemetry(tabRuntime, input.runtime);
   input.runtime.tabs.set(tabId, tabRuntime);
 
   const activate = input.activate !== false || !input.runtime.activeTabId;
@@ -256,7 +350,7 @@ export async function registerPopupPageAsTab(
     telemetry: createEmptyNetworkTelemetry(),
     history: [],
   };
-  attachPageTelemetry(tabRuntime);
+  attachPageTelemetry(tabRuntime, runtime);
   runtime.tabs.set(tabId, tabRuntime);
   runtime.activeTabId = tabId;
   await syncTabRecord(runtime, tabId);
