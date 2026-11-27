@@ -68,4 +68,5 @@ artifacts/**/.cosmic-workspaces/
 .cosmic-workspaces/
 .cosmic-data/
 .vendor/
+.aistudio/
 bun.lock
