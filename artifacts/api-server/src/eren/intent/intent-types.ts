@@ -2,11 +2,46 @@ import type { ActionRiskTier, ExecutionChannel, ModelRoutingCategory } from "@wo
 import type { UniversalCapability } from "../capabilities";
 import type { WorkflowDomain, WorkflowPlan } from "../workflows/types";
 
+export type UnifiedEnvironment =
+  | "CLOUD_BROWSER"
+  | "ANDROID_WEB_BRIDGE"
+  | "ANDROID_DEVICE_HOST"
+  | "MCP"
+  | "OFFICIAL_INTEGRATION"
+  | "HUMAN_HANDOFF";
+
 export type IntentCategory =
   | "conversational"
   | "informational"
   | "exploratory"
   | "actionable";
+
+export type ErenExecutionGateToolScope =
+  | "none"
+  | "workspace_and_browser"
+  | "clarify_only";
+
+export interface ErenExecutionGateResult {
+  executionAllowed: boolean;
+  requiresClarification: boolean;
+  clarifyingQuestion: string | null;
+  category: IntentCategory;
+  toolScope: ErenExecutionGateToolScope;
+  targetSurface:
+    | "none"
+    | "workspace"
+    | "browser"
+    | "android_pwa"
+    | "android_device"
+    | "mcp"
+    | "official_integration";
+  isExplicitBrowserRequest: boolean;
+  isExplicitAndroidPwaRequest: boolean;
+  isExplicitAndroidDeviceRequest?: boolean;
+  requiresApproval: boolean;
+  reason: string;
+  modelCategoryUsed: ModelRoutingCategory;
+}
 
 export interface IntentClassification {
   category: IntentCategory;
@@ -21,6 +56,10 @@ export interface IntentClassification {
   requiresDeleteOrPurchase: boolean;
   hasBypassRequest: boolean;
   targetsThirdPartyNativeApp: boolean;
+  isExplicitVisualBrowserIntent?: boolean;
+  isExplicitAndroidPwaIntent?: boolean;
+  isExplicitAndroidDeviceIntent?: boolean;
+  isUnderspecifiedTask?: boolean;
   keywords: string[];
   modelCategoryUsed: ModelRoutingCategory;
   reason: string;
@@ -32,6 +71,7 @@ export interface AmbiguityResolution {
   handoffReason: string | null;
   missingIntegrationProvider?: string;
   suggestedChannel?: ExecutionChannel;
+  suggestedUnifiedEnvironment?: UnifiedEnvironment;
 }
 
 export interface CapabilityMatch {
@@ -47,9 +87,11 @@ export interface HybridExecutionPolicyDecision {
     | "cloud_browser_dom"
     | "cloud_browser_vision"
     | "android_web_bridge"
+    | "android_device_host"
     | "human_handoff"
     | "blocked";
   preferredChannel: ExecutionChannel;
+  unifiedEnvironment?: UnifiedEnvironment;
   observationMode: "dom_only" | "screenshot_and_vision" | "none";
   requiresApproval: boolean;
   riskTier: ActionRiskTier;

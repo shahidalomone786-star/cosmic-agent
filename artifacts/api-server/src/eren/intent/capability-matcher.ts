@@ -11,6 +11,8 @@ function channelPreferenceScore(channel: ExecutionChannel): number {
       return 40;
     case "MCP":
       return 32;
+    case "ANDROID_DEVICE_HOST":
+      return 28;
     case "CLOUD_BROWSER":
       return 24;
     case "ANDROID_WEB_BRIDGE":
@@ -32,10 +34,22 @@ export function matchCapabilitiesForIntent(input: {
   }
 
   const lower = input.prompt.toLowerCase();
+  const isWorkspaceTargeted =
+    /\b(workspace|repo|repository|code|codebase|package\.json|file|files|terminal|run_check|undo|visual\s+qa|functional\s+qa|memory|eren\.md)\b/i.test(
+      lower,
+    );
   const scored: CapabilityMatch[] = [];
 
   for (const cap of discovery.capabilities) {
     if (cap.availability === "unavailable") continue;
+    // Never let internal Eren workspace tools (mis-tagged as OFFICIAL_API) hijack external web/social/browser tasks,
+    // except explicit ANDROID_DEVICE_HOST native Android tools when operating an Android device.
+    if (
+      cap.sourceKind === "native_eren" &&
+      !isWorkspaceTargeted
+    ) {
+      continue;
+    }
 
     let score = channelPreferenceScore(cap.executionChannel);
     const reasons: string[] = [];
@@ -51,21 +65,58 @@ export function matchCapabilitiesForIntent(input: {
       reasons.push("requires OAuth/credentials");
     }
 
+    if (
+      classification.isExplicitAndroidDeviceIntent &&
+      cap.executionChannel === "ANDROID_DEVICE_HOST"
+    ) {
+      score += 85;
+      reasons.push("explicit Android Device Host execution fit");
+      if (cap.id === "android_device.act" || cap.id === "android_device.task" || cap.id === "eren.open_app") {
+        score += 15;
+      }
+    }
+
+    // Visual UI / browser prioritization
+    if (
+      classification.isExplicitVisualBrowserIntent &&
+      !classification.isExplicitAndroidDeviceIntent &&
+      cap.executionChannel === "CLOUD_BROWSER"
+    ) {
+      score += 65;
+      reasons.push("visual Cloud Browser UI execution fit");
+      if (cap.id.includes("computer_use")) {
+        score += 20;
+      }
+      if (/\b(form|fill|bharo|submit)\b/i.test(lower) && cap.id.includes("form_submit")) {
+        score += 25;
+      }
+    }
+
+    if (
+      classification.isExplicitAndroidPwaIntent &&
+      cap.executionChannel === "ANDROID_WEB_BRIDGE"
+    ) {
+      score += 70;
+      reasons.push("explicit Android Chrome PWA Web Bridge fit");
+    }
+
     // Domain alignment
-    if (classification.domain === "research" && cap.id.includes("research")) {
+    if (classification.domain === "research" && (cap.id.includes("research") || cap.id.includes("computer_use"))) {
       score += 45;
       reasons.push("research/comparison fit");
     }
     if (
       classification.domain === "content_creation" &&
-      (cap.id.includes("content_draft") || cap.id.includes("instagram_pro"))
+      (cap.id.includes("content_draft") || cap.id.includes("instagram_pro") || (classification.isExplicitVisualBrowserIntent && cap.id.includes("computer_use")))
     ) {
       score += 45;
       reasons.push("content drafting/publishing fit");
     }
     if (
       classification.domain === "communication" &&
-      (cap.id.includes("comms") || cap.id === "human_handoff.request_action")
+      (cap.id.includes("comms") ||
+        cap.id === "human_handoff.request_action" ||
+        (classification.isExplicitVisualBrowserIntent && cap.id.includes("computer_use")))
     ) {
       score += 40;
       reasons.push("communication workflow fit");
