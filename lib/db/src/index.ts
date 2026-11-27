@@ -652,7 +652,15 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 item.serverId &&
                 item.toolName &&
                 r.serverId === item.serverId &&
-                r.toolName === item.toolName),
+                r.toolName === item.toolName) ||
+              (tableName === "android_pairing_codes" &&
+                item.codeHash &&
+                r.codeHash === item.codeHash) ||
+              (tableName === "android_devices" &&
+                item.hostId &&
+                item.serial &&
+                r.hostId === item.hostId &&
+                r.serial === item.serial),
           );
           if (existingIdx >= 0) {
             if (conflictSet) {
@@ -793,6 +801,10 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 "eren_mcp_audit_logs",
                 "eren_mcp_tools",
                 "eren_mcp_servers",
+                "android_observations",
+                "android_devices",
+                "android_device_hosts",
+                "android_pairing_codes",
               ]) {
                 const childRows = tables.get(childTableName);
                 if (!childRows) continue;
@@ -800,6 +812,23 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                   if (childRows[j]?.ownerId === del.id || childRows[j]?.userId === del.id) {
                     childRows.splice(j, 1);
                   }
+                }
+              }
+            }
+            if (tableName === "android_device_hosts" && del?.id) {
+              for (const childTableName of ["android_devices", "android_observations"]) {
+                const childRows = tables.get(childTableName);
+                if (!childRows) continue;
+                for (let j = childRows.length - 1; j >= 0; j -= 1) {
+                  if (childRows[j]?.hostId === del.id) childRows.splice(j, 1);
+                }
+              }
+            }
+            if (tableName === "android_devices" && del?.id) {
+              const obsRows = tables.get("android_observations");
+              if (obsRows) {
+                for (let j = obsRows.length - 1; j >= 0; j -= 1) {
+                  if (obsRows[j]?.deviceId === del.id) obsRows.splice(j, 1);
                 }
               }
             }
