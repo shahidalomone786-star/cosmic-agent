@@ -3,6 +3,7 @@ import {
   createLiveStreamWebSocketUpgradeHandler,
   defaultCloudBrowserManager,
 } from "./eren/browser";
+import { handleAndroidDeviceWebSocketUpgrade } from "./eren/android";
 import {
   recoverInterruptedMobileAutonomyTasks,
   startMobileAutonomyWorker,
@@ -125,6 +126,9 @@ const handleCloudBrowserLiveWebSocketUpgrade =
   createLiveStreamWebSocketUpgradeHandler(defaultCloudBrowserManager.liveStream);
 
 server.on("upgrade", (req, socket, head) => {
+  if (handleAndroidDeviceWebSocketUpgrade(req, socket as net.Socket, head)) {
+    return;
+  }
   if (handleCloudBrowserLiveWebSocketUpgrade(req, socket as net.Socket, head)) {
     return;
   }

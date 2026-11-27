@@ -11,6 +11,9 @@ import {
   listErenSessions,
   lookupPersistedClientSession,
   lookupRecentConvPromptSession,
+  pauseErenSession,
+  persistErenSession,
+  resolveErenSessionPopup,
   resumeErenSession,
   startErenSession,
   subscribeErenSessionEvents,
@@ -19,7 +22,9 @@ import {
   acquireProjectLock,
   releaseProjectLock,
 } from "../eren/eren-service";
-import type { ErenSessionState } from "../eren/eren-types";
+import { getErenLiveStatusSnapshot } from "../eren/popup-orchestrator";
+import type { ErenPopupResolution, ErenSessionState } from "../eren/eren-types";
+import { evaluateErenExecutionGate } from "../eren/intent";
 import {
   runCommand,
   startProcessWithPort,
@@ -47,7 +52,15 @@ import {
 import { getFreeCodingModel } from "@workspace/api-zod";
 import { EREN_DEFAULT_MODEL, type ErenFollowUpContextTurn } from "../eren/eren-types";
 import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
-import { createMobileAutonomyTask } from "../mobile-autonomy";
+import {
+  createMobileAutonomyTask,
+  getMobileAutonomyTaskDetail,
+} from "../mobile-autonomy";
+import {
+  advanceWorkflowExecution,
+  createAutonomousWorkflow,
+} from "../eren/workflows/workflow-orchestrator";
+import type { WorkflowDomain } from "../eren/workflows/types";
 
 const router: IRouter = Router();
 
@@ -280,6 +293,7 @@ router.post("/eren/sessions", async (req, res) => {
         model,
         priorTurns,
         clientRequestId,
+        config: { enableModelRouting: true },
       });
 
       const {
@@ -340,19 +354,82 @@ router.post("/eren/sessions", async (req, res) => {
         req.body?.sourceSurface === "website"
           ? req.body.sourceSurface
           : "website";
+      const rawWorkflowSpec =
+        req.body?.workflowSpec &&
+        typeof req.body.workflowSpec === "object" &&
+        !Array.isArray(req.body.workflowSpec)
+          ? (req.body.workflowSpec as Record<string, unknown>)
+          : null;
+      const executionGate = evaluateErenExecutionGate(task);
       let syncedAutonomyTask = null;
-      if (syncAutonomyTask && !deduplicated) {
+      let syncedWorkflow = null;
+      if (
+        syncAutonomyTask &&
+        !deduplicated &&
+        executionGate.executionAllowed &&
+        !executionGate.requiresClarification
+      ) {
         try {
-          syncedAutonomyTask = await createMobileAutonomyTask({
-            userId,
-            projectId,
-            title: task.slice(0, 120),
-            goal: task,
-            sourceSurface: requestedSourceSurface,
-            erenSessionId: session.id,
-            executionMode: "eren_loop",
-            autoExecute: false,
-          });
+          if (rawWorkflowSpec) {
+            const wfObjective =
+              typeof rawWorkflowSpec.objective === "string" && rawWorkflowSpec.objective.trim()
+                ? rawWorkflowSpec.objective.trim()
+                : task;
+            const createdWf = await createAutonomousWorkflow({
+              userId,
+              projectId,
+              erenSessionId: session.id,
+              sourceSurface: requestedSourceSurface,
+              title:
+                typeof rawWorkflowSpec.title === "string" && rawWorkflowSpec.title.trim()
+                  ? rawWorkflowSpec.title.trim()
+                  : undefined,
+              objective: wfObjective,
+              domain:
+                typeof rawWorkflowSpec.domain === "string"
+                  ? (rawWorkflowSpec.domain as WorkflowDomain)
+                  : undefined,
+              urls: Array.isArray(rawWorkflowSpec.urls)
+                ? rawWorkflowSpec.urls.filter((u: unknown): u is string => typeof u === "string")
+                : undefined,
+              targetUrl:
+                typeof rawWorkflowSpec.targetUrl === "string" && rawWorkflowSpec.targetUrl.trim()
+                  ? rawWorkflowSpec.targetUrl.trim()
+                  : undefined,
+              publishRequested: rawWorkflowSpec.publishRequested === true,
+              sendRequested: rawWorkflowSpec.sendRequested === true,
+              maxRuntimeMs:
+                typeof rawWorkflowSpec.maxRuntimeMs === "number"
+                  ? rawWorkflowSpec.maxRuntimeMs
+                  : undefined,
+            });
+            syncedWorkflow =
+              rawWorkflowSpec.autoExecute !== false
+                ? await advanceWorkflowExecution({
+                    userId,
+                    workflowId: createdWf.workflow.workflowId,
+                  })
+                : createdWf.workflow;
+            const wfTaskDetail = await getMobileAutonomyTaskDetail(userId, createdWf.taskId);
+            if (wfTaskDetail) {
+              syncedAutonomyTask = wfTaskDetail;
+            }
+            session.activeAutonomyTaskId = createdWf.taskId;
+            await persistErenSession(session);
+          } else {
+            syncedAutonomyTask = await createMobileAutonomyTask({
+              userId,
+              projectId,
+              title: task.slice(0, 120),
+              goal: task,
+              sourceSurface: requestedSourceSurface,
+              erenSessionId: session.id,
+              executionMode: "eren_loop",
+              autoExecute: false,
+            });
+            session.activeAutonomyTaskId = syncedAutonomyTask.task.id;
+            await persistErenSession(session);
+          }
         } catch {
           // Non-fatal: Eren session still succeeds independently
         }
@@ -368,6 +445,7 @@ router.post("/eren/sessions", async (req, res) => {
         clientRequestId,
         session,
         ...(syncedAutonomyTask ? { syncedAutonomyTask } : {}),
+        ...(syncedWorkflow ? { syncedWorkflow } : {}),
       });
     } catch (innerError) {
       if (conversationLockKey && lockConvId) {
@@ -408,6 +486,53 @@ router.get("/eren/sessions", async (req, res) => {
   res.json(redactSecretsInObject({ sessions }));
 });
 
+function deriveSessionObservability(s: ErenSessionState) {
+  const executionState =
+    s.status === "completed"
+      ? "completed"
+      : s.status === "failed" || s.status === "cancelled" || s.status === "interrupted"
+        ? "failed"
+        : s.status === "waiting_for_user" || s.status === "paused"
+          ? "blocked"
+          : "active";
+  const latestQa =
+    s.functionalQaRuns && s.functionalQaRuns.length > 0
+      ? s.functionalQaRuns[s.functionalQaRuns.length - 1]
+      : undefined;
+  const qaVerdict = latestQa
+    ? latestQa.verdict ??
+      (latestQa.verification_status === "NOT_VERIFIED"
+        ? "NOT_VERIFIED"
+        : latestQa.status === "passed"
+          ? "PASS"
+          : latestQa.status === "blocked"
+            ? "BLOCKED"
+            : "FAIL")
+    : undefined;
+  const toolCallCount =
+    s.toolCallCount ??
+    s.usage.toolCallCount ??
+    s.events.filter((ev) => ev.type === "tool_started").length;
+  const estimatedCostUsd = s.estimatedCostUsd ?? s.usage.estimatedCostUsd ?? 0;
+  return {
+    executionState,
+    ...(qaVerdict ? { qaVerdict } : {}),
+    toolCallCount,
+    estimatedCostUsd,
+    modelRoutingDecisions: s.modelRoutingDecisions ?? [],
+    recoveryAttempts: s.recoveryAttempts ?? [],
+    ...(s.executionGate ? { executionGate: s.executionGate } : {}),
+    ...(s.activeEnvironment ? { activeEnvironment: s.activeEnvironment } : {}),
+    ...(s.unifiedEnvironment ? { unifiedEnvironment: s.unifiedEnvironment } : {}),
+    ...(s.activeBrowserSessionId ? { activeBrowserSessionId: s.activeBrowserSessionId } : {}),
+    ...(s.activeTabId ? { activeTabId: s.activeTabId } : {}),
+    ...(s.latestBrowserUrl ? { latestBrowserUrl: s.latestBrowserUrl } : {}),
+    ...(s.latestScreenshotId !== undefined ? { latestScreenshotId: s.latestScreenshotId } : {}),
+    ...(s.latestVerificationStatus ? { latestVerificationStatus: s.latestVerificationStatus } : {}),
+    ...(s.activeAutonomyTaskId ? { activeAutonomyTaskId: s.activeAutonomyTaskId } : {}),
+  };
+}
+
 // GET /api/eren/sessions/:sessionId -> get session & trace (works after refresh or restart)
 router.get("/eren/sessions/:sessionId", async (req, res) => {
   const userId = requireUserId(req, res);
@@ -418,9 +543,11 @@ router.get("/eren/sessions/:sessionId", async (req, res) => {
     res.status(404).json({ error: "Eren session not found." });
     return;
   }
+  const obs = deriveSessionObservability(session);
   res.json(
     redactSecretsInObject({
       session,
+      ...obs,
       trace: session.events,
       events: session.events,
       narrationLog: session.narrationLog,
@@ -428,7 +555,11 @@ router.get("/eren/sessions/:sessionId", async (req, res) => {
       visualQaRuns: session.visualQaRuns ?? [],
       functionalQaRuns: session.functionalQaRuns ?? [],
       memoryAttribution: session.memoryAttribution,
-      usage: session.usage,
+      usage: {
+        ...session.usage,
+        toolCallCount: obs.toolCallCount,
+        estimatedCostUsd: obs.estimatedCostUsd,
+      },
     }),
   );
 });
@@ -443,6 +574,7 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
     res.status(404).json({ error: "Eren session not found." });
     return;
   }
+  const obs = deriveSessionObservability(session);
   res.json(
     redactSecretsInObject({
       sessionId: session.id,
@@ -451,6 +583,7 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
       conversationId: session.conversationId,
       turnOrder: session.turnOrder,
       status: session.status,
+      ...obs,
       model: session.model,
       requestedModel: session.requestedModel ?? session.model,
       effectiveModel: session.effectiveModel ?? session.model,
@@ -462,9 +595,16 @@ router.get("/eren/sessions/:sessionId/trace", async (req, res) => {
       pausedAt: session.pausedAt,
       pauseReason: session.pauseReason,
       pendingQuestion: session.pendingQuestion,
+      pendingPopup: session.pendingPopup,
+      popupQueueLength: session.popupQueue?.length ?? 0,
+      resolvedPopups: session.resolvedPopups ?? [],
       plan: session.plan,
       undoAvailable: session.canUndo,
-      usage: session.usage,
+      usage: {
+        ...session.usage,
+        toolCallCount: obs.toolCallCount,
+        estimatedCostUsd: obs.estimatedCostUsd,
+      },
       narrationLog: session.narrationLog,
       summary: session.summary,
       changedFiles: session.changedFiles,
@@ -497,21 +637,26 @@ router.get("/eren/conversations/:conversationId", async (req, res) => {
       seenIds.add(s.id);
       return true;
     })
-    .map((s) => ({
-      ...s,
-      sessionId: s.id,
-      undoAvailable: s.canUndo,
-      usage: {
-        ...s.usage,
-        cachedTokens: s.usage.cachedTokens ?? 0,
-        turnCount: s.usage.turns ?? 0,
-        toolCallCount: s.events.filter((ev) => ev.type === "tool_started").length,
-        durationMs:
-          s.completedAt && s.createdAt
-            ? Math.max(0, Date.parse(s.completedAt) - Date.parse(s.createdAt))
-            : Math.max(0, Date.parse(s.updatedAt) - Date.parse(s.createdAt)),
-      },
-    }));
+    .map((s) => {
+      const obs = deriveSessionObservability(s);
+      return {
+        ...s,
+        sessionId: s.id,
+        undoAvailable: s.canUndo,
+        ...obs,
+        usage: {
+          ...s.usage,
+          cachedTokens: s.usage.cachedTokens ?? 0,
+          turnCount: s.usage.turns ?? 0,
+          toolCallCount: obs.toolCallCount,
+          estimatedCostUsd: obs.estimatedCostUsd,
+          durationMs:
+            s.completedAt && s.createdAt
+              ? Math.max(0, Date.parse(s.completedAt) - Date.parse(s.createdAt))
+              : Math.max(0, Date.parse(s.updatedAt) - Date.parse(s.createdAt)),
+        },
+      };
+    });
 
   res.json(
     redactSecretsInObject({
@@ -520,6 +665,42 @@ router.get("/eren/conversations/:conversationId", async (req, res) => {
       runs: turns,
     }),
   );
+});
+
+// POST /api/eren/sessions/:sessionId/pause -> pause active run
+router.post("/eren/sessions/:sessionId/pause", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const reason =
+    typeof req.body?.reason === "string" && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : undefined;
+
+  try {
+    const session = await pauseErenSession({
+      ownerId: userId,
+      sessionId: req.params.sessionId,
+      reason,
+    });
+    if (!session) {
+      res.status(404).json({ error: "Eren session not found." });
+      return;
+    }
+    res.json({
+      sessionId: session.id,
+      status: session.status,
+      session,
+    });
+  } catch (error) {
+    if (error instanceof ErenError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    const message =
+      error instanceof Error ? error.message : "Failed to pause Eren session.";
+    res.status(400).json({ error: redactSecrets(message) });
+  }
 });
 
 // POST /api/eren/sessions/:sessionId/resume -> resume a paused run
@@ -531,6 +712,7 @@ router.post("/eren/sessions/:sessionId/resume", async (req, res) => {
     const { session } = await resumeErenSession({
       ownerId: userId,
       sessionId: req.params.sessionId,
+      config: { enableModelRouting: true },
     });
 
     res.json({
@@ -566,6 +748,7 @@ router.post("/eren/sessions/:sessionId/answer", async (req, res) => {
       ownerId: userId,
       sessionId: req.params.sessionId,
       answer,
+      config: { enableModelRouting: true },
     });
     res.status(200).json({
       sessionId: session.id,
@@ -580,6 +763,86 @@ router.post("/eren/sessions/:sessionId/answer", async (req, res) => {
     const message =
       error instanceof Error ? error.message : "Failed to submit answer.";
     res.status(400).json({ error: message });
+  }
+});
+
+// GET /api/eren/status/live -> real backend connection status for Android Host, Cloud Browser, AI Providers, MCP, Integrations, Permissions
+router.get("/eren/status/live", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  try {
+    res.setHeader("Cache-Control", "no-store");
+    const snapshot = await getErenLiveStatusSnapshot(userId);
+    res.status(200).json(redactSecretsInObject(snapshot));
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to inspect live subsystem status.";
+    res.status(500).json({ error: redactSecrets(message) });
+  }
+});
+
+// POST /api/eren/sessions/:sessionId/popup-resolve -> resolve contextual popup (sanitized, never accepts raw secrets) and resume original task
+router.post("/eren/sessions/:sessionId/popup-resolve", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const popupId =
+    typeof req.body?.popupId === "string" ? req.body.popupId.trim() : "";
+  if (!popupId) {
+    res.status(400).json({ error: "popupId is required.", code: "invalid_request" });
+    return;
+  }
+  const rawStatus = req.body?.status;
+  const status: ErenPopupResolution["status"] =
+    rawStatus === "completed" || rawStatus === "cancelled" || rawStatus === "failed"
+      ? rawStatus
+      : "cancelled";
+
+  try {
+    const { session } = await resolveErenSessionPopup({
+      ownerId: userId,
+      sessionId: req.params.sessionId,
+      resolution: {
+        popupId,
+        popupType:
+          typeof req.body?.popupType === "string"
+            ? (req.body.popupType as ErenPopupResolution["popupType"])
+            : undefined,
+        status,
+        verified: req.body?.verified === true,
+        summary:
+          typeof req.body?.summary === "string" ? req.body.summary : undefined,
+        unavailableReason:
+          typeof req.body?.unavailableReason === "string"
+            ? req.body.unavailableReason
+            : undefined,
+        result:
+          req.body?.result &&
+          typeof req.body.result === "object" &&
+          !Array.isArray(req.body.result)
+            ? (req.body.result as Record<string, unknown>)
+            : undefined,
+      },
+      config: { enableModelRouting: true },
+    });
+    res.status(200).json(
+      redactSecretsInObject({
+        sessionId: session.id,
+        status: session.status,
+        pendingPopup: session.pendingPopup ?? null,
+        popupQueueLength: session.popupQueue?.length ?? 0,
+        session,
+      }),
+    );
+  } catch (error) {
+    if (error instanceof ErenError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    const message =
+      error instanceof Error ? error.message : "Failed to resolve popup.";
+    res.status(400).json({ error: redactSecrets(message) });
   }
 });
 
@@ -1052,6 +1315,11 @@ router.post("/eren/preview/dev-server/start", async (req, res) => {
       running: true,
       name: existing.name,
       port: existing.port,
+      pid: existing.pid,
+      state: existing.state,
+      healthStatus: existing.healthStatus,
+      restartCount: existing.restartCount,
+      ...(existing.lastRestartAt ? { lastRestartAt: existing.lastRestartAt } : {}),
       logs: existing.logs,
     });
     return;
@@ -1066,11 +1334,7 @@ router.post("/eren/preview/dev-server/start", async (req, res) => {
     return;
   }
 
-  const scriptCmd = info.devScriptCommand ?? "";
-  const isVite = /\bvite\b/i.test(scriptCmd) && !/--port\b/.test(scriptCmd);
-  const runCmd = isVite
-    ? `npm run ${info.devScriptName} -- --port $PORT --host 127.0.0.1`
-    : `npm run ${info.devScriptName}`;
+  const runCmd = `npm run ${info.devScriptName}`;
 
   try {
     const started = await startProcessWithPort({
@@ -1078,12 +1342,17 @@ router.post("/eren/preview/dev-server/start", async (req, res) => {
       projectId: access.projectId,
       name: "eren-preview-dev",
       command: runCmd,
+      isPreviewServer: true,
     });
     res.status(200).json({
       running: true,
       name: started.name,
       port: started.port,
       pid: started.pid,
+      state: started.state,
+      healthStatus: started.healthStatus,
+      restartCount: started.restartCount,
+      executedCommand: started.executedCommand,
     });
   } catch (error) {
     res.status(400).json({

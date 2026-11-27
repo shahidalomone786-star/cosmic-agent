@@ -19,6 +19,7 @@ import mobileAutonomyRouter from "./mobile-autonomy";
 import cloudBrowserRouter from "./cloud-browser";
 import memoryRouter from "./memory";
 import mcpStoreRouter from "./mcp-store";
+import androidDeviceRouter from "./android-device";
 
 const router: IRouter = Router();
 
@@ -41,6 +42,7 @@ router.use(mobileAutonomyRouter);
 router.use(cloudBrowserRouter);
 router.use(memoryRouter);
 router.use(mcpStoreRouter);
+router.use(androidDeviceRouter);
 
 router.use((req, res, next) => {
   if (!req.path.startsWith("/preview")) { next(); return; }

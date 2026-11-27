@@ -1,6 +1,6 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { requireAuthenticatedUser } from "../middlewares/auth-middleware";
-import { createWorkspaceDirectory, ensureWorkspace, inspectWorkspace, listWorkspace, readWorkspaceFile, removeWorkspacePath, renameWorkspacePath, searchWorkspace, writeWorkspaceFile } from "../workspace/local-workspace";
+import { createWorkspaceDirectory, ensureWorkspace, getWorkspaceAssetFile, inspectWorkspace, listWorkspace, readWorkspaceFile, removeWorkspacePath, renameWorkspacePath, searchWorkspace, writeWorkspaceFile } from "../workspace/local-workspace";
 import { createLocalProposal, reviewLocalProposal, validateLocalProposal } from "../workspace/local-proposal";
 import { providerManager } from "../ai/provider-manager";
 import { registerProposal } from "../repository/patch-executor";
@@ -91,6 +91,25 @@ router.post("/workspace/:projectId/file", async (req, res) => {
 router.get("/workspace/:projectId/file", async (req, res) => {
   try { const a = await access(req, res); if (!a) return; res.json(await readWorkspaceFile(a.ownerId, a.projectId, String(req.query.path ?? ""))); }
   catch (error) { res.status(404).json({ error: error instanceof Error ? error.message : "File could not be read." }); }
+});
+router.get("/workspace/:projectId/file/raw", async (req, res) => {
+  try {
+    const a = await access(req, res);
+    if (!a) return;
+    const rawPath = typeof req.query.path === "string" ? req.query.path : "";
+    const asset = await getWorkspaceAssetFile(a.ownerId, a.projectId, rawPath);
+    const wantsInline = req.query.inline === "1" || req.query.inline === "true";
+    const disposition = wantsInline && asset.isSafeInlineMedia ? "inline" : "attachment";
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Type", asset.mimeType);
+    res.setHeader("Content-Disposition", `${disposition}; filename="${asset.filename}"`);
+    res.sendFile(asset.absolute);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "File could not be downloaded.";
+    const status = /unsafe|rejected|escaped/i.test(msg) ? 400 : 404;
+    res.status(status).json({ error: msg });
+  }
 });
 router.delete("/workspace/:projectId/file", async (req, res) => {
   try { const a = await access(req, res, true); if (!a) return; await recordGovernanceAudit({ userId: user(req), workspaceId: a.workspaceId, action: "workspace.file.delete", resourceType: "file", resourceId: String(req.query.path ?? ""), status: "completed" }); await removeWorkspacePath(a.ownerId, a.projectId, String(req.query.path ?? "")); res.json({ status: "deleted", path: req.query.path }); }
