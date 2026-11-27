@@ -391,24 +391,14 @@ test('ErenTranscriptView renders mid-run steer input while running', () => {
   assert.match(html, /data-testid="button-eren-steer"/);
 });
 
-test('ErenTranscriptView shows "Terminal: shell (trusted instance)" banner only in shell mode', () => {
-  const shellHtml = renderToStaticMarkup(
+test('ErenTranscriptView keeps chat clean without rendering the Terminal: shell (trusted instance) status banner', () => {
+  const html = renderToStaticMarkup(
     createElement(ErenTranscriptView, {
       trace: sampleCompletedTrace,
-      terminalMode: 'shell',
     }),
   );
-  assert.match(shellHtml, /data-testid="terminal-mode-banner"/);
-  assert.match(shellHtml, /Terminal: shell \(trusted instance\)/);
-
-  const checksHtml = renderToStaticMarkup(
-    createElement(ErenTranscriptView, {
-      trace: sampleCompletedTrace,
-      terminalMode: 'checks',
-    }),
-  );
-  assert.doesNotMatch(checksHtml, /data-testid="terminal-mode-banner"/);
-  assert.doesNotMatch(checksHtml, /Terminal: shell \(trusted instance\)/);
+  assert.doesNotMatch(html, /data-testid="terminal-mode-banner"/);
+  assert.doesNotMatch(html, /Terminal: shell \(trusted instance\)/);
 });
 
 test('dedupeErenEvents deduplicates by (sessionId, seq) across StrictMode double mount and SSE Last-Event-ID reconnect', () => {
@@ -1609,3 +1599,235 @@ test('EREN FUNCTIONAL QA UI: renders milestones, run_functional_qa rows, and Fun
     }
   }
 });
+
+test('EREN Phase 7 UI: ErenTranscriptView renders execution state, QA verdict, estimated cost, routing decisions, and recovery attempts', () => {
+  const phase7Trace = {
+    ...sampleCompletedTrace,
+    sessionId: 'eren-p7-obs',
+    executionState: 'completed',
+    qaVerdict: 'PASS',
+    usage: {
+      ...sampleCompletedTrace.usage,
+      estimatedCostUsd: 0.0425,
+    },
+    modelRoutingDecisions: [
+      {
+        turn: 1,
+        selectedCategory: 'flash_lite',
+        selectedModelId: 'gemini-3.5-flash-lite',
+        reason: 'Low-complexity inspection turn',
+        inputTokens: 1200,
+        outputTokens: 150,
+        estimatedCostMicroUsd: 400,
+        timestamp: '2026-11-25T10:00:01Z',
+      },
+      {
+        turn: 2,
+        selectedCategory: 'pro',
+        selectedModelId: 'gemini-2.5-pro',
+        reason: 'Complex code synthesis turn',
+        inputTokens: 4500,
+        outputTokens: 800,
+        estimatedCostMicroUsd: 42100,
+        timestamp: '2026-11-25T10:00:15Z',
+      },
+    ],
+    recoveryAttempts: [
+      {
+        turn: 2,
+        signature: 'identical_tool_call:read_file',
+        reason: 'identical_tool_call',
+        attempt: 1,
+        action: 'warning',
+        tool: 'read_file',
+        timestamp: '2026-11-25T10:01:00Z',
+      },
+    ],
+    functionalQaRuns: [
+      {
+        id: 'fqa-p7-1',
+        iteration: 1,
+        max_iterations: 3,
+        scope: 'full_app',
+        target_url: 'http://127.0.0.1:4199/',
+        target_source: 'active_dev_server',
+        repair_mode: 'repair_enabled',
+        verification_status: 'REAL',
+        verdict: 'NOT_VERIFIED',
+        status: 'blocked',
+        overall_summary: 'Headless Chromium unavailable.',
+        requirements_tested: [],
+        test_suites: [],
+        failures: [],
+        repairs: [],
+        regressions: [],
+        unverified_requirements: [],
+        cleanup_status: {
+          status: 'not_needed',
+          synthetic_records_created: 0,
+          cleaned_resources: [],
+          remaining_resources: [],
+          notes: [],
+        },
+        should_stop: true,
+        stop_reason: 'browser_unavailable',
+        viewports_checked: [],
+        warnings: [],
+        created_at: '2026-11-25T10:01:30Z',
+        duration_ms: 120,
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: phase7Trace,
+      onOpenFile: () => undefined,
+    }),
+  );
+
+  assert.match(html, /Worked for 2m 14s - 38K tokens/);
+  assert.match(html, /data-testid="text-eren-execution-state"[^>]*>State: completed</);
+  assert.match(html, /data-testid="text-eren-qa-verdict"[^>]*>QA: PASS</);
+  assert.match(html, /data-testid="text-eren-estimated-cost"[^>]*>Est\. cost: \$0\.0425</);
+  assert.match(html, /data-testid="text-eren-model-routes"[^>]*>Model routes: 2 \(gemini-2\.5-pro\)</);
+  assert.match(html, /data-testid="text-eren-recovery-attempts"[^>]*>Recovery attempts: 1</);
+  assert.match(html, /Verdict NOT_VERIFIED/);
+});
+
+test('EREN Phase 7 UI: ErenTranscriptView renders Pause button while running and displays user pauseReason honestly without pretending rate limit', () => {
+  const runningHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: {
+        ...sampleCompletedTrace,
+        status: 'running',
+      },
+      onPause: () => undefined,
+      onStop: () => undefined,
+    }),
+  );
+  assert.match(runningHtml, /data-testid="button-eren-pause"/);
+  assert.match(runningHtml, /Pause/);
+  assert.match(runningHtml, /data-testid="button-eren-stop"/);
+
+  const userPausedHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: {
+        ...sampleCompletedTrace,
+        status: 'paused',
+        pauseReason: 'Paused by user',
+      },
+      onResume: () => undefined,
+      onStop: () => undefined,
+    }),
+  );
+  assert.match(userPausedHtml, /data-testid="status-eren-paused"/);
+  assert.match(userPausedHtml, /Paused: Paused by user/);
+  assert.doesNotMatch(userPausedHtml, /Paused: AI provider rate limit/);
+  assert.match(userPausedHtml, /data-testid="button-eren-resume"/);
+  assert.match(userPausedHtml, /data-testid="button-eren-stop"/);
+
+  const maSource = fs.readFileSync(new URL('../src/pages/mobile-autonomy.tsx', import.meta.url), 'utf8');
+  assert.match(maSource, /\/api\/eren\/sessions/);
+  assert.match(maSource, /syncAutonomyTask:\s*true/);
+});
+
+test('EREN CONTEXTUAL POPUP UI: renders in-chat popup modal, masked password inputs, approval gate, and avoids chat settings redirect', () => {
+  const apiKeyPopup = {
+    popupId: 'popup-key-1',
+    popupType: 'api_key_config',
+    title: 'Configure Gemini API Key',
+    explanation: 'Add and verify a Gemini key inside chat without leaving the conversation.',
+    securityClassification: 'secret_credential',
+    provider: 'gemini',
+    requestedAt: '2026-11-27T00:00:00.000Z',
+    validationRules: {
+      requireBackendVerification: true,
+      confirmButtonLabel: 'Save & Verify Key',
+      cancelButtonLabel: 'Cancel',
+    },
+    requiredFields: [
+      {
+        name: 'provider',
+        label: 'Provider',
+        type: 'select',
+        defaultValue: 'gemini',
+        options: [{ value: 'gemini', label: 'Google Gemini' }],
+      },
+      {
+        name: 'apiKey',
+        label: 'API Key',
+        type: 'password',
+        required: true,
+        sensitive: true,
+        placeholder: 'Paste your API key',
+      },
+    ],
+  };
+
+  const apiKeyHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: {
+        ...sampleCompletedTrace,
+        status: 'waiting_for_user',
+        pendingPopup: apiKeyPopup,
+      },
+      onResolvePopup: () => undefined,
+      onStop: () => undefined,
+    }),
+  );
+
+  assert.match(apiKeyHtml, /data-testid="card-eren-popup-pending"/);
+  assert.match(apiKeyHtml, /data-testid="modal-eren-popup-api_key_config"/);
+  assert.match(apiKeyHtml, /Configure Gemini API Key/);
+  assert.match(apiKeyHtml, /Encrypted Key Vault · Masked &amp; never logged in chat|Encrypted Key Vault/);
+  assert.match(apiKeyHtml, /type="password"[^>]*data-testid="input-eren-popup-apiKey"|data-testid="input-eren-popup-apiKey"[^>]*type="password"/);
+  assert.match(apiKeyHtml, /Save &amp; Verify Key/);
+  assert.match(apiKeyHtml, /Cancel/);
+
+  const approvalHtml = renderToStaticMarkup(
+    createElement(ErenTranscriptView, {
+      trace: {
+        ...sampleCompletedTrace,
+        status: 'waiting_for_user',
+        pendingPopup: {
+          popupId: 'popup-perm-1',
+          popupType: 'permission_approval',
+          title: 'Action Approval Required',
+          explanation: 'Approve external write action.',
+          securityClassification: 'approval_gate',
+          actionSummary: 'Publish release announcement',
+          riskTier: 'high',
+          relatedTool: 'webhook_official',
+          requestedAt: '2026-11-27T00:00:00.000Z',
+          validationRules: {
+            confirmButtonLabel: 'Approve Action',
+            cancelButtonLabel: 'Deny Action',
+          },
+          requiredFields: [],
+        },
+      },
+      onResolvePopup: () => undefined,
+    }),
+  );
+
+  assert.match(approvalHtml, /data-testid="modal-eren-popup-permission_approval"/);
+  assert.match(approvalHtml, /Publish release announcement/);
+  assert.match(approvalHtml, /Approve Action/);
+  assert.match(approvalHtml, /Deny Action/);
+
+  // Verify App.tsx no longer passes out-of-chat setLocation('/settings/api-keys') to Eren chat components
+  const appSource = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(appSource, /<ErenMultiTurnThread[\s\S]{0,1200}onOpenApiKeys=/);
+  assert.doesNotMatch(appSource, /<ErenPanel[\s\S]{0,1200}onOpenApiKeys=/);
+
+  // Verify popup manager routes to real backend secret/pairing/live-status endpoints
+  const popupSource = fs.readFileSync(new URL('../src/components/eren-popup-manager.tsx', import.meta.url), 'utf8');
+  assert.match(popupSource, /\/api\/eren\/status\/live/);
+  assert.match(popupSource, /\/api\/keys/);
+  assert.match(popupSource, /\/api\/eren\/android\/hosts\/pair/);
+  assert.match(popupSource, /\/api\/mcp-store\/servers/);
+  assert.match(popupSource, /\/api\/mobile-autonomy\/integrations/);
+  assert.doesNotMatch(popupSource, /window\.alert|window\.open/);
+});
+

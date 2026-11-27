@@ -204,3 +204,98 @@ test('Files tab highlights changed files and renders read-only FileCodeEditor wh
   assert.match(filesHtml, /Read-only/);
   assert.match(filesHtml, /const ready = true;/);
 });
+
+test('EREN Phase 7 UI: ErenLivePreviewPanel displays dev-server lifecycle telemetry and crash diagnostics', () => {
+  const runningHtml = renderToStaticMarkup(
+    createElement(ErenLivePreviewPanel, {
+      open: true,
+      projectId: 'proj-p7',
+      userId: 'user-1',
+      onDismiss: () => undefined,
+      testInitialState: {
+        token: 'tok-p7',
+        pagePath: 'dashboard.html',
+        status: 'live',
+        consoleEntries: [
+          {
+            id: 'c1',
+            level: 'error',
+            kind: 'error',
+            message: 'Uncaught SecurityError',
+            timestamp: 1000,
+          },
+        ],
+        info: {
+          projectId: 'proj-p7',
+          hasEntryFile: true,
+          entryFiles: ['index.html', 'dashboard.html'],
+          defaultEntryPath: 'index.html',
+          hasDevScript: true,
+          hasStartScript: true,
+          devScriptName: 'dev',
+          terminalMode: 'shell',
+          devServer: {
+            running: true,
+            name: 'dev',
+            port: 4123,
+            startedAt: 1730000000000,
+            state: 'healthy',
+            healthStatus: 'listening',
+            pid: 4821,
+            restartCount: 1,
+            lastRestartAt: 1730000050000,
+          },
+        },
+      },
+    }),
+  );
+
+  assert.match(runningHtml, /Dev server running on port 4123/);
+  assert.match(runningHtml, /data-testid="eren-devserver-lifecycle"/);
+  assert.match(runningHtml, /State: healthy/);
+  assert.match(runningHtml, /Health: listening/);
+  assert.match(runningHtml, /PID: 4821/);
+  assert.match(runningHtml, /Restarts: 1/);
+  assert.match(runningHtml, /Path: \/dashboard\.html/);
+  assert.match(runningHtml, /Console errors: 1/);
+
+  const crashedHtml = renderToStaticMarkup(
+    createElement(ErenLivePreviewPanel, {
+      open: true,
+      projectId: 'proj-p7-crash',
+      userId: 'user-1',
+      onDismiss: () => undefined,
+      testInitialState: {
+        token: 'tok-p7-c',
+        status: 'error',
+        info: {
+          projectId: 'proj-p7-crash',
+          hasEntryFile: false,
+          entryFiles: [],
+          defaultEntryPath: null,
+          hasDevScript: true,
+          hasStartScript: false,
+          devScriptName: 'dev',
+          terminalMode: 'shell',
+          devServer: {
+            running: false,
+            name: 'dev',
+            port: 4124,
+            startedAt: 1730000000000,
+            state: 'crashed',
+            healthStatus: 'unhealthy',
+            exitCode: 1,
+            restartCount: 2,
+            failureReason: 'PORT_MISMATCH (expected 4124, bound 3000)',
+          },
+        },
+      },
+    }),
+  );
+
+  assert.match(crashedHtml, /data-testid="eren-devserver-crash"/);
+  assert.match(crashedHtml, /State: crashed/);
+  assert.match(crashedHtml, /Exit code: 1/);
+  assert.match(crashedHtml, /Restarts: 2/);
+  assert.match(crashedHtml, /PORT_MISMATCH \(expected 4124, bound 3000\)/);
+});
