@@ -650,6 +650,7 @@ export interface ErenBrowserFunctionalQaScenarioInput {
   title: string;
   route?: string;
   viewport?: ErenViewportSpec;
+  allowHttpStatuses?: number[];
   steps: ErenBrowserFunctionalQaStepInput[];
   captureScreenshotOnFailure?: boolean;
 }
@@ -659,6 +660,7 @@ export interface ErenBrowserFunctionalQaScenarioResult {
   suite: string;
   title: string;
   ok: boolean;
+  httpStatus?: number | null;
   viewport: string;
   routeUrl: string;
   finalUrl: string;
@@ -688,6 +690,11 @@ export interface ErenBrowserFunctionalQaScenarioResult {
     horizontalOverflow: boolean;
     scrollWidth: number;
     innerWidth: number;
+    mathCheck?: {
+      hasRenderedMath: boolean;
+      hasUnrenderedMath: boolean;
+      unrenderedTokens: string[];
+    };
   };
   screenshot?: ErenBrowserScreenshotCapture;
   error?: string;
@@ -1477,6 +1484,7 @@ async function main() {
         const context = await createGuardedContext(browser, vpSpec);
         let scOk = true;
         let scError;
+        let initialHttpStatus = null;
         let finalUrl = routeUrl;
         let domSummary = {
           title: "",
@@ -1487,13 +1495,19 @@ async function main() {
           horizontalOverflow: false,
           scrollWidth: 0,
           innerWidth: vpSpec.width,
+          mathCheck: {
+            hasRenderedMath: false,
+            hasUnrenderedMath: false,
+            unrenderedTokens: [],
+          },
         };
         let failureScreenshot;
 
         try {
           const page = await context.newPage();
           attachPageMonitors(page, scConsole, scPageErr, scFailedReq, scNetwork);
-          await page.goto(routeUrl, { waitUntil: "load", timeout: Math.min(task.timeoutMs, 15000) });
+          const navResponse = await page.goto(routeUrl, { waitUntil: "load", timeout: Math.min(task.timeoutMs, 15000) });
+          initialHttpStatus = navResponse ? navResponse.status() : null;
           await settleNetwork(page, 1800);
 
           const steps = Array.isArray(sc.steps) ? sc.steps : [];
@@ -1533,14 +1547,61 @@ async function main() {
           const metrics = await readLayoutMetrics(page);
           const pageStats = await page.evaluate(() => {
             const txt = document.body ? (document.body.innerText || "").trim() : "";
+            const hasRenderedMath = document.querySelectorAll(".katex, .MathJax, mjx-container").length > 0;
+            const visibleProseChunks = [];
+            if (document.body) {
+              const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+              let node;
+              while ((node = walker.nextNode())) {
+                const parent = node.parentElement;
+                if (!parent) continue;
+                if (parent.closest("script, style, noscript, code, pre, textarea, input, select, .katex, .MathJax, mjx-container")) {
+                  continue;
+                }
+                const st = getComputedStyle(parent);
+                if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) {
+                  continue;
+                }
+                const val = (node.nodeValue || "").trim();
+                if (val) visibleProseChunks.push(val);
+              }
+            }
+            const visibleProse = visibleProseChunks.join(" ");
+            const unrenderedTokens = [];
+            const latexCmdRe = /\\\\(?:frac|sum|int|sqrt|alpha|beta|gamma|delta|theta|lambda|pi|sigma|omega|infty|rightarrow|leftarrow|times|div|cdot|pm|leq|geq|neq|approx)\\b/g;
+            const blockMathRe = /\\$\\$[\\s\\S]{1,120}?\\$\\$/g;
+            const inlineLatexRe = /\\\\\\([\\s\\S]{1,80}?\\\\\\)|\\\\\\[[\\s\\S]{1,120}?\\\\\\]/g;
+            const inlineDollarMathRe = /\\$[^$\\n]{1,60}(?:=|\\\\|\\^|_)[^$\\n]{1,60}\\$/g;
+            for (const re of [latexCmdRe, blockMathRe, inlineLatexRe, inlineDollarMathRe]) {
+              const matches = visibleProse.match(re);
+              if (matches) {
+                for (const m of matches) {
+                  if (unrenderedTokens.length < 4 && !unrenderedTokens.includes(m.slice(0, 48))) {
+                    unrenderedTokens.push(m.slice(0, 48));
+                  }
+                }
+              }
+            }
             return {
               title: document.title || "",
               bodyTextLength: txt.length,
               bodyTextSnapshot: txt.slice(0, 600),
               interactiveCount: document.querySelectorAll("button, a[href], input, select, textarea, [role='button']").length,
               formCount: document.querySelectorAll("form").length,
+              mathCheck: {
+                hasRenderedMath,
+                hasUnrenderedMath: unrenderedTokens.length > 0,
+                unrenderedTokens,
+              },
             };
-          }).catch(() => ({ title: "", bodyTextLength: 0, bodyTextSnapshot: "", interactiveCount: 0, formCount: 0 }));
+          }).catch(() => ({
+            title: "",
+            bodyTextLength: 0,
+            bodyTextSnapshot: "",
+            interactiveCount: 0,
+            formCount: 0,
+            mathCheck: { hasRenderedMath: false, hasUnrenderedMath: false, unrenderedTokens: [] },
+          }));
           domSummary = {
             ...pageStats,
             horizontalOverflow: Boolean(metrics.horizontalOverflow),
@@ -1560,9 +1621,61 @@ async function main() {
           await context.close().catch(() => undefined);
         }
 
-        if (scPageErr.length > 0 && scOk) {
+        const allowSet = new Set(Array.isArray(sc.allowHttpStatuses) ? sc.allowHttpStatuses : []);
+        if (scOk && initialHttpStatus !== null && initialHttpStatus >= 400 && !allowSet.has(initialHttpStatus)) {
+          scOk = false;
+          scError = "HTTP " + initialHttpStatus + " returned on navigation to " + sanitizeObservedUrl(routeUrl);
+        }
+
+        if (scOk && scPageErr.length > 0) {
           scOk = false;
           scError = "Uncaught page error: " + scPageErr[0];
+        }
+
+        if (scOk) {
+          const criticalConsole = scConsole.find((c) => /SecurityError|Uncaught|TypeError|ReferenceError|SyntaxError|ChunkLoadError/i.test(c));
+          if (criticalConsole) {
+            scOk = false;
+            scError = "Browser console error: " + criticalConsole;
+          }
+        }
+
+        if (scOk) {
+          let lastAuthRecoveryIdx = -1;
+          for (let i = 0; i < scNetwork.length; i += 1) {
+            const ev = scNetwork[i];
+            if (ev && ev.ok && ev.status >= 200 && ev.status < 300 && /\\/(login|register|signup|signin|session|me|auth|token)\\b/i.test(ev.url)) {
+              lastAuthRecoveryIdx = i;
+            }
+          }
+          const failingNet = scNetwork.find((ev, i) => {
+            if (!ev || ev.ok) return false;
+            if (ev.status !== null && allowSet.has(ev.status)) return false;
+            if ((ev.status === 401 || ev.status === 403) && i < lastAuthRecoveryIdx) return false;
+            if (
+              lastAuthRecoveryIdx === -1 &&
+              ev.method === "GET" &&
+              (ev.status === 401 || ev.status === 403) &&
+              /\\/(?:me|session|whoami|current-user|auth\\/(?:me|session|status))(?:\\?|$)/i.test(ev.url)
+            ) {
+              return false;
+            }
+            return ev.resourceType === "xhr" || ev.resourceType === "fetch" || ev.resourceType === "document" || /\\/api\\//i.test(ev.url);
+          });
+          if (failingNet) {
+            scOk = false;
+            scError = "Internal request failed: " + failingNet.method + " " + failingNet.url + " -> " + (failingNet.status ?? failingNet.failureText ?? "network error");
+          }
+        }
+
+        if (scOk && domSummary.bodyTextLength === 0) {
+          scOk = false;
+          scError = "Rendered page body was empty (0 visible characters).";
+        }
+
+        if (scOk && domSummary.mathCheck && domSummary.mathCheck.hasUnrenderedMath) {
+          scOk = false;
+          scError = "Unrendered LaTeX math syntax visible in UI: " + domSummary.mathCheck.unrenderedTokens.join(", ");
         }
 
         for (const e of scConsole) if (allConsoleErrors.length < 50 && !allConsoleErrors.includes(e)) allConsoleErrors.push(e);
@@ -1575,6 +1688,7 @@ async function main() {
           suite: String(sc.suite || "workflows"),
           title: String(sc.title || sc.id),
           ok: scOk,
+          httpStatus: initialHttpStatus,
           viewport: state.activeVp.label,
           routeUrl: sanitizeObservedUrl(routeUrl),
           finalUrl: sanitizeObservedUrl(finalUrl),

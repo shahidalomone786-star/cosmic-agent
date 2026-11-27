@@ -639,8 +639,13 @@ export class CloudBrowserLiveStreamHub {
     if (!anyVisible) return;
 
     const now = Date.now();
-    const defaultDelay =
-      now < st.burstUntilMs ? BURST_INTERVAL_MS : IDLE_INTERVAL_MS;
+    const inBurst = now < st.burstUntilMs || st.activeActions > 0;
+    // Phase 7: Zero continuous screenshots when idle and initial/post-action frame was already captured.
+    if (!inBurst && st.lastFrame !== null && typeof overrideDelayMs !== "number") {
+      return;
+    }
+
+    const defaultDelay = inBurst ? BURST_INTERVAL_MS : IDLE_INTERVAL_MS;
     const delay =
       typeof overrideDelayMs === "number" ? Math.max(16, overrideDelayMs) : defaultDelay;
 
@@ -679,7 +684,6 @@ export class CloudBrowserLiveStreamHub {
       return;
     }
     if (row.status === "paused") {
-      this.scheduleNextCapture(st, IDLE_INTERVAL_MS);
       return;
     }
 
@@ -692,19 +696,19 @@ export class CloudBrowserLiveStreamHub {
     if (congested) {
       st.droppedFrames += 1;
       st.jpegQuality = Math.max(MIN_JPEG_QUALITY, st.jpegQuality - 12);
-      this.scheduleNextCapture(st, 600);
+      if (Date.now() < st.burstUntilMs) {
+        this.scheduleNextCapture(st, 600);
+      }
       return;
     }
 
     const runtime = this.manager.lifecycle.getRuntime(st.userId, st.sessionId);
     if (!runtime || runtime.disconnected) {
-      this.scheduleNextCapture(st, IDLE_INTERVAL_MS);
       return;
     }
     const tab =
       runtime.tabs.get(runtime.activeTabId) ?? runtime.tabs.values().next().value;
     if (!tab || tab.page.isClosed?.()) {
-      this.scheduleNextCapture(st, IDLE_INTERVAL_MS);
       return;
     }
 
@@ -737,7 +741,9 @@ export class CloudBrowserLiveStreamHub {
       const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
       const sameAsLast = st.lastFrame?.sha256 === sha256;
       if (sameAsLast && !forceFrame) {
-        this.scheduleNextCapture(st);
+        if (Date.now() < st.burstUntilMs) {
+          this.scheduleNextCapture(st);
+        }
         return;
       }
 

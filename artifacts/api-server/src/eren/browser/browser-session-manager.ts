@@ -638,11 +638,14 @@ export class CloudBrowserSessionManager {
         | "reject";
       note?: string;
       approvalId?: string;
+      skipErenSync?: boolean;
     },
   ): Promise<{
     session: CloudBrowserSessionRecord;
     taskSynced: boolean;
     taskStatus?: string | null;
+    erenSynced: boolean;
+    erenStatus?: string | null;
   }> {
     const row = await getSessionRowOwned(userId, browserSessionId);
     if (!row) {
@@ -694,7 +697,7 @@ export class CloudBrowserSessionManager {
             userId,
             current.autonomyTaskId,
             input.note || "Paused from Live Visual Cockpit.",
-            { skipBrowserSync: true },
+            { skipBrowserSync: true, skipErenSync: true },
           );
           taskSynced = true;
           taskStatus = t.status;
@@ -702,7 +705,7 @@ export class CloudBrowserSessionManager {
           const t = await taskEngine.resumeMobileAutonomyTask(
             userId,
             current.autonomyTaskId,
-            { skipBrowserSync: true, browserManager: this },
+            { skipBrowserSync: true, skipErenSync: true, browserManager: this },
           );
           taskSynced = true;
           taskStatus = t.status;
@@ -710,7 +713,7 @@ export class CloudBrowserSessionManager {
           const t = await taskEngine.cancelMobileAutonomyTask(
             userId,
             current.autonomyTaskId,
-            { skipBrowserSync: true },
+            { skipBrowserSync: true, skipErenSync: true },
           );
           taskSynced = true;
           taskStatus = t.status;
@@ -739,10 +742,54 @@ export class CloudBrowserSessionManager {
       }
     }
 
+    let erenSynced = false;
+    let erenStatus: string | null = null;
+    if (!input.skipErenSync && current.erenSessionId) {
+      try {
+        const erenService = await import("../eren-service");
+        if (input.command === "pause") {
+          const s = await erenService.pauseErenSession({
+            ownerId: userId,
+            sessionId: current.erenSessionId,
+            reason: input.note || "Paused from Live Visual Cockpit.",
+            skipBrowserSync: true,
+            skipTaskSync: true,
+          });
+          if (s) {
+            erenSynced = true;
+            erenStatus = s.status;
+          }
+        } else if (input.command === "resume") {
+          const res = await erenService.resumeErenSession({
+            ownerId: userId,
+            sessionId: current.erenSessionId,
+            skipBrowserSync: true,
+            skipTaskSync: true,
+          });
+          erenSynced = true;
+          erenStatus = res.session.status;
+        } else if (input.command === "stop") {
+          const s = await erenService.cancelErenSession(
+            userId,
+            current.erenSessionId,
+            { skipBrowserSync: true, skipTaskSync: true },
+          );
+          if (s) {
+            erenSynced = true;
+            erenStatus = s.status;
+          }
+        }
+      } catch {
+        // Linked Eren session may already be in terminal or incompatible state
+      }
+    }
+
     return {
       session: updatedSession,
       taskSynced,
       taskStatus,
+      erenSynced,
+      erenStatus,
     };
   }
 
