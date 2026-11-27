@@ -2458,6 +2458,17 @@ export async function executeBrowserAction(input: {
   }
 
   await tab.page.waitForTimeout(200);
+  if (runtime.inFlightDownloadPromises && runtime.inFlightDownloadPromises.length > 0) {
+    const inFlight = runtime.inFlightDownloadPromises.splice(
+      0,
+      runtime.inFlightDownloadPromises.length,
+    );
+    await Promise.allSettled(inFlight);
+  }
+  const capturedDownloads =
+    runtime.pendingCapturedDownloads && runtime.pendingCapturedDownloads.length > 0
+      ? runtime.pendingCapturedDownloads.splice(0, runtime.pendingCapturedDownloads.length)
+      : undefined;
   await syncAllTabs(runtime);
   const afterCaptured = await captureThreeLayerObservation({
     runtime,
@@ -2539,6 +2550,7 @@ export async function executeBrowserAction(input: {
     verification,
     grounding,
     overlay: actionOverlay,
+    ...(capturedDownloads ? { capturedDownloads } : {}),
     ...(unexpectedState.detected ? { unexpectedState } : {}),
     ...(recoveryAttempts ? { recoveryAttempts } : {}),
     ...(failureClassification ? { failureClassification } : {}),

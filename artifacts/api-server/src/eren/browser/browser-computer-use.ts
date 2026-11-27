@@ -31,10 +31,12 @@ import type {
   BrowserScreenshotArtifact,
   BrowserVerificationStatus,
   BrowserViewportPreset,
+  CapturedBrowserDownload,
   CloudBrowserPolicyOptions,
 } from "./browser-types";
 import {
   GROUNDING_CONFIDENCE_THRESHOLD,
+  parseJsonObjectFromVisionModel,
   runGeminiVisionInference,
   validateCoordinateFreshness,
   verifyScreenshotTransitionVisually,
@@ -221,6 +223,7 @@ export interface ComputerUseLoopResult {
   };
   usedFixturePlanner: boolean;
   usedFixtureVision: boolean;
+  capturedDownloads?: CapturedBrowserDownload[];
   error?: string;
 }
 
@@ -560,7 +563,7 @@ async function runDefaultVisionPlannerTurn(input: {
     mimeType: context.screenshot.mimeType,
   });
 
-  const parsed = JSON.parse(out.text) as Partial<ComputerUseDecision> & {
+  const parsed = parseJsonObjectFromVisionModel<Partial<ComputerUseDecision> & {
     kind?: string;
     request?: BrowserActionRequest;
     message?: string;
@@ -576,7 +579,7 @@ async function runDefaultVisionPlannerTurn(input: {
     expectedOutcome?: string;
     rationale?: string;
     confidence?: number;
-  };
+  }>(out.text);
 
   if (parsed.kind === "clarify") {
     return {
@@ -756,6 +759,7 @@ export async function runVisualComputerUseLoop(
   };
 
   let lastActionResult: BrowserActionResult | null = null;
+  const collectedDownloads: CapturedBrowserDownload[] = [];
   let previousFailures = 0;
   let recoveriesAttempted = 0;
   let stepsExecuted = 0;
@@ -1238,6 +1242,7 @@ export async function runVisualComputerUseLoop(
         modelUsage: buildModelUsageSummary(),
         usedFixturePlanner: Boolean(input.planner),
         usedFixtureVision: Boolean(input.visionRunner),
+        ...(collectedDownloads.length > 0 ? { capturedDownloads: collectedDownloads } : {}),
       };
     }
 
@@ -1370,6 +1375,9 @@ export async function runVisualComputerUseLoop(
     );
     stepsExecuted += 1;
     lastActionResult = stepRes;
+    if (Array.isArray(stepRes.capturedDownloads) && stepRes.capturedDownloads.length > 0) {
+      collectedDownloads.push(...stepRes.capturedDownloads);
+    }
     activeTabId = stepRes.tabId || activeTabId;
     if (stepRes.observation) latestObs = stepRes.observation;
     await input.onBrowserActionExecuted?.(stepRes);

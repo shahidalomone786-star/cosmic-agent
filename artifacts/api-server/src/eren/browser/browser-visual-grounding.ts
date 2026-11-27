@@ -28,6 +28,34 @@ export const ROUTINE_VISION_MODEL_ID = DEFAULT_WORKHORSE_MODEL_ID; // gemini-3.5
 export const FALLBACK_COMPLEX_VISION_MODEL_ID = "gemini-3.8-flash";
 export const GROUNDING_CONFIDENCE_THRESHOLD = 0.55;
 
+export function parseJsonObjectFromVisionModel<T = Record<string, unknown>>(
+  rawText: string,
+): T {
+  const trimmed = String(rawText || "").trim();
+  const candidates: string[] = [trimmed];
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    candidates.push(fenceMatch[1].trim());
+  }
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return JSON.parse(candidate) as T;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Vision model response did not contain valid JSON.");
+}
+
 export class VisionModelRequiredError extends Error {
   readonly code = "vision_model_required";
 
@@ -482,7 +510,7 @@ export async function summarizePageVisually(input: {
   };
 
   try {
-    const parsed = JSON.parse(res.text) as {
+    const parsed = parseJsonObjectFromVisionModel<{
       summary?: string;
       pageDescription?: string;
       ocrTextExcerpt?: string;
@@ -498,7 +526,7 @@ export async function summarizePageVisually(input: {
       candidateActions?: string[];
       confidence?: number;
       uncertainty?: string | null;
-    };
+    }>(res.text);
     const description = scrubUntrustedBrowserText(
       parsed.pageDescription || parsed.summary || res.text,
       500,
@@ -749,7 +777,7 @@ export async function resolveElementTarget(input: {
     reason?: string;
   } = {};
   try {
-    parsed = JSON.parse(res.text);
+    parsed = parseJsonObjectFromVisionModel(res.text);
   } catch {
     return {
       ok: false,
@@ -985,11 +1013,11 @@ export async function verifyScreenshotTransitionVisually(input: {
     });
 
     try {
-      const parsed = JSON.parse(res.text) as {
+      const parsed = parseJsonObjectFromVisionModel<{
         verified?: boolean;
         confidence?: number;
         detail?: string;
-      };
+      }>(res.text);
       const verified = Boolean(parsed.verified);
       return {
         verified,
