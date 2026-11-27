@@ -12,11 +12,15 @@ import {
 } from "../workspace/local-workspace";
 import { canReadWorkspace, resolveWorkspaceAccess } from "../ruflo/phase13-governance";
 import {
+  getLastProcessHistoryForProject,
   getRunningProcessesForProject,
   getRunningProcessForProject,
   isShellTerminalMode,
+  probeTcpPort,
   subscribeProcessUpdates,
   touchProcessActivity,
+  type TerminalProcessHealthStatus,
+  type TerminalProcessState,
 } from "./eren-terminal";
 
 export const EREN_PREVIEW_CSP =
@@ -435,25 +439,95 @@ export const EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT = `<script data-eren-preview-bri
 })();
 </script>`;
 
-export function injectPreviewConsoleBridge(html: string): string {
-  if (!html || html.includes('data-eren-preview-bridge="1"')) {
+export function injectPreviewConsoleBridge(
+  html: string,
+  baseTokenPrefix?: string,
+): string {
+  if (!html) return html;
+  const cleanBase =
+    typeof baseTokenPrefix === "string" && baseTokenPrefix.trim()
+      ? `/${baseTokenPrefix.trim().replace(/^\/+|\/+$/g, "")}`
+      : "";
+
+  const previewContextScript =
+    cleanBase && !html.includes('data-eren-preview-env="1"')
+      ? `<script data-eren-preview-env="1">
+(function(){
+  var basePath = ${JSON.stringify(cleanBase)};
+  if (!window.__EREN_PREVIEW_CONTEXT__) {
+    window.__EREN_PREVIEW_CONTEXT__ = Object.freeze({
+      basePath: basePath,
+      apiBase: basePath,
+      mode: "preview"
+    });
+  }
+  function resolvePreviewUrl(raw) {
+    if (typeof raw !== "string") return raw;
+    var trimmed = raw.trim();
+    if (!trimmed) return raw;
+    if (/^(?:https?:\\/\\/|\\/\\/|data:|blob:|mailto:|tel:|javascript:|#)/i.test(trimmed)) return raw;
+    var activeTokenMatch = /^\\/api\\/eren\\/preview\\/([^/?#]+)/.exec(basePath);
+    var targetTokenMatch = /^\\/api\\/eren\\/preview\\/([^/?#]+)/.exec(trimmed);
+    if (targetTokenMatch) {
+      if (activeTokenMatch && targetTokenMatch[1] !== activeTokenMatch[1]) {
+        throw new Error("PREVIEW_URL_SCOPE_VIOLATION: Cross-token preview access rejected.");
+      }
+      return raw;
+    }
+    var appRel = trimmed.indexOf("./") === 0 ? "/" + trimmed.slice(2) : (trimmed.charAt(0) === "/" ? trimmed : "/" + trimmed);
+    if (appRel.indexOf("/api/") === 0 || appRel === "/api") {
+      return basePath + appRel;
+    }
+    return raw;
+  }
+  window.__EREN_RESOLVE_API_URL__ = resolvePreviewUrl;
+  if (typeof window.fetch === "function" && !window.__erenFetchWrapped) {
+    window.__erenFetchWrapped = true;
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      if (typeof input === "string") {
+        input = resolvePreviewUrl(input);
+      } else if (input && typeof input === "object" && typeof input.url === "string" && typeof Request === "function" && input instanceof Request) {
+        try {
+          var nextUrl = resolvePreviewUrl(input.url);
+          if (nextUrl !== input.url) {
+            input = new Request(nextUrl, input);
+          }
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      }
+      return origFetch(input, init);
+    };
+  }
+})();
+</script>`
+      : "";
+
+  const alreadyHasBridge = html.includes('data-eren-preview-bridge="1"');
+  const combinedInjection = alreadyHasBridge
+    ? previewContextScript
+    : [previewContextScript, EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT].filter(Boolean).join("\n");
+
+  if (!combinedInjection) {
     return html;
   }
+
   const headMatch = /<head\b[^>]*>/i.exec(html);
   if (headMatch) {
     const idx = headMatch.index + headMatch[0].length;
-    return `${html.slice(0, idx)}\n${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}\n${html.slice(idx)}`;
+    return `${html.slice(0, idx)}\n${combinedInjection}\n${html.slice(idx)}`;
   }
   const htmlMatch = /<html\b[^>]*>/i.exec(html);
   if (htmlMatch) {
     const idx = htmlMatch.index + htmlMatch[0].length;
-    return `${html.slice(0, idx)}\n<head>${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}</head>\n${html.slice(idx)}`;
+    return `${html.slice(0, idx)}\n<head>${combinedInjection}</head>\n${html.slice(idx)}`;
   }
   const bodyCloseIdx = html.toLowerCase().lastIndexOf("</body>");
   if (bodyCloseIdx >= 0) {
-    return `${html.slice(0, bodyCloseIdx)}\n${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}\n${html.slice(bodyCloseIdx)}`;
+    return `${html.slice(0, bodyCloseIdx)}\n${combinedInjection}\n${html.slice(bodyCloseIdx)}`;
   }
-  return `${EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT}\n${html}`;
+  return `${combinedInjection}\n${html}`;
 }
 
 function escapeHtml(value: string): string {
@@ -906,6 +980,7 @@ async function proxyToLocalDevServer(input: {
               if (isHtml) {
                 transformed = injectPreviewConsoleBridge(
                   rewriteRootRelativePreviewUrlsInHtml(rawText, baseTokenPrefix),
+                  baseTokenPrefix,
                 );
               } else if (isJs) {
                 transformed = rewriteRootRelativePreviewUrlsInJs(rawText, baseTokenPrefix);
@@ -970,12 +1045,28 @@ async function proxyToLocalDevServer(input: {
         if (!res.headersSent) {
           res.statusCode = 502;
           applyPreviewSecurityHeaders(res);
-          res.setHeader("Content-Type", "text/html; charset=utf-8");
-          res.end(
-            injectPreviewConsoleBridge(
-              `<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;padding:24px;"><h2>Dev server unreachable</h2><p>Waiting for local dev server on 127.0.0.1:${port}…</p></body></html>`,
-            ),
-          );
+          const prefersJson =
+            String(req.headers.accept ?? "").includes("application/json") ||
+            targetUrl.pathname.startsWith("/api/");
+          if (prefersJson) {
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            res.end(
+              JSON.stringify({
+                ok: false,
+                errorCode: "PREVIEW_SERVER_UNREACHABLE",
+                error: `Local dev server unreachable on 127.0.0.1:${port} (${err?.code || err?.message || "connection error"}).`,
+                port,
+              }),
+            );
+          } else {
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            res.end(
+              injectPreviewConsoleBridge(
+                `<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;padding:24px;"><h2>Dev server unreachable (502)</h2><p>Waiting for local dev server on <code>127.0.0.1:${port}</code> (${escapeHtml(err?.code || err?.message || "unreachable")}).</p></body></html>`,
+                baseTokenPrefix,
+              ),
+            );
+          }
         }
         resolve("done");
       });
@@ -1270,9 +1361,27 @@ export async function serveErenPreviewRequest(input: {
     res.end(
       injectPreviewConsoleBridge(
         `<!doctype html><html><body style="background:#09090b;color:#fca5a5;font-family:system-ui,sans-serif;padding:24px;"><h2>Forbidden</h2><p>${escapeHtml(resolved.reason || "Blocked path")}</p></body></html>`,
+        baseTokenPrefix,
       ),
     );
     return;
+  }
+
+  // If requesting an unprefixed asset/file and a verified build folder (dist/ or build/ or out/) exists, resolve within it cleanly.
+  if (resolved.status === "not_found" && safeRel && !safeRel.startsWith("dist/") && !safeRel.startsWith("build/") && !safeRel.startsWith("out/")) {
+    for (const buildRoot of ["dist", "build", "out"]) {
+      const candidateBuildRel = `${buildRoot}/${safeRel}`;
+      const buildAsset = await resolveSafeFileOrDir(rootDir, candidateBuildRel);
+      if (buildAsset.status === "file" && buildAsset.absolutePath) {
+        await sendStaticFile({
+          res,
+          req,
+          absolutePath: buildAsset.absolutePath,
+          baseTokenPrefix,
+        });
+        return;
+      }
+    }
   }
 
   if (resolved.status === "not_found" || !resolved.absolutePath) {
@@ -1283,17 +1392,94 @@ export async function serveErenPreviewRequest(input: {
   }
 
   if (resolved.status === "dir") {
-    for (const candidate of ["index.html", "index.htm"]) {
+    const candidateEntries =
+      safeRel === ""
+        ? [
+            "index.html",
+            "index.htm",
+            "dist/index.html",
+            "build/index.html",
+            "out/index.html",
+            "public/index.html",
+          ]
+        : ["index.html", "index.htm"];
+
+    for (const candidate of candidateEntries) {
       const candidateRel = safeRel ? `${safeRel}/${candidate}` : candidate;
       const indexRes = await resolveSafeFileOrDir(rootDir, candidateRel);
       if (indexRes.status === "file" && indexRes.absolutePath) {
-        await sendStaticFile({
-          res,
-          req,
-          absolutePath: indexRes.absolutePath,
-        });
-        return;
+        const st = await fs.stat(indexRes.absolutePath).catch(() => null);
+        if (st && st.size > 0) {
+          await sendStaticFile({
+            res,
+            req,
+            absolutePath: indexRes.absolutePath,
+            baseTokenPrefix,
+          });
+          return;
+        }
       }
+    }
+
+    // Never silently serve a directory listing or blank page on root `/` when no verified static build/entry exists.
+    if (safeRel === "") {
+      const lastHistory = getLastProcessHistoryForProject(verified.projectId, verified.ownerId);
+      const pkgPath = path.join(rootDir, "package.json");
+      let hasServerScript = false;
+      if (fsSync.existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(await fs.readFile(pkgPath, "utf8")) as {
+            scripts?: Record<string, string>;
+          };
+          hasServerScript = Boolean(pkg?.scripts?.dev?.trim() || pkg?.scripts?.start?.trim());
+        } catch {
+          // ignore
+        }
+      }
+
+      const crashed = lastHistory && !lastHistory.running && lastHistory.state === "crashed";
+      const errorCode = crashed
+        ? "PREVIEW_SERVER_CRASHED"
+        : hasServerScript
+          ? "PREVIEW_SERVER_STOPPED"
+          : "PREVIEW_STATIC_FALLBACK_UNAVAILABLE";
+      const diagnosticMessage = crashed
+        ? `Preview dev server '${lastHistory.name}' crashed unexpectedly (exit code ${lastHistory.exitCode ?? "unknown"}): ${lastHistory.failureReason || "process terminated"}.`
+        : hasServerScript
+          ? "No active dev server is running and no verified static build (dist/index.html or build/index.html) exists."
+          : "No verified static entry file (index.html, dist/index.html, build/index.html) exists in this project yet.";
+
+      res.statusCode = 503;
+      const prefersJson = String(req.headers.accept ?? "").includes("application/json");
+      if (prefersJson) {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(
+          JSON.stringify({
+            ok: false,
+            errorCode,
+            error: diagnosticMessage,
+            ...(lastHistory
+              ? {
+                  processName: lastHistory.name,
+                  port: lastHistory.port,
+                  state: lastHistory.state,
+                  exitCode: lastHistory.exitCode,
+                  restartCount: lastHistory.restartCount,
+                  logsTail: lastHistory.logs.slice(-8),
+                }
+              : {}),
+          }),
+        );
+      } else {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.end(
+          injectPreviewConsoleBridge(
+            `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>Preview Unavailable</title><style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#09090b;color:#f4f4f5;padding:28px;}main{max-width:580px;margin:0 auto;border:1px solid #27272a;border-radius:10px;background:#111114;padding:20px;}h1{margin:0 0 8px;font-size:17px;}p{color:#a1a1aa;font-size:13px;line-height:1.5;}code{font-family:ui-monospace,monospace;background:#18181b;padding:2px 6px;border-radius:4px;}</style></head><body><main><h1>Preview server not ready</h1><p><code>${escapeHtml(errorCode)}</code>: ${escapeHtml(diagnosticMessage)}</p>${lastHistory?.logs.length ? `<pre style="background:#18181b;padding:10px;border-radius:6px;overflow:auto;font-size:11px;color:#d4d4d8;">${escapeHtml(lastHistory.logs.slice(-6).join("\n"))}</pre>` : ""}</main></body></html>`,
+            baseTokenPrefix,
+          ),
+        );
+      }
+      return;
     }
 
     const entriesRaw = await fs.readdir(resolved.absolutePath, {
@@ -1333,6 +1519,7 @@ export async function serveErenPreviewRequest(input: {
     res,
     req,
     absolutePath: resolved.absolutePath,
+    baseTokenPrefix,
   });
 }
 
@@ -1340,8 +1527,9 @@ async function sendStaticFile(input: {
   res: ServerResponse | Response;
   req: IncomingMessage | Request;
   absolutePath: string;
+  baseTokenPrefix?: string;
 }): Promise<void> {
-  const { res, req, absolutePath } = input;
+  const { res, req, absolutePath, baseTokenPrefix } = input;
   const stat = await fs.stat(absolutePath);
   if (stat.size > EREN_PREVIEW_MAX_FILE_BYTES) {
     res.statusCode = 413;
@@ -1358,7 +1546,10 @@ async function sendStaticFile(input: {
 
   if (isHtml) {
     const rawHtml = await fs.readFile(absolutePath, "utf8");
-    const bridgedHtml = injectPreviewConsoleBridge(rawHtml);
+    const rewrittenHtml = baseTokenPrefix
+      ? rewriteRootRelativePreviewUrlsInHtml(rawHtml, baseTokenPrefix)
+      : rawHtml;
+    const bridgedHtml = injectPreviewConsoleBridge(rewrittenHtml, baseTokenPrefix);
     const buf = Buffer.from(bridgedHtml, "utf8");
     res.statusCode = 200;
     res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -1465,6 +1656,12 @@ export type ErenPreviewSseEvent =
       name: string;
       running: boolean;
       port: number;
+      state?: TerminalProcessState;
+      healthStatus?: TerminalProcessHealthStatus;
+      restartCount?: number;
+      lastRestartAt?: number;
+      exitCode?: number | null;
+      failureReason?: string;
       timestamp: string;
     }
   | {
@@ -1622,7 +1819,15 @@ export async function subscribeErenPreviewEvents(input: {
             projectId,
             name: procEv.name,
             running: procEv.type === "started",
-            port: procEv.type === "started" ? procEv.port : 0,
+            port: procEv.type === "started" || procEv.type === "restarting" ? procEv.port : 0,
+            ...(procEv.type === "restarting" ? { state: "restarting" as const, healthStatus: "starting" as const } : {}),
+            ...(procEv.type !== "restarting" && procEv.state ? { state: procEv.state } : {}),
+            ...(procEv.type !== "restarting" && procEv.healthStatus ? { healthStatus: procEv.healthStatus } : {}),
+            ...(typeof procEv.restartCount === "number" ? { restartCount: procEv.restartCount } : {}),
+            ...(procEv.type !== "restarting" && procEv.lastRestartAt ? { lastRestartAt: procEv.lastRestartAt } : {}),
+            ...(procEv.type === "stopped" && procEv.code !== undefined ? { exitCode: procEv.code } : {}),
+            ...(procEv.type === "stopped" && procEv.failureReason ? { failureReason: procEv.failureReason } : {}),
+            ...(procEv.type === "restarting" && procEv.reason ? { failureReason: procEv.reason } : {}),
             timestamp: now,
           };
         }
@@ -1680,6 +1885,13 @@ export interface ErenPreviewProjectInfo {
     running: boolean;
     name?: string;
     port?: number;
+    pid?: number;
+    state?: TerminalProcessState;
+    healthStatus?: TerminalProcessHealthStatus;
+    exitCode?: number | null;
+    failureReason?: string;
+    restartCount?: number;
+    lastRestartAt?: number;
     startedAt?: number;
     logs: string[];
   };
@@ -1687,6 +1899,9 @@ export interface ErenPreviewProjectInfo {
     name: string;
     port: number;
     running: boolean;
+    state: TerminalProcessState;
+    healthStatus: TerminalProcessHealthStatus;
+    restartCount: number;
     startedAt: number;
     lastActivityAt: number;
   }>;
@@ -1837,19 +2052,49 @@ export async function getErenPreviewProjectInfo(
 
   const runningProc = getRunningProcessForProject(projectId, ownerId);
   const runningProcs = getRunningProcessesForProject(projectId, ownerId);
-  const devServer =
-    runningProc && runningProc.running
-      ? {
-          running: true,
-          name: runningProc.name,
-          port: runningProc.port,
-          startedAt: runningProc.startedAt,
-          logs: runningProc.logs.slice(-200),
-        }
-      : {
-          running: false,
-          logs: runningProc?.logs.slice(-200) ?? [],
-        };
+  const history = getLastProcessHistoryForProject(projectId, ownerId);
+
+  let devServer: ErenPreviewProjectInfo["devServer"];
+  if (runningProc && runningProc.running) {
+    const tcpAlive = runningProc.port > 0 ? await probeTcpPort("127.0.0.1", runningProc.port, 120) : false;
+    devServer = {
+      running: true,
+      name: runningProc.name,
+      port: runningProc.port,
+      pid: runningProc.pid,
+      state: tcpAlive ? "listening" : runningProc.state,
+      healthStatus: tcpAlive ? "healthy" : runningProc.healthStatus,
+      exitCode: runningProc.exitCode,
+      ...(runningProc.failureReason ? { failureReason: runningProc.failureReason } : {}),
+      restartCount: runningProc.restartCount,
+      ...(runningProc.lastRestartAt ? { lastRestartAt: runningProc.lastRestartAt } : {}),
+      startedAt: runningProc.startedAt,
+      logs: runningProc.logs.slice(-200),
+    };
+  } else if (history) {
+    devServer = {
+      running: false,
+      name: history.name,
+      port: history.port,
+      pid: history.pid,
+      state: history.state,
+      healthStatus: history.healthStatus,
+      exitCode: history.exitCode,
+      ...(history.failureReason ? { failureReason: history.failureReason } : {}),
+      restartCount: history.restartCount,
+      ...(history.lastRestartAt ? { lastRestartAt: history.lastRestartAt } : {}),
+      startedAt: history.startedAt,
+      logs: history.logs.slice(-200),
+    };
+  } else {
+    devServer = {
+      running: false,
+      state: "stopped",
+      healthStatus: "dead",
+      restartCount: 0,
+      logs: [],
+    };
+  }
 
   return {
     projectId,
@@ -1866,6 +2111,9 @@ export async function getErenPreviewProjectInfo(
       name: proc.name,
       port: proc.port,
       running: proc.running,
+      state: proc.state,
+      healthStatus: proc.healthStatus,
+      restartCount: proc.restartCount,
       startedAt: proc.startedAt,
       lastActivityAt: proc.lastActivityAt,
     })),
