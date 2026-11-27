@@ -29,6 +29,8 @@ import {
 } from "./eren-db";
 import { getProjectEnvRecord } from "./eren-env";
 import {
+  checkProcessHealth,
+  getLastProcessHistoryForProject,
   getRunningProcessesForProject,
   getRunningProcessForProject,
 } from "./eren-terminal";
@@ -75,6 +77,7 @@ export type FunctionalQaRepairMode = "diagnose_only" | "repair_enabled";
 export type FunctionalQaVerificationStatus = "REAL" | "FIXTURE" | "NOT_VERIFIED";
 export type FunctionalQaViewportKey = "desktop" | "tablet" | "mobile";
 export type FunctionalQaReportStatus = "passed" | "failed" | "partial" | "blocked";
+export type FunctionalQaVerdict = "PASS" | "FAIL" | "BLOCKED" | "NOT_VERIFIED";
 
 export interface FunctionalQaTargetSpec {
   selector?: string;
@@ -132,6 +135,7 @@ export interface FunctionalTestScenario {
   expected_outcome: string;
   route?: string;
   viewports?: FunctionalQaViewportKey[];
+  allowHttpStatuses?: number[];
   steps?: FunctionalQaInteractionStep[];
   priority?: "critical" | "high" | "medium";
 }
@@ -289,6 +293,7 @@ export interface FunctionalQaRunRecord {
   repair_mode: FunctionalQaRepairMode;
   verification_status: FunctionalQaVerificationStatus;
   status: FunctionalQaReportStatus;
+  verdict: FunctionalQaVerdict;
   overall_summary: string;
   requirements_tested: FunctionalRequirementTrace[];
   test_suites: FunctionalTestSuiteResult[];
@@ -306,6 +311,7 @@ export interface FunctionalQaRunRecord {
   stop_reason?:
     | "passed"
     | "max_iterations_reached"
+    | "repeated_failure_limit_reached"
     | "regression_detected"
     | "environment_blocked"
     | "browser_unavailable"
@@ -1559,12 +1565,22 @@ export function buildFunctionalQaReport(input: {
     const hasOverflow =
       sr.domSummary?.horizontalOverflow &&
       (sr.suite === "responsive_interaction" || sr.viewport.includes("390") || sr.viewport.includes("768"));
-    const scenarioPassed = sr.ok && !hasOverflow;
+    const hasUnrenderedMath = Boolean(sr.domSummary?.mathCheck?.hasUnrenderedMath);
+    const hasSecurityErrorConsole = (sr.consoleErrors ?? []).some((c) => /SecurityError/i.test(c));
+    const hasCriticalHttpStatus = typeof sr.httpStatus === "number" && sr.httpStatus >= 500;
+    const scenarioPassed =
+      sr.ok && !hasOverflow && !hasUnrenderedMath && !hasSecurityErrorConsole && !hasCriticalHttpStatus;
     const errText =
       sr.error ||
-      (hasOverflow
-        ? `Horizontal overflow detected (${sr.domSummary?.scrollWidth}px > ${sr.domSummary?.innerWidth}px) at ${sr.viewport}.`
-        : undefined);
+      (hasCriticalHttpStatus
+        ? `Page load returned HTTP ${sr.httpStatus}.`
+        : hasSecurityErrorConsole
+          ? `Console SecurityError detected: ${sr.consoleErrors.find((c) => /SecurityError/i.test(c))}`
+          : hasUnrenderedMath
+            ? `Unrendered LaTeX delimiters detected: ${(sr.domSummary?.mathCheck?.unrenderedTokens ?? []).join(", ")}`
+            : hasOverflow
+              ? `Horizontal overflow detected (${sr.domSummary?.scrollWidth}px > ${sr.domSummary?.innerWidth}px) at ${sr.viewport}.`
+              : undefined);
 
     const expected =
       wf?.expected_outcome || "Scenario completes cleanly without errors.";
@@ -1910,6 +1926,18 @@ export function buildFunctionalQaReport(input: {
   let stopReason: FunctionalQaRunRecord["stop_reason"];
   let rollbackRecommended = false;
 
+  const priorFailureSigCounts = new Map<string, number>();
+  for (const run of input.previousRuns ?? []) {
+    for (const prevFailure of run.failures ?? []) {
+      const sig = `${prevFailure.category}:${prevFailure.test_id}`;
+      priorFailureSigCounts.set(sig, (priorFailureSigCounts.get(sig) ?? 0) + 1);
+    }
+  }
+  const repeatedFailureSig = failures.find((f) => {
+    const sig = `${f.category}:${f.test_id}`;
+    return (priorFailureSigCounts.get(sig) ?? 0) + 1 >= 3;
+  });
+
   if (input.aborted) {
     shouldStop = true;
     stopReason = "aborted";
@@ -1935,6 +1963,12 @@ export function buildFunctionalQaReport(input: {
   } else if (input.repairMode === "diagnose_only" && failures.length > 0) {
     shouldStop = true;
     stopReason = "diagnose_only";
+  } else if (repeatedFailureSig) {
+    shouldStop = true;
+    stopReason = "repeated_failure_limit_reached";
+    warnings.push(
+      `Bounded repair cap reached for failure signature '${repeatedFailureSig.category}:${repeatedFailureSig.test_id}' after 3 attempts.`,
+    );
   } else if (input.iteration >= input.maxIterations) {
     shouldStop = true;
     stopReason = "max_iterations_reached";
@@ -1942,6 +1976,17 @@ export function buildFunctionalQaReport(input: {
       `Reached maximum Functional QA repair budget (${input.iteration}/${input.maxIterations}).`,
     );
   }
+
+  const verdict: FunctionalQaVerdict =
+    input.verificationStatus === "NOT_VERIFIED"
+      ? "NOT_VERIFIED"
+      : failures.length > 0 && totalTests === 0 && input.environmentIssue
+        ? "FAIL"
+        : status === "blocked"
+          ? "BLOCKED"
+          : status === "passed" && failures.length === 0 && totalTests > 0
+            ? "PASS"
+            : "FAIL";
 
   const viewportsChecked = Array.from(
     new Set(
@@ -1956,11 +2001,11 @@ export function buildFunctionalQaReport(input: {
   ) as FunctionalQaViewportKey[];
 
   const overallSummary =
-    status === "blocked"
-      ? `Functional QA blocked (${input.verificationStatus}): ${input.browserUnavailableReason || input.environmentIssue || "No executable browser/API verification checks ran."}`
-      : status === "passed"
-        ? `Functional QA passed (${passedTests}/${totalTests} checks passed across ${viewportsChecked.join(", ") || "api/db"}, 0 regressions).`
-        : `Functional QA ${status}: ${passedTests}/${totalTests} passed, ${failedTests} failed, ${failures.length} failure(s) diagnosed${regressions.length > 0 ? `, ${regressions.length} regression(s) detected` : ""}.`;
+    verdict === "BLOCKED" || verdict === "NOT_VERIFIED"
+      ? `Functional QA ${verdict} (${input.verificationStatus}): ${input.browserUnavailableReason || input.environmentIssue || "No executable browser/API verification checks ran."}`
+      : verdict === "PASS"
+        ? `Functional QA PASS (${passedTests}/${totalTests} checks passed across ${viewportsChecked.join(", ") || "api/db"}, 0 regressions).`
+        : `Functional QA ${verdict} (${status}): ${passedTests}/${totalTests} passed, ${failedTests} failed, ${failures.length} failure(s) diagnosed${regressions.length > 0 ? `, ${regressions.length} regression(s) detected` : ""}.`;
 
   return {
     id: `fqa_${randomUUID().slice(0, 12)}`,
@@ -1973,6 +2018,7 @@ export function buildFunctionalQaReport(input: {
     repair_mode: input.repairMode,
     verification_status: input.verificationStatus,
     status,
+    verdict,
     overall_summary: overallSummary,
     requirements_tested: requirementsTested,
     test_suites: testSuites,
@@ -2060,11 +2106,31 @@ export async function executeFunctionalQaSession(input: {
     .join(" || ")
     .slice(0, 320);
 
-  // Target URL resolution (dev server / explicit loopback URL / static preview)
+  // Target URL resolution & server health pre-flight check
   let targetUrl = "";
   let targetSource: FunctionalQaRunRecord["target_source"] = "static_preview";
   let closePreviewServer: (() => Promise<void>) | undefined;
   let defaultRoute: string | undefined;
+  let preflightEnvIssue: string | undefined;
+
+  if (runningProc && runningProc.running && runningProc.port > 0 && !input.config?.runFunctionalQaRunner) {
+    const checkedHealth = await checkProcessHealth(
+      input.session.projectId,
+      input.session.workspaceOwnerId,
+      runningProc.name,
+    );
+    if (!checkedHealth || checkedHealth.healthStatus === "dead" || checkedHealth.healthStatus === "unhealthy") {
+      preflightEnvIssue = `Dev server '${runningProc.name}' on port ${runningProc.port} is ${checkedHealth?.healthStatus ?? "dead"}${checkedHealth?.failureReason ? ` (${checkedHealth.failureReason})` : ""}.`;
+    }
+  } else if (!runningProc && !rawTarget && !input.config?.runFunctionalQaRunner) {
+    const lastHist = getLastProcessHistoryForProject(
+      input.session.projectId,
+      input.session.workspaceOwnerId,
+    );
+    if (lastHist && (lastHist.state === "crashed" || lastHist.state === "failed")) {
+      preflightEnvIssue = `Server '${lastHist.name}' exited unexpectedly before Functional QA (exit code ${lastHist.exitCode ?? "unknown"}${lastHist.failureReason ? `: ${lastHist.failureReason}` : ""}).`;
+    }
+  }
 
   if (rawTarget && /^https?:\/\//i.test(rawTarget)) {
     if (!isAllowedLocalTargetUrl(rawTarget)) {
@@ -2072,7 +2138,7 @@ export async function executeFunctionalQaSession(input: {
     }
     targetUrl = rawTarget;
     targetSource = "explicit_local_url";
-  } else if (runningProc && runningProc.running && runningProc.port > 0) {
+  } else if (runningProc && runningProc.running && runningProc.port > 0 && !preflightEnvIssue) {
     const suffix = rawTarget
       ? rawTarget.startsWith("/")
         ? rawTarget
@@ -2081,7 +2147,7 @@ export async function executeFunctionalQaSession(input: {
     targetUrl = `http://127.0.0.1:${runningProc.port}${suffix}`;
     targetSource = "active_dev_server";
     defaultRoute = suffix;
-  } else {
+  } else if (!preflightEnvIssue) {
     const rootDir = await resolveWorkspaceProjectRoot(
       input.session.workspaceOwnerId,
       input.session.projectId,
@@ -2169,13 +2235,16 @@ export async function executeFunctionalQaSession(input: {
   let apiResults: NonNullable<FunctionalQaRunnerOutput["apiResults"]> = [];
   let dbResults: NonNullable<FunctionalQaRunnerOutput["dbResults"]> = [];
   let browserUnavailableReason: string | undefined;
-  let environmentIssue: string | undefined;
+  let environmentIssue: string | undefined = preflightEnvIssue;
   let verificationStatus: FunctionalQaVerificationStatus = "REAL";
   let aborted = false;
   let cleanupOverride: Partial<FunctionalCleanupStatus> | undefined;
 
   try {
-    if (!targetUrl && !input.config?.runFunctionalQaRunner) {
+    if (preflightEnvIssue && !input.config?.runFunctionalQaRunner) {
+      verificationStatus = "REAL";
+      environmentIssue = preflightEnvIssue;
+    } else if (!targetUrl && !input.config?.runFunctionalQaRunner) {
       verificationStatus = "NOT_VERIFIED";
       environmentIssue =
         "No running application dev server and no HTML entry point found in the workspace. Start the app server or build entry files before Functional QA.";
@@ -2216,6 +2285,7 @@ export async function executeFunctionalQaSession(input: {
             title: wfViewports.length > 1 ? `${wf.title} (${vpKey})` : wf.title,
             route: wf.route || targetUrl,
             viewport: vpSpec,
+            ...(wf.allowHttpStatuses ? { allowHttpStatuses: wf.allowHttpStatuses } : {}),
             steps: (wf.steps ?? []).map((st) => dataManager.interpolateValue(st)),
             captureScreenshotOnFailure: true,
           });

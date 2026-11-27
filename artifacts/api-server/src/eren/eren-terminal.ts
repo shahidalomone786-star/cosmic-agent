@@ -1,8 +1,10 @@
 import type { ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { recordGovernanceAudit } from "../ruflo/phase13-governance";
 import {
   resolveWorkspaceAccess,
@@ -20,6 +22,7 @@ import {
   JAILED_EREN_HOME,
   JAILED_WORKSPACE_ROOT,
   SandboxUnavailableError,
+  shellEscapeSingle,
   spawnInOsJail,
   type SpawnOsJailHandle,
 } from "../lib/sandbox/os-jail";
@@ -88,15 +91,214 @@ export const TERMINAL_DENY_PATTERNS: RegExp[] = [
   /\bwget\s[^|]*\|\s*(sh|bash|zsh|dash)\b/,
 ];
 
+const PRIVILEGE_ESCALATION_CMDS = new Set(["sudo", "su", "doas", "pkexec"]);
+const WRAPPER_CMDS = new Set(["env", "command", "nohup", "nice", "time", "exec"]);
+const SUBSHELL_EXEC_CMDS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "eval"]);
+const PIPE_FETCH_CMDS = new Set(["curl", "wget"]);
+const PIPE_SHELL_SINKS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "eval"]);
+
+function tokenizeShellInvocation(segment: string): Array<{ raw: string; unquoted: string; quoted: boolean }> {
+  const tokens: Array<{ raw: string; unquoted: string; quoted: boolean }> = [];
+  let raw = "";
+  let unquoted = "";
+  let quote: "'" | '"' | null = null;
+  let hadQuote = false;
+  let escaped = false;
+
+  const flush = () => {
+    if (raw.length > 0 || hadQuote) {
+      tokens.push({ raw, unquoted, quoted: hadQuote });
+    }
+    raw = "";
+    unquoted = "";
+    hadQuote = false;
+  };
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (escaped) {
+      raw += ch;
+      unquoted += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      raw += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      raw += ch;
+      if (ch === quote) {
+        quote = null;
+      } else {
+        unquoted += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hadQuote = true;
+      raw += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    raw += ch;
+    unquoted += ch;
+  }
+  flush();
+  return tokens;
+}
+
+function resolveExecutableWord(tokens: Array<{ raw: string; unquoted: string; quoted: boolean }>): {
+  cmdIdx: number;
+  cmdName: string;
+} | null {
+  let idx = 0;
+  // Skip leading env assignments like FOO=bar
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!.raw) && !tokens[idx]!.quoted) {
+    idx += 1;
+  }
+  while (idx < tokens.length) {
+    const word = path.posix.basename(tokens[idx]!.unquoted);
+    if (WRAPPER_CMDS.has(word)) {
+      idx += 1;
+      // Skip wrapper flags and env assignments (e.g. env FOO=1 sudo ...)
+      while (idx < tokens.length) {
+        const w = tokens[idx]!.unquoted;
+        if (w.startsWith("-") || (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!.raw) && !tokens[idx]!.quoted)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    return { cmdIdx: idx, cmdName: word };
+  }
+  return null;
+}
+
+function isDangerousRmCommand(args: string[]): boolean {
+  let recursive = false;
+  let force = false;
+  const targets: string[] = [];
+
+  for (const arg of args) {
+    if (arg === "--") continue;
+    if (arg === "--recursive") {
+      recursive = true;
+      continue;
+    }
+    if (arg === "--force") {
+      force = true;
+      continue;
+    }
+    if (/^-[A-Za-z]+$/.test(arg)) {
+      if (arg.includes("r") || arg.includes("R")) recursive = true;
+      if (arg.includes("f")) force = true;
+      continue;
+    }
+    targets.push(arg);
+  }
+
+  if (!recursive || !force) return false;
+  for (const target of targets) {
+    const clean = target.trim();
+    if (
+      clean === "/" ||
+      clean === "/*" ||
+      clean === "/." ||
+      clean === "~" ||
+      clean === "~/" ||
+      clean === "$HOME" ||
+      clean === "${HOME}" ||
+      clean === "/.cosmic-data" ||
+      clean.startsWith("/.cosmic-data/")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkCommandSafetyInternal(command: string, depth = 0): boolean {
+  if (!command || depth > 4) return false;
+  // Fork bomb detection outside simple quoted strings
+  if (/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:/.test(command)) {
+    return true;
+  }
+
+  const segments = splitShellSegments(command);
+  let pipelineHasFetcher = false;
+
+  for (const seg of segments) {
+    if (seg.isCommentOrHeredocBody) {
+      if (seg.separator !== "|") pipelineHasFetcher = false;
+      continue;
+    }
+    const tokens = tokenizeShellInvocation(seg.text.trim());
+    const resolved = resolveExecutableWord(tokens);
+
+    if (resolved) {
+      const cmdLower = resolved.cmdName.toLowerCase();
+      if (PRIVILEGE_ESCALATION_CMDS.has(cmdLower)) {
+        return true;
+      }
+      if (cmdLower === "rm") {
+        const rmArgs = tokens.slice(resolved.cmdIdx + 1).map((t) => t.unquoted);
+        if (isDangerousRmCommand(rmArgs)) {
+          return true;
+        }
+      }
+      if (pipelineHasFetcher && PIPE_SHELL_SINKS.has(cmdLower)) {
+        return true;
+      }
+      if (PIPE_FETCH_CMDS.has(cmdLower)) {
+        pipelineHasFetcher = true;
+      }
+
+      // Recursively inspect `sh -c "..."`, `bash -c "..."`, `eval "..."`
+      if (SUBSHELL_EXEC_CMDS.has(cmdLower)) {
+        const rest = tokens.slice(resolved.cmdIdx + 1);
+        if (cmdLower === "eval") {
+          const evalBody = rest.map((t) => t.unquoted).join(" ");
+          if (checkCommandSafetyInternal(evalBody, depth + 1)) return true;
+        } else {
+          for (let i = 0; i < rest.length - 1; i += 1) {
+            if (/^-[^-]*c$/.test(rest[i]!.unquoted)) {
+              if (checkCommandSafetyInternal(rest[i + 1]!.unquoted, depth + 1)) {
+                return true;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (seg.separator !== "|") {
+      pipelineHasFetcher = false;
+    }
+  }
+
+  return false;
+}
+
 export function commandMatchesDenyList(command: string): boolean {
-  return TERMINAL_DENY_PATTERNS.some((pattern) => pattern.test(command));
+  return checkCommandSafetyInternal(command, 0);
 }
 
 export function buildShellEnv(): NodeJS.ProcessEnv {
   return {
     CI: "true",
     NODE_ENV: "development",
-    PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    PATH: "/workspace/node_modules/.bin:./node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    SHELL: "/bin/bash",
+    TERM: "xterm-256color",
     LANG: process.env.LANG || "C.UTF-8",
     HOME: JAILED_EREN_HOME,
     COSMIC_WORKSPACE_PATH: JAILED_WORKSPACE_ROOT,
@@ -114,6 +316,38 @@ export function buildShellEnv(): NodeJS.ProcessEnv {
     NO_COLOR: "1",
     FORCE_COLOR: "0",
   };
+}
+
+function getWorkspaceDotenvSecrets(workspaceRoot: string): string[] {
+  const secrets: string[] = [];
+  for (const filename of [".env", ".env.local"]) {
+    try {
+      const fullPath = path.join(workspaceRoot, filename);
+      if (!fs.existsSync(fullPath)) continue;
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile() || stat.size > 64 * 1024) continue;
+      const raw = fs.readFileSync(fullPath, "utf8");
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const eqIdx = trimmed.indexOf("=");
+        if (eqIdx <= 0) continue;
+        let val = trimmed.slice(eqIdx + 1).trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1);
+        }
+        if (val.length >= 6) {
+          secrets.push(val);
+        }
+      }
+    } catch {
+      // ignore dotenv read error
+    }
+  }
+  return secrets;
 }
 
 function buildJailedProjectEnv(
@@ -154,6 +388,8 @@ export type TerminalErrorCategory =
   | "test_failure"
   | "network_error"
   | "out_of_memory"
+  | "no_matches"
+  | "diff_found"
   | "unknown";
 
 export interface TerminalRecoveryDiagnostic {
@@ -183,14 +419,38 @@ const NODE_CLI_TO_PACKAGE: Record<string, string> = {
   playwright: "playwright",
 };
 
-function splitShellSegments(command: string): Array<{ text: string; separator: string }> {
-  const segments: Array<{ text: string; separator: string }> = [];
+function splitShellSegments(
+  command: string,
+): Array<{ text: string; separator: string; isCommentOrHeredocBody?: boolean }> {
+  const segments: Array<{ text: string; separator: string; isCommentOrHeredocBody?: boolean }> = [];
   let current = "";
   let quote: "'" | '"' | null = null;
   let escaped = false;
+  let cmdSubDepth = 0;
+  let pendingHeredocTag: string | null = null;
+  let inHeredocBody = false;
 
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]!;
+
+    if (inHeredocBody) {
+      const nlIdx = command.indexOf("\n", i);
+      const lineEnd = nlIdx === -1 ? command.length : nlIdx;
+      const line = command.slice(i, lineEnd);
+      if (pendingHeredocTag && line.trim() === pendingHeredocTag) {
+        current += line + (nlIdx !== -1 ? "\n" : "");
+        inHeredocBody = false;
+        pendingHeredocTag = null;
+        segments.push({ text: current, separator: nlIdx !== -1 ? "\n" : "", isCommentOrHeredocBody: true });
+        current = "";
+        i = nlIdx === -1 ? command.length - 1 : nlIdx;
+        continue;
+      }
+      current += line + (nlIdx !== -1 ? "\n" : "");
+      i = nlIdx === -1 ? command.length - 1 : nlIdx;
+      continue;
+    }
+
     if (escaped) {
       current += ch;
       escaped = false;
@@ -211,21 +471,76 @@ function splitShellSegments(command: string): Array<{ text: string; separator: s
       current += ch;
       continue;
     }
-    const two = command.slice(i, i + 2);
-    if (two === "&&" || two === "||") {
-      segments.push({ text: current, separator: two });
-      current = "";
+
+    // Track $(...) command substitution depth
+    if (ch === "$" && command[i + 1] === "(") {
+      cmdSubDepth += 1;
+      current += "$(";
       i += 1;
       continue;
     }
-    if (ch === ";" || ch === "|") {
-      segments.push({ text: current, separator: ch });
-      current = "";
+    if (ch === ")" && cmdSubDepth > 0) {
+      cmdSubDepth -= 1;
+      current += ch;
       continue;
+    }
+
+    // Comments at start of token outside quotes
+    if (ch === "#" && (current.length === 0 || /\s/.test(current[current.length - 1]!)) && cmdSubDepth === 0) {
+      const nlIdx = command.indexOf("\n", i);
+      const rest = nlIdx === -1 ? command.slice(i) : command.slice(i, nlIdx);
+      if (current.trim()) {
+        segments.push({ text: current, separator: "" });
+        current = "";
+      }
+      segments.push({ text: rest, separator: nlIdx === -1 ? "" : "\n", isCommentOrHeredocBody: true });
+      i = nlIdx === -1 ? command.length - 1 : nlIdx;
+      continue;
+    }
+
+    // Detect heredoc operator <<[-]?['"]?TAG['"]?
+    if (ch === "<" && command[i + 1] === "<" && command[i + 2] !== "<" && cmdSubDepth === 0) {
+      const hdMatch = /^<<-?\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))/.exec(command.slice(i));
+      if (hdMatch) {
+        pendingHeredocTag = hdMatch[1] ?? hdMatch[2] ?? hdMatch[3] ?? null;
+        current += hdMatch[0];
+        i += hdMatch[0].length - 1;
+        continue;
+      }
+    }
+
+    if (ch === "\n") {
+      segments.push({ text: current, separator: "\n" });
+      current = "";
+      if (pendingHeredocTag) {
+        inHeredocBody = true;
+      }
+      continue;
+    }
+
+    if (cmdSubDepth === 0) {
+      const two = command.slice(i, i + 2);
+      if (two === "&&" || two === "||") {
+        segments.push({ text: current, separator: two });
+        current = "";
+        i += 1;
+        continue;
+      }
+      if (ch === ";" || ch === "|" || ch === "&") {
+        segments.push({ text: current, separator: ch });
+        current = "";
+        continue;
+      }
     }
     current += ch;
   }
-  segments.push({ text: current, separator: "" });
+  if (current.length > 0 || segments.length === 0) {
+    segments.push({
+      text: current,
+      separator: "",
+      ...(inHeredocBody ? { isCommentOrHeredocBody: true } : {}),
+    });
+  }
   return segments;
 }
 
@@ -307,6 +622,10 @@ export function applyHeadlessCommandFlags(command: string): {
   const appliedFlags: string[] = [];
   let rebuilt = "";
   for (const seg of segments) {
+    if (seg.isCommentOrHeredocBody) {
+      rebuilt += seg.text + seg.separator;
+      continue;
+    }
     const norm = normalizeSegmentForHeadless(seg.text);
     rebuilt += norm.text + seg.separator;
     appliedFlags.push(...norm.applied);
@@ -662,6 +981,37 @@ export function analyzeTerminalFailure(input: {
     };
   }
 
+  // 13. Non-error exit code 1 from search/diff utilities
+  if (input.exitCode === 1 && !input.stderr.trim()) {
+    const trimmedLead = input.command.trim();
+    if (/^(?:grep|egrep|fgrep|rg)\b/.test(trimmedLead)) {
+      return {
+        category: "no_matches",
+        exitCode: 1,
+        exitCodeMeaning: "No matches found (normal grep/rg exit code 1).",
+        signal,
+        summary: "Search command completed with zero matching lines.",
+        suggestedFixes: [
+          "This is normal when no lines matched. Broaden the pattern or proceed accordingly.",
+        ],
+        retryable: false,
+      };
+    }
+    if (/^(?:diff|cmp)\b/.test(trimmedLead)) {
+      return {
+        category: "diff_found",
+        exitCode: 1,
+        exitCodeMeaning: "Differences detected (normal diff/cmp exit code 1).",
+        signal,
+        summary: "Compared files differ.",
+        suggestedFixes: [
+          "Inspect stdout for the diff lines.",
+        ],
+        retryable: false,
+      };
+    }
+  }
+
   // Fallback
   const lastMeaningfulLine =
     combined
@@ -684,8 +1034,33 @@ export function analyzeTerminalFailure(input: {
 }
 
 export function cleanupShellHome(): void {
-  // Jailed shells now mount an ephemeral tmpfs /tmp/eren-home per run,
-  // so no persistent host shell-home directory needs cleanup.
+  // Per-project isolated scratch tmp dirs are cleaned via cleanupProjectShellState / stopProcessesForProject.
+}
+
+function extractDiagnosticHighlightsFromMiddle(
+  middleText: string,
+  maxBytes: number,
+): string {
+  if (maxBytes < 120 || !middleText) return "";
+  const diagRegex =
+    /(?:error\s+TS\d+:|CRITICAL[_A-Z]*|SyntaxError:|TypeError:|ReferenceError:|AssertionError:|FATAL|(?:\s|^)FAIL(?:\s|:)|Exception:|UnhandledRejection|Cannot find (?:module|package)|ERR_[A-Z0-9_]+)/i;
+  const seen = new Set<string>();
+  const picked: string[] = [];
+  let usedBytes = 0;
+
+  for (const rawLine of middleText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !diagRegex.test(line)) continue;
+    const clipped = line.length > 260 ? `${line.slice(0, 260)}...` : line;
+    if (seen.has(clipped)) continue;
+    const lineBytes = Buffer.byteLength(clipped, "utf8") + 1;
+    if (usedBytes + lineBytes > maxBytes) break;
+    seen.add(clipped);
+    picked.push(clipped);
+    usedBytes += lineBytes;
+    if (picked.length >= 16) break;
+  }
+  return picked.join("\n");
 }
 
 export function capCommandOutput(
@@ -697,15 +1072,38 @@ export function capCommandOutput(
   if (byteLength <= maxBytes) {
     return { output: text, truncated: false };
   }
-  const marker = `\n\n[... output truncated: ${byteLength} bytes total, showing head + tail capped at ~${maxBytes} bytes ...]\n\n`;
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  const budget = Math.max(256, maxBytes - markerBytes);
-  const headBytes = Math.floor(budget / 2);
-  const tailBytes = budget - headBytes;
+
+  const baseMarker = `\n\n[... output truncated: ${byteLength} bytes total, showing head + tail capped at ~${maxBytes} bytes ...]\n\n`;
+  const baseMarkerBytes = Buffer.byteLength(baseMarker, "utf8");
+  const totalBudget = Math.max(256, maxBytes - baseMarkerBytes);
+  const middleBudget = byteLength > 8_000 ? Math.min(2_400, Math.floor(totalBudget * 0.22)) : 0;
+  const headTailBudget = Math.max(256, totalBudget - middleBudget);
+
+  const headBytes = Math.floor(headTailBudget / 2);
+  const tailBytes = headTailBudget - headBytes;
   const head = buf.subarray(0, headBytes).toString("utf8").replace(/\uFFFD+$/, "");
   const tail = buf.subarray(byteLength - tailBytes).toString("utf8").replace(/^\uFFFD+/, "");
+  const middleRaw =
+    middleBudget > 0 && byteLength - tailBytes > headBytes
+      ? buf.subarray(headBytes, byteLength - tailBytes).toString("utf8")
+      : "";
+  const highlights = middleBudget > 0 ? extractDiagnosticHighlightsFromMiddle(middleRaw, middleBudget - 60) : "";
+
+  const marker = highlights
+    ? `\n\n[... output truncated: ${byteLength} bytes total; key diagnostic lines from middle ...]\n${highlights}\n[... end middle diagnostics, showing tail ...]\n\n`
+    : baseMarker;
+
+  let combined = `${head}${marker}${tail}`;
+  if (Buffer.byteLength(combined, "utf8") > maxBytes) {
+    // Re-clamp strictly if middle marker slightly exceeded target
+    const fallbackBudget = Math.max(256, maxBytes - baseMarkerBytes);
+    const fbHead = buf.subarray(0, Math.floor(fallbackBudget / 2)).toString("utf8").replace(/\uFFFD+$/, "");
+    const fbTail = buf.subarray(byteLength - (fallbackBudget - Math.floor(fallbackBudget / 2))).toString("utf8").replace(/^\uFFFD+/, "");
+    combined = `${fbHead}${baseMarker}${fbTail}`;
+  }
+
   return {
-    output: `${head}${marker}${tail}`,
+    output: combined,
     truncated: true,
   };
 }
@@ -843,6 +1241,20 @@ export function createLiveStreamLimiter(
   };
 }
 
+export type TerminalProcessState =
+  | "starting"
+  | "listening"
+  | "restarting"
+  | "crashed"
+  | "stopped"
+  | "failed";
+
+export type TerminalProcessHealthStatus =
+  | "starting"
+  | "healthy"
+  | "unhealthy"
+  | "dead";
+
 export interface TerminalProcess {
   name: string;
   projectId: string;
@@ -851,15 +1263,56 @@ export interface TerminalProcess {
   child: ChildProcess;
   port: number;
   cwd: string;
+  command: string;
+  executedCommand: string;
+  isPreviewServer: boolean;
+  state: TerminalProcessState;
+  healthStatus: TerminalProcessHealthStatus;
+  exitCode: number | null;
+  signal: string | null;
+  failureReason?: string;
   logs: string[];
   startedAt: number;
   lastActivityAt: number;
+  lastHealthyAt?: number;
+  lastRestartAt?: number;
+  restartCount: number;
+  maxRestarts: number;
+  autoRestartOnCrash: boolean;
+  onOutput?: (chunk: TerminalOutputChunk) => void;
+  liveStreamOptions?: LiveStreamLimiterOptions;
   stopRequested: boolean;
   sandboxed: true;
   jailCleanup?: () => Promise<void>;
 }
 
+const DEFAULT_PREVIEW_MAX_RESTARTS = 3;
 const runningProcesses = new Map<string, TerminalProcess>();
+const pendingRestartTimers = new Map<string, NodeJS.Timeout>();
+
+export interface ProcessLifecycleHistoryRecord {
+  name: string;
+  projectId: string;
+  ownerId: string;
+  port: number;
+  pid: number;
+  running: boolean;
+  state: TerminalProcessState;
+  healthStatus: TerminalProcessHealthStatus;
+  exitCode: number | null;
+  signal: string | null;
+  failureReason?: string;
+  startedAt: number;
+  lastActivityAt: number;
+  lastHealthyAt?: number;
+  lastRestartAt?: number;
+  restartCount: number;
+  maxRestarts: number;
+  logs: string[];
+  updatedAt: number;
+}
+
+const lastProjectProcessHistory = new Map<string, ProcessLifecycleHistoryRecord>();
 
 function processProjectKey(ownerId: string, projectId: string): string {
   return `${ownerId}::${projectId}`;
@@ -873,10 +1326,73 @@ function isEntryAlive(entry: TerminalProcess): boolean {
   return entry.child.exitCode === null && entry.child.signalCode === null && !entry.stopRequested;
 }
 
+function snapshotFromEntry(entry: TerminalProcess): ProcessLifecycleHistoryRecord {
+  const running = isEntryAlive(entry);
+  return {
+    name: entry.name,
+    projectId: entry.projectId,
+    ownerId: entry.ownerId,
+    port: entry.port,
+    pid: entry.child.pid ?? -1,
+    running,
+    state: running ? entry.state : entry.state === "starting" || entry.state === "listening" ? (entry.stopRequested ? "stopped" : "crashed") : entry.state,
+    healthStatus: running ? entry.healthStatus : "dead",
+    exitCode: entry.exitCode ?? entry.child.exitCode ?? null,
+    signal: entry.signal ?? entry.child.signalCode ?? null,
+    ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
+    startedAt: entry.startedAt,
+    lastActivityAt: entry.lastActivityAt,
+    ...(entry.lastHealthyAt ? { lastHealthyAt: entry.lastHealthyAt } : {}),
+    ...(entry.lastRestartAt ? { lastRestartAt: entry.lastRestartAt } : {}),
+    restartCount: entry.restartCount,
+    maxRestarts: entry.maxRestarts,
+    logs: [...entry.logs],
+    updatedAt: Date.now(),
+  };
+}
+
+function recordProcessHistory(entry: TerminalProcess): void {
+  lastProjectProcessHistory.set(
+    processProjectKey(entry.ownerId, entry.projectId),
+    snapshotFromEntry(entry),
+  );
+}
+
 export type ProcessUpdateEvent =
-  | { type: "started"; ownerId?: string; projectId: string; name: string; port: number }
+  | {
+      type: "started";
+      ownerId?: string;
+      projectId: string;
+      name: string;
+      port: number;
+      state?: TerminalProcessState;
+      healthStatus?: TerminalProcessHealthStatus;
+      restartCount?: number;
+      lastRestartAt?: number;
+    }
+  | {
+      type: "restarting";
+      ownerId?: string;
+      projectId: string;
+      name: string;
+      port: number;
+      restartCount: number;
+      delayMs: number;
+      reason?: string;
+    }
   | { type: "log"; ownerId?: string; projectId: string; name: string; line: string }
-  | { type: "stopped"; ownerId?: string; projectId: string; name: string; code?: number | null };
+  | {
+      type: "stopped";
+      ownerId?: string;
+      projectId: string;
+      name: string;
+      code?: number | null;
+      state?: TerminalProcessState;
+      healthStatus?: TerminalProcessHealthStatus;
+      failureReason?: string;
+      restartCount?: number;
+      lastRestartAt?: number;
+    };
 
 const processListeners = new Map<string, Set<(ev: ProcessUpdateEvent) => void>>();
 
@@ -923,6 +1439,7 @@ function listProjectProcessEntries(projectId: string, ownerId?: string): Termina
     if (entry.projectId !== projectId) continue;
     if (ownerId && entry.ownerId !== ownerId) continue;
     if (!isEntryAlive(entry)) {
+      recordProcessHistory(entry);
       runningProcesses.delete(key);
       continue;
     }
@@ -967,6 +1484,14 @@ export interface RunningProcessSnapshot {
   port: number;
   pid: number;
   running: boolean;
+  state: TerminalProcessState;
+  healthStatus: TerminalProcessHealthStatus;
+  exitCode: number | null;
+  signal: string | null;
+  failureReason?: string;
+  restartCount: number;
+  lastRestartAt?: number;
+  lastHealthyAt?: number;
   logs: string[];
   startedAt: number;
   lastActivityAt: number;
@@ -987,10 +1512,31 @@ export function getRunningProcessForProject(
     port: entry.port,
     pid: entry.child.pid ?? -1,
     running,
+    state: entry.state,
+    healthStatus: entry.healthStatus,
+    exitCode: entry.exitCode,
+    signal: entry.signal,
+    ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
+    restartCount: entry.restartCount,
+    ...(entry.lastRestartAt ? { lastRestartAt: entry.lastRestartAt } : {}),
+    ...(entry.lastHealthyAt ? { lastHealthyAt: entry.lastHealthyAt } : {}),
     logs: [...entry.logs],
     startedAt: entry.startedAt,
     lastActivityAt: entry.lastActivityAt,
   };
+}
+
+export function getLastProcessHistoryForProject(
+  projectId: string,
+  ownerId?: string,
+): ProcessLifecycleHistoryRecord | undefined {
+  if (ownerId) {
+    return lastProjectProcessHistory.get(processProjectKey(ownerId, projectId));
+  }
+  for (const record of lastProjectProcessHistory.values()) {
+    if (record.projectId === projectId) return record;
+  }
+  return undefined;
 }
 
 export function getRunningProcessesForProject(
@@ -1004,6 +1550,14 @@ export function getRunningProcessesForProject(
     port: entry.port,
     pid: entry.child.pid ?? -1,
     running: isEntryAlive(entry),
+    state: entry.state,
+    healthStatus: entry.healthStatus,
+    exitCode: entry.exitCode,
+    signal: entry.signal,
+    ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
+    restartCount: entry.restartCount,
+    ...(entry.lastRestartAt ? { lastRestartAt: entry.lastRestartAt } : {}),
+    ...(entry.lastHealthyAt ? { lastHealthyAt: entry.lastHealthyAt } : {}),
     logs: [...entry.logs],
     startedAt: entry.startedAt,
     lastActivityAt: entry.lastActivityAt,
@@ -1134,9 +1688,221 @@ async function resolveWorkspaceCwd(root: string, cwd?: string): Promise<string> 
   return assertWorkspacePath(root, safeCwd, true);
 }
 
+interface ProjectShellSessionState {
+  cwdSubdir: string;
+  exportedEnv: Record<string, string>;
+  updatedAt: number;
+}
+
+const SHELL_PROTECTED_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "SHELL",
+  "USER",
+  "LOGNAME",
+  "PWD",
+  "OLDPWD",
+  "SHLVL",
+  "_",
+  "IFS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "COSMIC_WORKSPACE_PATH",
+  "COSMIC_SANDBOXED",
+  "COSMIC_PROJECT_ID",
+  "DATABASE_URL",
+  "CI",
+  "DEBIAN_FRONTEND",
+  "NPM_CONFIG_YES",
+  "npm_config_yes",
+  "npm_config_cache",
+  "npm_config_update_notifier",
+  "npm_config_fund",
+  "npm_config_audit",
+  "PIP_NO_INPUT",
+  "GIT_TERMINAL_PROMPT",
+  "PAGER",
+  "NO_COLOR",
+  "FORCE_COLOR",
+]);
+
+const projectShellStates = new Map<string, ProjectShellSessionState>();
+
+function cleanScratchSegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || "default";
+}
+
+function getProjectScratchTmpDir(ownerId: string, projectId: string): string {
+  return path.join(
+    os.tmpdir(),
+    "cosmic-eren-tmp",
+    `${cleanScratchSegment(ownerId)}__${cleanScratchSegment(projectId)}`,
+  );
+}
+
+function shellStateKey(ownerId: string, projectId: string, sessionId?: string): string {
+  return sessionId ? `${ownerId}::${projectId}::${sessionId}` : `${ownerId}::${projectId}`;
+}
+
+export function cleanupProjectShellState(ownerId: string, projectId: string): void {
+  const prefix = `${ownerId}::${projectId}`;
+  for (const key of Array.from(projectShellStates.keys())) {
+    if (key === prefix || key.startsWith(`${prefix}::`)) {
+      projectShellStates.delete(key);
+    }
+  }
+  storedCommandOutputs.delete(processProjectKey(ownerId, projectId));
+  const tmpDir = getProjectScratchTmpDir(ownerId, projectId);
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup failure
+  }
+}
+
+interface StoredCommandOutputRecord {
+  outputId: string;
+  command: string;
+  cwd: string;
+  exitCode: number;
+  fullText: string;
+  lines: string[];
+  totalBytes: number;
+  fullOutputPath: string;
+  createdAt: number;
+}
+
+const MAX_STORED_COMMAND_LOGS = 20;
+const MAX_STORED_COMMAND_CHARS = 2 * 1024 * 1024;
+const storedCommandOutputs = new Map<string, StoredCommandOutputRecord[]>();
+
+function storeCommandOutputRecord(
+  ownerId: string,
+  projectId: string,
+  scratchTmpDir: string,
+  record: Omit<StoredCommandOutputRecord, "outputId" | "lines" | "totalBytes" | "fullOutputPath" | "createdAt">,
+): { outputId: string; fullOutputPath: string; totalBytes: number; totalLines: number } {
+  const outputId = `cmd-${randomUUID().slice(0, 12)}`;
+  const clipped =
+    record.fullText.length > MAX_STORED_COMMAND_CHARS
+      ? `${record.fullText.slice(0, MAX_STORED_COMMAND_CHARS)}\n[... full log store cap reached (${MAX_STORED_COMMAND_CHARS} chars) ...]`
+      : record.fullText;
+  const lines = clipped ? clipped.split(/\r?\n/) : [];
+  const totalBytes = Buffer.byteLength(clipped, "utf8");
+  const relLogPath = path.posix.join("eren-cmd-logs", `${outputId}.log`);
+  const fullOutputPath = `/tmp/${relLogPath}`;
+
+  try {
+    const hostLogDir = path.join(scratchTmpDir, "eren-cmd-logs");
+    fs.mkdirSync(hostLogDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(scratchTmpDir, relLogPath), clipped, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // non-fatal if disk write fails; in-memory store still holds lines
+  }
+
+  const key = processProjectKey(ownerId, projectId);
+  const existing = storedCommandOutputs.get(key) ?? [];
+  existing.push({
+    outputId,
+    command: record.command,
+    cwd: record.cwd,
+    exitCode: record.exitCode,
+    fullText: clipped,
+    lines,
+    totalBytes,
+    fullOutputPath,
+    createdAt: Date.now(),
+  });
+  while (existing.length > MAX_STORED_COMMAND_LOGS) {
+    existing.shift();
+  }
+  storedCommandOutputs.set(key, existing);
+  return { outputId, fullOutputPath, totalBytes, totalLines: lines.length };
+}
+
+export function readCommandOutput(input: {
+  userId: string;
+  ownerId?: string;
+  projectId: string;
+  outputId: string;
+  startLine?: number;
+  endLine?: number;
+  search?: string;
+}): {
+  ok: boolean;
+  outputId: string;
+  command: string;
+  totalLines: number;
+  totalBytes: number;
+  startLine: number;
+  endLine: number;
+  content: string;
+  truncated: boolean;
+} | undefined {
+  const effectiveOwnerId = input.ownerId ?? input.userId;
+  const key = processProjectKey(effectiveOwnerId, input.projectId);
+  const list = storedCommandOutputs.get(key) ?? [];
+  const rec = list.find((item) => item.outputId === input.outputId);
+  if (!rec) return undefined;
+
+  if (typeof input.search === "string" && input.search.trim()) {
+    const needle = input.search.trim().toLowerCase();
+    const matched: string[] = [];
+    for (let idx = 0; idx < rec.lines.length; idx += 1) {
+      if (rec.lines[idx]!.toLowerCase().includes(needle)) {
+        matched.push(`${idx + 1}: ${rec.lines[idx]!}`);
+        if (matched.length >= 200) break;
+      }
+    }
+    const content = matched.join("\n");
+    const capped = capCommandOutput(content, MAX_COMMAND_OUTPUT_BYTES);
+    return {
+      ok: true,
+      outputId: rec.outputId,
+      command: rec.command,
+      totalLines: rec.lines.length,
+      totalBytes: rec.totalBytes,
+      startLine: 1,
+      endLine: rec.lines.length,
+      content: capped.output,
+      truncated: capped.truncated || matched.length >= 200,
+    };
+  }
+
+  const totalLines = rec.lines.length;
+  const startLine =
+    typeof input.startLine === "number" && Number.isFinite(input.startLine)
+      ? Math.max(1, Math.floor(input.startLine))
+      : 1;
+  const defaultEnd = Math.min(totalLines, startLine + 199);
+  const endLine =
+    typeof input.endLine === "number" && Number.isFinite(input.endLine)
+      ? Math.min(totalLines, Math.max(startLine, Math.floor(input.endLine)))
+      : defaultEnd;
+  const sliced = rec.lines
+    .slice(startLine - 1, endLine)
+    .map((line, i) => `${startLine + i}: ${line}`)
+    .join("\n");
+  const capped = capCommandOutput(sliced, MAX_COMMAND_OUTPUT_BYTES);
+
+  return {
+    ok: true,
+    outputId: rec.outputId,
+    command: rec.command,
+    totalLines,
+    totalBytes: rec.totalBytes,
+    startLine,
+    endLine,
+    content: capped.output,
+    truncated: capped.truncated || endLine < totalLines,
+  };
+}
+
 export interface RunCommandInput {
   userId: string;
   projectId: string;
+  sessionId?: string;
   command: string;
   cwd?: string;
   timeoutMs?: number;
@@ -1157,6 +1923,10 @@ export interface RunCommandResult {
   stdout: string;
   stderr: string;
   output: string;
+  totalBytes?: number;
+  totalLines?: number;
+  outputId?: string;
+  fullOutputPath?: string;
   command: string;
   executedCommand: string;
   appliedHeadlessFlags: string[];
@@ -1165,8 +1935,24 @@ export interface RunCommandResult {
   recovery?: TerminalRecoveryDiagnostic;
 }
 
+function parseNullDelimitedEnv(rawBuf: Buffer): Record<string, string> {
+  const out: Record<string, string> = {};
+  const entries = rawBuf.toString("utf8").split("\0");
+  for (const entry of entries) {
+    if (!entry) continue;
+    const eqIdx = entry.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const k = entry.slice(0, eqIdx);
+    const v = entry.slice(eqIdx + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k)) continue;
+    if (SHELL_PROTECTED_ENV_KEYS.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export async function runCommand(input: RunCommandInput): Promise<RunCommandResult> {
-  const { userId, projectId, command, timeoutMs, signal, onOutput, liveStreamOptions } = input;
+  const { userId, projectId, sessionId, command, timeoutMs, signal, onOutput, liveStreamOptions } = input;
 
   if (!isShellTerminalMode()) {
     await auditTerminal(userId, projectId, "run_command", "denied", {
@@ -1206,19 +1992,62 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
   }
 
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
-  const absoluteCwd = await resolveWorkspaceCwd(root, input.cwd);
+  const stateKey = shellStateKey(workspace.ownerId, workspace.projectId, sessionId);
+  const shellState = projectShellStates.get(stateKey) ?? {
+    cwdSubdir: "",
+    exportedEnv: {},
+    updatedAt: Date.now(),
+  };
+
+  let requestedCwd = input.cwd;
+  if (requestedCwd === undefined && shellState.cwdSubdir) {
+    const candidateAbs = path.join(root, shellState.cwdSubdir);
+    if (fs.existsSync(candidateAbs)) {
+      requestedCwd = shellState.cwdSubdir;
+    } else {
+      shellState.cwdSubdir = "";
+    }
+  }
+
+  const absoluteCwd = await resolveWorkspaceCwd(root, requestedCwd);
   const workspaceSubdir = path.relative(root, absoluteCwd);
   await ensureProjectDatabase(workspace.ownerId, workspace.projectId);
+
+  const scratchTmpDir = getProjectScratchTmpDir(workspace.ownerId, workspace.projectId);
+  fs.mkdirSync(scratchTmpDir, { recursive: true, mode: 0o700 });
+  const stateNonce = randomUUID().slice(0, 12);
+  const hostCmdFile = path.join(scratchTmpDir, `.eren-cmd-${stateNonce}.sh`);
+  const hostCwdFile = path.join(scratchTmpDir, `.eren-state-${stateNonce}.cwd`);
+  const hostEnvFile = path.join(scratchTmpDir, `.eren-state-${stateNonce}.env`);
+  const jailedCmdFile = `/tmp/.eren-cmd-${stateNonce}.sh`;
+  const jailedCwdFile = `/tmp/.eren-state-${stateNonce}.cwd`;
+  const jailedEnvFile = `/tmp/.eren-state-${stateNonce}.env`;
+
+  // Write user script cleanly to jailed /tmp file and wrap with EXIT trap to capture persistent cwd + exports
+  fs.writeFileSync(hostCmdFile, `${executedCommand}\n`, { encoding: "utf8", mode: 0o600 });
+  const wrappedCommand = [
+    `__eren_save_state() {`,
+    `  local __ec=$?`,
+    `  pwd -P > ${shellEscapeSingle(jailedCwdFile)} 2>/dev/null || true`,
+    `  env -0 > ${shellEscapeSingle(jailedEnvFile)} 2>/dev/null || true`,
+    `  return $__ec`,
+    `}`,
+    `trap __eren_save_state EXIT`,
+    `source ${shellEscapeSingle(jailedCmdFile)}`,
+  ].join("\n");
 
   const startedAt = Date.now();
   let timedOut = false;
   let aborted = false;
   let stdout = "";
   let stderr = "";
+  let fullStdout = "";
+  let fullStderr = "";
   let stdoutBytes = 0;
   let stderrBytes = 0;
   let streamTruncated = false;
   const MAX_STREAM_CAPTURE_CHARS = MAX_COMMAND_OUTPUT_BYTES * 8;
+  const MAX_FULL_LOG_CHARS = MAX_STORED_COMMAND_CHARS;
   let exitCode = 1;
 
   const liveLimiter = onOutput
@@ -1230,16 +2059,37 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       ? timeoutMs
       : DEFAULT_COMMAND_TIMEOUT_MS;
 
-  const env = buildJailedProjectEnv(workspace.ownerId, workspace.projectId);
-  const getSecrets = () => getProjectSecretValues(workspace.ownerId, workspace.projectId);
+  const baseJailedEnv = buildJailedProjectEnv(workspace.ownerId, workspace.projectId);
+  const baselineKeysSnapshot = new Set(Object.keys(baseJailedEnv));
+  const env = {
+    ...shellState.exportedEnv,
+    ...baseJailedEnv,
+  };
+  const dotenvSecrets = getWorkspaceDotenvSecrets(root);
+  const getSecrets = () => [
+    ...getProjectSecretValues(workspace.ownerId, workspace.projectId),
+    ...dotenvSecrets,
+  ];
+
+  const cleanupStateTempFiles = () => {
+    for (const f of [hostCmdFile, hostCwdFile, hostEnvFile]) {
+      try {
+        fs.rmSync(f, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   let jail: SpawnOsJailHandle;
   try {
     jail = await spawnInOsJail({
       workspacePath: root,
       workspaceSubdir,
-      command: executedCommand,
+      command: wrappedCommand,
       env,
+      persistentTmpDir: scratchTmpDir,
+      preferBash: true,
       extraMounts: [
         {
           hostPath: getProjectDatabaseDir(workspace.ownerId, workspace.projectId),
@@ -1250,12 +2100,12 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       allowNetwork: true,
       cpuLimitSeconds: Math.max(15, Math.ceil(effectiveTimeoutMs / 1000) + 10),
       maxOpenFiles: 1024,
-      maxFileSizeBytes: 100 * 1024 * 1024,
+      maxFileSizeBytes: 256 * 1024 * 1024,
       maxProcesses: 256,
-      tmpfsSizeMb: 128,
       detached: process.platform !== "win32",
     });
   } catch (err) {
+    cleanupStateTempFiles();
     if (err instanceof SandboxUnavailableError) {
       await auditTerminal(userId, projectId, "run_command", "denied", {
         reason: "sandbox_unavailable",
@@ -1300,6 +2150,11 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       return `${next.slice(0, half)}\n[... stream output truncated ...]\n${next.slice(-half)}`;
     };
 
+    const appendFull = (current: string, text: string): string => {
+      if (current.length >= MAX_FULL_LOG_CHARS) return current;
+      return current + text.slice(0, MAX_FULL_LOG_CHARS - current.length);
+    };
+
     const stdoutRedactor = createSecretRedactionTransform(getSecrets, redactIndependentAgentText);
     const stderrRedactor = createSecretRedactionTransform(getSecrets, redactIndependentAgentText);
 
@@ -1316,12 +2171,14 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       const redacted = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       stdoutBytes += Buffer.byteLength(redacted, "utf8");
       stdout = appendStream(stdout, redacted);
+      fullStdout = appendFull(fullStdout, redacted);
       liveLimiter?.push("stdout", redacted);
     });
     stderrRedactor.on("data", (chunk: string | Buffer) => {
       const redacted = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       stderrBytes += Buffer.byteLength(redacted, "utf8");
       stderr = appendStream(stderr, redacted);
+      fullStderr = appendFull(fullStderr, redacted);
       liveLimiter?.push("stderr", redacted);
     });
 
@@ -1331,6 +2188,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
     child.once("error", (err: Error) => {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
+      cleanupStateTempFiles();
       const durationMs = Date.now() - startedAt;
       const safeErr = redactSecretsInText(redactIndependentAgentText(err.message), getSecrets());
       liveLimiter?.push("stderr", safeErr);
@@ -1377,12 +2235,68 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
       void Promise.all([stdoutDone, stderrDone, jail.cleanup()]).then(() => {
+        // Persist post-command cwd & user-exported env vars before removing temp state files
+        let nextJailedCwd = jailedCwd;
+        try {
+          if (fs.existsSync(hostCwdFile)) {
+            const postPwd = fs.readFileSync(hostCwdFile, "utf8").trim();
+            if (postPwd === JAILED_WORKSPACE_ROOT) {
+              shellState.cwdSubdir = "";
+              nextJailedCwd = JAILED_WORKSPACE_ROOT;
+            } else if (postPwd.startsWith(`${JAILED_WORKSPACE_ROOT}/`)) {
+              const rel = path.posix.relative(JAILED_WORKSPACE_ROOT, postPwd);
+              if (rel && !rel.startsWith("..") && fs.existsSync(path.join(root, rel))) {
+                shellState.cwdSubdir = rel;
+                nextJailedCwd = postPwd;
+              }
+            } else {
+              // Command cd'd outside /workspace (e.g. cd / or cd /tmp); reset persisted cwd to /workspace
+              shellState.cwdSubdir = "";
+              nextJailedCwd = JAILED_WORKSPACE_ROOT;
+            }
+          }
+          if (fs.existsSync(hostEnvFile)) {
+            const captured = parseNullDelimitedEnv(fs.readFileSync(hostEnvFile));
+            const nextExported: Record<string, string> = {};
+            for (const [k, v] of Object.entries(captured)) {
+              // Keep vars added/changed by user commands (ignore unchanged baseline vars)
+              if (!baselineKeysSnapshot.has(k) || baseJailedEnv[k] !== v) {
+                nextExported[k] = v;
+              }
+            }
+            shellState.exportedEnv = nextExported;
+          }
+          shellState.updatedAt = Date.now();
+          projectShellStates.set(stateKey, shellState);
+        } catch {
+          // ignore state capture error
+        } finally {
+          cleanupStateTempFiles();
+        }
+
         exitCode = timedOut ? 124 : (code ?? 1);
         const durationMs = Date.now() - startedAt;
+        const fullCombined = [fullStdout.trim(), fullStderr.trim()].filter(Boolean).join("\n");
         const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
         const capped = capCommandOutput(combined);
         const stdoutCapped = capCommandOutput(stdout.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
         const stderrCapped = capCommandOutput(stderr.trim(), Math.floor(MAX_COMMAND_OUTPUT_BYTES / 2));
+        const isTruncated =
+          streamTruncated || capped.truncated || stdoutCapped.truncated || stderrCapped.truncated;
+
+        let outputMeta: { outputId: string; fullOutputPath: string; totalBytes: number; totalLines: number } | undefined;
+        if (isTruncated && fullCombined) {
+          outputMeta = storeCommandOutputRecord(workspace.ownerId, workspace.projectId, scratchTmpDir, {
+            command: trimmed,
+            cwd: nextJailedCwd,
+            exitCode,
+            fullText: fullCombined,
+          });
+        }
+
+        const totalBytesRaw = stdoutBytes + stderrBytes;
+        const totalLinesRaw = fullCombined ? fullCombined.split(/\r?\n/).length : 0;
+
         const ok = !timedOut && !aborted && exitCode === 0;
         const recovery = ok
           ? undefined
@@ -1398,25 +2312,28 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         const result: RunCommandResult = {
           ok,
           exitCode,
-          exitCodeMeaning: describeExitCode(exitCode, closeSignal, timedOut),
+          exitCodeMeaning: recovery?.exitCodeMeaning ?? describeExitCode(exitCode, closeSignal, timedOut),
           signal: closeSignal,
           durationMs,
           timedOut,
-          truncated: streamTruncated || capped.truncated || stdoutCapped.truncated || stderrCapped.truncated,
+          truncated: isTruncated,
           liveStreamTruncated: liveLimiter?.wasTruncated() ?? false,
           stdout: stdoutCapped.output,
           stderr: stderrCapped.output,
           output: capped.output,
+          totalBytes: outputMeta?.totalBytes ?? totalBytesRaw,
+          totalLines: outputMeta?.totalLines ?? totalLinesRaw,
+          ...(outputMeta ? { outputId: outputMeta.outputId, fullOutputPath: outputMeta.fullOutputPath } : {}),
           command: trimmed,
           executedCommand,
           appliedHeadlessFlags: headless.appliedFlags,
-          cwd: jailedCwd,
+          cwd: nextJailedCwd,
           sandboxed: true,
           ...(recovery ? { recovery } : {}),
         };
         void auditTerminal(userId, projectId, "run_command", "completed", {
           command: trimmed,
-          cwd: jailedCwd,
+          cwd: nextJailedCwd,
           sandboxed: true,
           exitCode,
           signal: closeSignal,
@@ -1440,6 +2357,12 @@ export interface StartProcessInput {
   name: string;
   command: string;
   cwd?: string;
+  isPreviewServer?: boolean;
+  waitForListening?: boolean;
+  readinessTimeoutMs?: number;
+  autoRestartOnCrash?: boolean;
+  maxRestarts?: number;
+  restartCount?: number;
   onOutput?: (chunk: TerminalOutputChunk) => void;
   liveStreamOptions?: LiveStreamLimiterOptions;
 }
@@ -1450,28 +2373,72 @@ export interface StartProcessResult {
   port: number;
   pid: number;
   startedAt: number;
+  state: TerminalProcessState;
+  healthStatus: TerminalProcessHealthStatus;
+  restartCount: number;
+  executedCommand: string;
   activeProcessCount: number;
   maxProcessesPerProject: number;
   sandboxed: true;
 }
 
-function prepareDevServerProcessCommand(
-  command: string,
+function prepareSingleDevServerSegment(
+  trimmed: string,
   absoluteCwd: string,
 ): string {
-  const trimmed = command.trim();
-  // Do not rewrite compound shell pipelines or commands that already set a port.
-  if (
-    !trimmed ||
-    /[;&|<>`\n]/.test(trimmed) ||
-    /(?:--port\b|-p\s+\d+|\$PORT\b|\$\{PORT\})/.test(trimmed)
-  ) {
+  if (!trimmed || /[|<>`\n]/.test(trimmed)) {
     return trimmed;
   }
 
-  // Direct Vite invocation: `vite`, `npx vite`, `pnpx vite`, `bunx vite`
+  // Strip hardcoded port flags for direct server runners that accept $PORT / --port $PORT
   if (/^(?:(?:npx|pnpx|bunx)\s+)?vite(?:\s+preview)?(?:\s|$)/i.test(trimmed) && !/\bvite\s+build\b/i.test(trimmed)) {
-    return `${trimmed} --port $PORT --host 127.0.0.1`;
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+(?:--port|-p)(?:=|\s+)\d+/g, "")
+      .replace(/\s+--host(?:=|\s+)\S+/g, "");
+    return `${cleaned} --port $PORT --host 127.0.0.1`;
+  }
+
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?next\s+(?:dev|start)(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+(?:--port|-p)(?:=|\s+)\d+/g, "")
+      .replace(/\s+(?:--hostname|-H)(?:=|\s+)\S+/g, "");
+    return `${cleaned} -p $PORT -H 127.0.0.1`;
+  }
+
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?astro\s+(?:dev|preview)(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+(?:--port|-p)(?:=|\s+)\d+/g, "")
+      .replace(/\s+--host(?:=|\s+)\S+/g, "");
+    return `${cleaned} --port $PORT --host 127.0.0.1`;
+  }
+
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?serve(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed.replace(/\s+(?:-l|--listen|-p)(?:=|\s+)\S+/g, "");
+    return `${cleaned} -l tcp://127.0.0.1:$PORT`;
+  }
+
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?http-server(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+(?:-p|--port)(?:=|\s+)\d+/g, "")
+      .replace(/\s+-a\s+\S+/g, "");
+    return `${cleaned} -a 127.0.0.1 -p $PORT`;
+  }
+
+  if (/^python3?\s+-m\s+http\.server(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+--bind(?:=|\s+)\S+/g, "")
+      .replace(/\s+\d{2,5}$/, "");
+    return `${cleaned} --bind 127.0.0.1 $PORT`;
+  }
+
+  if (/(?:--port\b|-p\s+\d+|\$PORT\b|\$\{PORT\})/.test(trimmed)) {
+    return trimmed;
   }
 
   // Package-manager script invocation: `npm run dev`, `npm start`, `pnpm dev`, `yarn dev`
@@ -1509,22 +2476,205 @@ function prepareDevServerProcessCommand(
     const scriptBody = pkg?.scripts?.[scriptName];
     if (
       typeof scriptBody !== "string" ||
-      !/\bvite\b/i.test(scriptBody) ||
-      /\bvite\s+build\b/i.test(scriptBody) ||
-      /--port\b|\$PORT\b|\$\{PORT\}/.test(scriptBody)
+      /\bvite\s+build\b|\bnext\s+build\b/i.test(scriptBody) ||
+      /\$PORT\b|\$\{PORT\}|process\.env\.PORT/.test(scriptBody)
     ) {
       return trimmed;
     }
+
+    const isVite = /\bvite\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
+    const isNext = /\bnext\s+(?:dev|start)\b/i.test(scriptBody) && !/(?:--port|-p\s+\d+)/.test(scriptBody);
+    const isAstro = /\bastro\s+(?:dev|preview)\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
+
+    if (!isVite && !isNext && !isAstro) {
+      return trimmed;
+    }
+
+    const extraArgs = isNext ? "-p $PORT -H 127.0.0.1" : "--port $PORT --host 127.0.0.1";
     if (manager === "yarn") {
-      return `${trimmed} --port $PORT --host 127.0.0.1`;
+      return `${trimmed} ${extraArgs}`;
     }
     const hasDashDash = /\s--\s/.test(trimmed) || trimmed.endsWith(" --");
-    return hasDashDash
-      ? `${trimmed} --port $PORT --host 127.0.0.1`
-      : `${trimmed} -- --port $PORT --host 127.0.0.1`;
+    return hasDashDash ? `${trimmed} ${extraArgs}` : `${trimmed} -- ${extraArgs}`;
   } catch {
     return trimmed;
   }
+}
+
+export function prepareDevServerProcessCommand(
+  command: string,
+  absoluteCwd: string,
+): string {
+  const trimmed = command.trim();
+  if (!trimmed) return trimmed;
+  if (!/[;&|<>`\n]/.test(trimmed)) {
+    return prepareSingleDevServerSegment(trimmed, absoluteCwd);
+  }
+  const segments = splitShellSegments(trimmed);
+  if (segments.some((s) => s.separator === "|" || s.isCommentOrHeredocBody)) {
+    return trimmed;
+  }
+  // Support chained `&&` / `;` commands such as `npm run build && npm run dev` by
+  // injecting `$PORT` / `--host 127.0.0.1` into the final non-empty command segment.
+  let lastIdx = -1;
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    if (segments[i]!.text.trim()) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (lastIdx < 0) return trimmed;
+
+  return segments
+    .map((seg, idx) => {
+      if (idx !== lastIdx) return seg.text + seg.separator;
+      const lead = /^\s*/.exec(seg.text)?.[0] ?? "";
+      const trail = /\s*$/.exec(seg.text)?.[0] ?? "";
+      const prepared = prepareSingleDevServerSegment(seg.text.trim(), absoluteCwd);
+      return `${lead}${prepared}${trail}${seg.separator}`;
+    })
+    .join("");
+}
+
+export function isLikelyServerCommand(command: string, executedCommand = command): boolean {
+  const combined = `${command} ${executedCommand}`;
+  // Explicit dummy sleep/interval loops used by non-listening unit fixtures
+  if (/^\s*(?:sleep\s+\d+|node\s+-e\s+["']?setInterval)/.test(command.trim())) {
+    return false;
+  }
+  return /\b(?:vite|next\s+(?:dev|start)|astro\s+(?:dev|preview)|nuxt\s+dev|serve|http-server|http\.server|createServer|\.listen\(|flask\s+run|uvicorn|gunicorn|fastapi|webpack\s+serve|parcel|nodemon|tsx\s+(?:watch\s+)?\S+|ts-node\s+\S+|node\s+[^\s-][^\s]*\.(?:js|mjs|cjs|ts)|python3?\s+[^\s-][^\s]*\.py|npm\s+(?:run\s+(?:dev|start|preview|serve)|start)|pnpm\s+(?:run\s+)?(?:dev|start|preview|serve)|yarn\s+(?:run\s+)?(?:dev|start|preview|serve))\b/i.test(
+    combined,
+  );
+}
+
+export function probeTcpPort(host: string, port: number, timeoutMs = 250): Promise<boolean> {
+  if (!Number.isFinite(port) || port <= 0) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
+
+export function detectListeningPortMismatch(logs: string[], expectedPort: number): number | null {
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    const line = logs[i] ?? "";
+    const urlMatch = /https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::\]):(\d{2,5})\b/i.exec(line);
+    if (urlMatch) {
+      const seenPort = Number(urlMatch[1]);
+      if (Number.isFinite(seenPort) && seenPort > 0 && seenPort !== expectedPort) {
+        return seenPort;
+      }
+    }
+    const listenMatch = /\b(?:listening(?:\s+on)?|running\s+(?:at|on)|bound\s+to|started\s+on)\s+(?:port\s+)?(\d{2,5})\b/i.exec(line);
+    if (listenMatch) {
+      const seenPort = Number(listenMatch[1]);
+      if (Number.isFinite(seenPort) && seenPort > 0 && seenPort !== expectedPort) {
+        return seenPort;
+      }
+    }
+  }
+  return null;
+}
+
+export async function checkProcessHealth(
+  projectId: string,
+  ownerId?: string,
+  name?: string,
+): Promise<RunningProcessSnapshot | undefined> {
+  const entry = findProcessEntry(projectId, ownerId, name);
+  if (!entry) return undefined;
+  if (!isEntryAlive(entry)) {
+    entry.healthStatus = "dead";
+    recordProcessHistory(entry);
+    return undefined;
+  }
+  const open = await probeTcpPort("127.0.0.1", entry.port, 300);
+  if (open) {
+    entry.state = "listening";
+    entry.healthStatus = "healthy";
+    entry.lastHealthyAt = Date.now();
+  } else if (entry.state === "listening") {
+    entry.healthStatus = "unhealthy";
+  }
+  recordProcessHistory(entry);
+  return getRunningProcessForProject(projectId, ownerId, entry.name);
+}
+
+function schedulePreviewAutoRestart(entry: TerminalProcess, reason: string): void {
+  if (
+    entry.stopRequested ||
+    !entry.autoRestartOnCrash ||
+    entry.failureReason === "PORT_MISMATCH" ||
+    entry.restartCount >= entry.maxRestarts
+  ) {
+    return;
+  }
+
+  const nextAttempt = entry.restartCount + 1;
+  const delayMs = Math.min(2_000, 250 * Math.pow(2, nextAttempt - 1));
+  const timerKey = entry.key;
+  const existingTimer = pendingRestartTimers.get(timerKey);
+  if (existingTimer) clearTimeout(existingTimer);
+
+  entry.state = "restarting";
+  entry.lastRestartAt = Date.now();
+  recordProcessHistory(entry);
+
+  emitProcessUpdate({
+    type: "restarting",
+    ownerId: entry.ownerId,
+    projectId: entry.projectId,
+    name: entry.name,
+    port: entry.port,
+    restartCount: nextAttempt,
+    delayMs,
+    reason,
+  });
+
+  const timer = setTimeout(() => {
+    pendingRestartTimers.delete(timerKey);
+    if (entry.stopRequested) return;
+    // Skip if another process already reclaimed this slot
+    if (runningProcesses.has(entry.key)) return;
+    void startProcessWithPort({
+      userId: entry.ownerId,
+      projectId: entry.projectId,
+      name: entry.name,
+      command: entry.command,
+      cwd: entry.cwd === JAILED_WORKSPACE_ROOT ? "." : entry.cwd,
+      isPreviewServer: entry.isPreviewServer,
+      waitForListening: true,
+      autoRestartOnCrash: entry.autoRestartOnCrash,
+      maxRestarts: entry.maxRestarts,
+      restartCount: nextAttempt,
+      onOutput: entry.onOutput,
+      liveStreamOptions: entry.liveStreamOptions,
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastProjectProcessHistory.set(processProjectKey(entry.ownerId, entry.projectId), {
+        ...snapshotFromEntry(entry),
+        running: false,
+        state: "crashed",
+        healthStatus: "dead",
+        restartCount: nextAttempt,
+        lastRestartAt: Date.now(),
+        failureReason: `Auto-restart #${nextAttempt} failed: ${msg}`,
+        updatedAt: Date.now(),
+      });
+    });
+  }, delayMs);
+  timer.unref();
+  pendingRestartTimers.set(timerKey, timer);
 }
 
 export async function startProcessWithPort(
@@ -1546,6 +2696,7 @@ export async function startProcessWithPort(
     throw new Error("Workspace access denied for this project.");
   }
 
+  // Prune any dead/exited entries first so crashed slots never block restart
   const existingEntries = listProjectProcessEntries(workspace.projectId, workspace.ownerId);
   const sameName = existingEntries.find((entry) => entry.name === trimmedName);
   if (sameName) {
@@ -1553,6 +2704,20 @@ export async function startProcessWithPort(
       `Process '${trimmedName}' is already running for project '${projectId}'. Stop it first or choose a different name.`,
     );
   }
+
+  const isPreviewServer =
+    input.isPreviewServer ??
+    (trimmedName === "eren-preview-dev" || /^(?:preview|web|frontend-preview)$/i.test(trimmedName));
+
+  if (isPreviewServer) {
+    const duplicatePreview = existingEntries.find((entry) => entry.isPreviewServer);
+    if (duplicatePreview) {
+      throw new Error(
+        `Preview server '${duplicatePreview.name}' is already running on port ${duplicatePreview.port} for project '${projectId}'. Stop it first to avoid duplicate preview servers.`,
+      );
+    }
+  }
+
   if (existingEntries.length >= MAX_PROCESSES_PER_PROJECT) {
     throw new Error(
       `Maximum concurrent processes reached for project '${projectId}' (max ${MAX_PROCESSES_PER_PROJECT} running processes per project). Stop an existing process first.`,
@@ -1560,6 +2725,12 @@ export async function startProcessWithPort(
   }
 
   const key = processSlotKey(workspace.ownerId, workspace.projectId, trimmedName);
+  const pendingTimer = pendingRestartTimers.get(key);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    pendingRestartTimers.delete(key);
+  }
+
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
   const absoluteCwd = await resolveWorkspaceCwd(root, cwd);
   const workspaceSubdir = path.relative(root, absoluteCwd);
@@ -1567,9 +2738,19 @@ export async function startProcessWithPort(
 
   const executedCommand = prepareDevServerProcessCommand(trimmed, absoluteCwd);
   const port = await pickFreePort();
+  const portBusyBeforeStart = await probeTcpPort("127.0.0.1", port, 80);
+  if (portBusyBeforeStart) {
+    throw new Error(
+      `Allocated port ${port} is already in use on 127.0.0.1. Retry start_process to obtain a fresh dynamic port.`,
+    );
+  }
+
   const env = buildJailedProjectEnv(workspace.ownerId, workspace.projectId, {
     PORT: String(port),
   });
+
+  const scratchTmpDir = getProjectScratchTmpDir(workspace.ownerId, workspace.projectId);
+  fs.mkdirSync(scratchTmpDir, { recursive: true, mode: 0o700 });
 
   let jail: SpawnOsJailHandle;
   try {
@@ -1578,6 +2759,8 @@ export async function startProcessWithPort(
       workspaceSubdir,
       command: executedCommand,
       env,
+      persistentTmpDir: scratchTmpDir,
+      preferBash: true,
       extraMounts: [
         {
           hostPath: getProjectDatabaseDir(workspace.ownerId, workspace.projectId),
@@ -1586,10 +2769,10 @@ export async function startProcessWithPort(
         },
       ],
       allowNetwork: true,
+      cpuLimitSeconds: 0,
       maxOpenFiles: 1024,
-      maxFileSizeBytes: 100 * 1024 * 1024,
+      maxFileSizeBytes: 256 * 1024 * 1024,
       maxProcesses: 256,
-      tmpfsSizeMb: 128,
       detached: process.platform !== "win32",
     });
   } catch (err) {
@@ -1607,6 +2790,11 @@ export async function startProcessWithPort(
   const { child, jailedCwd } = jail;
 
   const now = Date.now();
+  const maxRestarts =
+    typeof input.maxRestarts === "number" && Number.isFinite(input.maxRestarts)
+      ? Math.max(0, Math.min(5, Math.floor(input.maxRestarts)))
+      : DEFAULT_PREVIEW_MAX_RESTARTS;
+
   const processEntry: TerminalProcess = {
     name: trimmedName,
     projectId: workspace.projectId,
@@ -1615,25 +2803,44 @@ export async function startProcessWithPort(
     child,
     port,
     cwd: jailedCwd,
+    command: trimmed,
+    executedCommand,
+    isPreviewServer,
+    state: "starting",
+    healthStatus: "starting",
+    exitCode: null,
+    signal: null,
     logs: [],
     startedAt: now,
     lastActivityAt: now,
+    ...(typeof input.restartCount === "number" && input.restartCount > 0 ? { lastRestartAt: now } : {}),
+    restartCount: input.restartCount ?? 0,
+    maxRestarts,
+    autoRestartOnCrash: input.autoRestartOnCrash ?? isPreviewServer,
+    onOutput,
+    liveStreamOptions,
     stopRequested: false,
     sandboxed: true,
     jailCleanup: jail.cleanup,
   };
   logProcess(processEntry, `started '${trimmedName}' in OS jail on port ${port} (pid ${child.pid})`);
   runningProcesses.set(key, processEntry);
+  recordProcessHistory(processEntry);
   emitProcessUpdate({
     type: "started",
     ownerId: workspace.ownerId,
     projectId: workspace.projectId,
     name: trimmedName,
     port,
+    state: processEntry.state,
+    healthStatus: processEntry.healthStatus,
+    restartCount: processEntry.restartCount,
+    ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
   });
   void auditTerminal(userId, workspace.projectId, "start_process", "allowed", {
     name: trimmedName,
     command: trimmed,
+    executedCommand,
     cwd: jailedCwd,
     sandboxed: true,
     port,
@@ -1652,8 +2859,11 @@ export async function startProcessWithPort(
   let logLinesInWindow = 0;
   let logThrottleNoticeSent = false;
 
-  const getProcessSecrets = () =>
-    getProjectSecretValues(workspace.ownerId, workspace.projectId);
+  const dotenvSecrets = getWorkspaceDotenvSecrets(root);
+  const getProcessSecrets = () => [
+    ...getProjectSecretValues(workspace.ownerId, workspace.projectId),
+    ...dotenvSecrets,
+  ];
 
   const appendOutputText = (streamLabel: "stdout" | "stderr", text: string) => {
     if (!text) return;
@@ -1700,35 +2910,209 @@ export async function startProcessWithPort(
     child.stderr.pipe(stderrRedactor);
   }
 
-  const onExit = (code: number | null) => {
+  let settledExit = false;
+  const onExit = (code: number | null, closeSignal: NodeJS.Signals | null) => {
+    if (settledExit) return;
+    settledExit = true;
     void jail.cleanup();
-    logProcess(processEntry, `exited with code ${code ?? "unknown"}`);
+    processEntry.exitCode = code ?? null;
+    processEntry.signal = closeSignal ?? null;
+
+    const cleanExit = processEntry.stopRequested || code === 0;
+    const crashed = !processEntry.stopRequested && (code !== 0 || closeSignal !== null);
+    if (!processEntry.failureReason && crashed) {
+      const combinedLogs = processEntry.logs.slice(-10).join(" ");
+      if (/EADDRINUSE|address already in use/i.test(combinedLogs)) {
+        processEntry.failureReason = `Port ${port} conflict (EADDRINUSE)`;
+      } else {
+        processEntry.failureReason = `Unexpected termination (exit code ${code ?? "null"}${closeSignal ? `, signal ${closeSignal}` : ""})`;
+      }
+    }
+    processEntry.state = cleanExit ? "stopped" : "crashed";
+    processEntry.healthStatus = "dead";
+    logProcess(
+      processEntry,
+      `exited with code ${code ?? "unknown"}${closeSignal ? ` (signal ${closeSignal})` : ""}`,
+    );
     if (runningProcesses.get(key) === processEntry) {
       runningProcesses.delete(key);
     }
+    recordProcessHistory(processEntry);
     emitProcessUpdate({
       type: "stopped",
       ownerId: workspace.ownerId,
       projectId: workspace.projectId,
       name: trimmedName,
       code,
+      state: processEntry.state,
+      healthStatus: processEntry.healthStatus,
+      ...(processEntry.failureReason ? { failureReason: processEntry.failureReason } : {}),
+      restartCount: processEntry.restartCount,
+      ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
     });
+
+    if (crashed && processEntry.lastHealthyAt) {
+      schedulePreviewAutoRestart(processEntry, processEntry.failureReason || "Process crashed");
+    }
   };
   child.once("close", onExit);
   child.once("error", (err: Error) => {
     void jail.cleanup();
+    processEntry.exitCode = 1;
+    processEntry.state = "failed";
+    processEntry.healthStatus = "dead";
+    processEntry.failureReason = `spawn error: ${err.message}`;
     logProcess(processEntry, `spawn error: ${err.message}`);
     if (runningProcesses.get(key) === processEntry) {
       runningProcesses.delete(key);
     }
+    recordProcessHistory(processEntry);
     emitProcessUpdate({
       type: "stopped",
       ownerId: workspace.ownerId,
       projectId: workspace.projectId,
       name: trimmedName,
       code: 1,
+      state: "failed",
+      healthStatus: "dead",
+      failureReason: processEntry.failureReason,
+      restartCount: processEntry.restartCount,
     });
   });
+
+  // Verify process startup & TCP listening readiness before reporting preview readiness
+  const shouldWaitForTcp = input.waitForListening ?? isLikelyServerCommand(trimmed, executedCommand);
+  const readinessTimeoutMs =
+    typeof input.readinessTimeoutMs === "number" && Number.isFinite(input.readinessTimeoutMs)
+      ? Math.max(150, Math.min(30_000, Math.floor(input.readinessTimeoutMs)))
+      : shouldWaitForTcp
+        ? 8_000
+        : 120;
+  const probeDeadline = Date.now() + readinessTimeoutMs;
+  let detectedMismatchGraceStart = 0;
+
+  while (Date.now() < probeDeadline) {
+    if (processEntry.stopRequested || processEntry.child.exitCode !== null || processEntry.child.signalCode !== null) {
+      // Exited before probe completed
+      const exitLogs = processEntry.logs.slice(-8).join(" | ");
+      if (processEntry.stopRequested) break;
+      const errDetail = processEntry.failureReason || `exited early with code ${processEntry.exitCode ?? processEntry.child.exitCode ?? 1}`;
+      throw new Error(
+        `Process '${trimmedName}' failed to start on allocated port ${port}: ${errDetail}.${exitLogs ? ` Logs: ${exitLogs}` : ""}`,
+      );
+    }
+
+    const tcpUp = await probeTcpPort("127.0.0.1", port, 150);
+    if (tcpUp) {
+      processEntry.state = "listening";
+      processEntry.healthStatus = "healthy";
+      processEntry.lastHealthyAt = Date.now();
+      recordProcessHistory(processEntry);
+      emitProcessUpdate({
+        type: "started",
+        ownerId: workspace.ownerId,
+        projectId: workspace.projectId,
+        name: trimmedName,
+        port,
+        state: "listening",
+        healthStatus: "healthy",
+        restartCount: processEntry.restartCount,
+        ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
+      });
+      break;
+    }
+
+    const mismatchPort = detectListeningPortMismatch(processEntry.logs, port);
+    if (mismatchPort !== null) {
+      if (!detectedMismatchGraceStart) {
+        detectedMismatchGraceStart = Date.now();
+      } else if (Date.now() - detectedMismatchGraceStart >= 250) {
+        processEntry.failureReason = "PORT_MISMATCH";
+        processEntry.state = "failed";
+        processEntry.healthStatus = "dead";
+        processEntry.stopRequested = true;
+        killProcessTree(processEntry.child);
+        runningProcesses.delete(key);
+        recordProcessHistory(processEntry);
+        emitProcessUpdate({
+          type: "stopped",
+          ownerId: workspace.ownerId,
+          projectId: workspace.projectId,
+          name: trimmedName,
+          code: 1,
+          state: "failed",
+          healthStatus: "dead",
+          failureReason: `PORT_MISMATCH (expected ${port}, bound ${mismatchPort})`,
+          restartCount: processEntry.restartCount,
+        });
+        throw new Error(
+          `Port mismatch for '${trimmedName}': runtime allocated dynamic PORT=${port} (host 127.0.0.1), but process bound port ${mismatchPort}. Configure the server to listen on Number(process.env.PORT) and 127.0.0.1.`,
+        );
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 45));
+  }
+
+  if (shouldWaitForTcp && processEntry.state !== "listening" && isEntryAlive(processEntry)) {
+    const mismatchPort = detectListeningPortMismatch(processEntry.logs, port);
+    if (mismatchPort !== null) {
+      processEntry.failureReason = "PORT_MISMATCH";
+      processEntry.state = "failed";
+      processEntry.healthStatus = "dead";
+      processEntry.stopRequested = true;
+      killProcessTree(processEntry.child);
+      runningProcesses.delete(key);
+      recordProcessHistory(processEntry);
+      throw new Error(
+        `Port mismatch for '${trimmedName}': expected 127.0.0.1:${port}, detected port ${mismatchPort}.`,
+      );
+    }
+    if (input.waitForListening === true) {
+      processEntry.failureReason = `Did not listen on 127.0.0.1:${port} within ${readinessTimeoutMs}ms`;
+      processEntry.healthStatus = "unhealthy";
+      processEntry.stopRequested = true;
+      killProcessTree(processEntry.child);
+      runningProcesses.delete(key);
+      recordProcessHistory(processEntry);
+      throw new Error(
+        `Process '${trimmedName}' did not start listening on 127.0.0.1:${port} within ${readinessTimeoutMs}ms. Logs: ${processEntry.logs.slice(-6).join(" | ")}`,
+      );
+    }
+  }
+
+  // If a slow-starting server is still compiling/booting when initial wait completes,
+  // continue lightweight background readiness polling so state transitions to listening once bound.
+  if (shouldWaitForTcp && processEntry.state === "starting" && isEntryAlive(processEntry)) {
+    let checksRemaining = 40;
+    const bgTimer = setInterval(() => {
+      checksRemaining -= 1;
+      if (checksRemaining <= 0 || !isEntryAlive(processEntry) || processEntry.state !== "starting") {
+        clearInterval(bgTimer);
+        return;
+      }
+      void probeTcpPort("127.0.0.1", port, 120).then((up) => {
+        if (!up || !isEntryAlive(processEntry) || processEntry.state !== "starting") return;
+        clearInterval(bgTimer);
+        processEntry.state = "listening";
+        processEntry.healthStatus = "healthy";
+        processEntry.lastHealthyAt = Date.now();
+        recordProcessHistory(processEntry);
+        emitProcessUpdate({
+          type: "started",
+          ownerId: workspace.ownerId,
+          projectId: workspace.projectId,
+          name: trimmedName,
+          port,
+          state: "listening",
+          healthStatus: "healthy",
+          restartCount: processEntry.restartCount,
+          ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
+        });
+      });
+    }, 300);
+    bgTimer.unref();
+  }
 
   return {
     name: trimmedName,
@@ -1736,7 +3120,11 @@ export async function startProcessWithPort(
     port,
     pid: child.pid ?? -1,
     startedAt: processEntry.startedAt,
-    activeProcessCount: existingEntries.length + 1,
+    state: processEntry.state,
+    healthStatus: processEntry.healthStatus,
+    restartCount: processEntry.restartCount,
+    executedCommand,
+    activeProcessCount: listProjectProcessEntries(workspace.projectId, workspace.ownerId).length,
     maxProcessesPerProject: MAX_PROCESSES_PER_PROJECT,
     sandboxed: true,
   };
@@ -1755,21 +3143,43 @@ export function readProcessLogs(input: ReadProcessLogsInput): {
   projectId: string;
   port: number;
   running: boolean;
+  state?: TerminalProcessState;
+  healthStatus?: TerminalProcessHealthStatus;
+  exitCode?: number | null;
+  failureReason?: string;
   logs: string[];
 } | undefined {
   const effectiveOwnerId = input.ownerId ?? input.userId;
+  const tail = input.tail && Number.isFinite(input.tail) && input.tail > 0 ? input.tail : 50;
   const entry =
     runningProcesses.get(processSlotKey(effectiveOwnerId, input.projectId, input.name)) ??
     findProcessEntry(input.projectId, effectiveOwnerId, input.name);
-  if (!entry) return undefined;
+  if (!entry) {
+    const hist = getLastProcessHistoryForProject(input.projectId, effectiveOwnerId);
+    if (!hist || hist.name !== input.name) return undefined;
+    return {
+      name: hist.name,
+      projectId: hist.projectId,
+      port: hist.port,
+      running: false,
+      state: hist.state,
+      healthStatus: "dead",
+      exitCode: hist.exitCode,
+      ...(hist.failureReason ? { failureReason: hist.failureReason } : {}),
+      logs: hist.logs.slice(-tail).map((line) => redactSecrets(line)),
+    };
+  }
   entry.lastActivityAt = Date.now();
-  const tail = input.tail && Number.isFinite(input.tail) && input.tail > 0 ? input.tail : 50;
   const logs = entry.logs.slice(-tail).map((line) => redactSecrets(line));
   return {
     name: entry.name,
     projectId: entry.projectId,
     port: entry.port,
     running: isEntryAlive(entry),
+    state: entry.state,
+    healthStatus: entry.healthStatus,
+    exitCode: entry.exitCode,
+    ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
     logs,
   };
 }
@@ -1784,6 +3194,11 @@ export interface StopProcessInput {
 export function stopProcess(input: StopProcessInput): { stopped: boolean; name: string } {
   const effectiveOwnerId = input.ownerId ?? input.userId;
   const exactKey = processSlotKey(effectiveOwnerId, input.projectId, input.name);
+  const timer = pendingRestartTimers.get(exactKey);
+  if (timer) {
+    clearTimeout(timer);
+    pendingRestartTimers.delete(exactKey);
+  }
   const entry =
     runningProcesses.get(exactKey) ??
     findProcessEntry(input.projectId, effectiveOwnerId, input.name);
@@ -1791,14 +3206,21 @@ export function stopProcess(input: StopProcessInput): { stopped: boolean; name: 
     return { stopped: false, name: input.name };
   }
   entry.stopRequested = true;
+  entry.state = "stopped";
+  entry.healthStatus = "dead";
   killProcessTree(entry.child);
   runningProcesses.delete(entry.key);
   logProcess(entry, `stopped by user '${input.userId}'`);
+  recordProcessHistory(entry);
   emitProcessUpdate({
     type: "stopped",
     ownerId: entry.ownerId,
     projectId: entry.projectId,
     name: entry.name,
+    code: entry.exitCode,
+    state: "stopped",
+    healthStatus: "dead",
+    restartCount: entry.restartCount,
   });
   void auditTerminal(input.userId, entry.projectId, "stop_process", "completed", {
     name: entry.name,
@@ -1808,20 +3230,31 @@ export function stopProcess(input: StopProcessInput): { stopped: boolean; name: 
 }
 
 export function stopProcessesForProject(projectId: string, ownerId?: string): void {
+  for (const [timerKey, timer] of Array.from(pendingRestartTimers.entries())) {
+    if (timerKey.includes(`::${projectId}::`) && (!ownerId || timerKey.startsWith(`${ownerId}::`))) {
+      clearTimeout(timer);
+      pendingRestartTimers.delete(timerKey);
+    }
+  }
   const entries = Array.from(runningProcesses.values()).filter(
     (e) => e.projectId === projectId && (!ownerId || e.ownerId === ownerId),
   );
 
   for (const entry of entries) {
     entry.stopRequested = true;
+    entry.state = "stopped";
+    entry.healthStatus = "dead";
     killProcessTree(entry.child);
     runningProcesses.delete(entry.key);
     logProcess(entry, "stopped (project cleanup)");
+    recordProcessHistory(entry);
     emitProcessUpdate({
       type: "stopped",
       ownerId: entry.ownerId,
       projectId: entry.projectId,
       name: entry.name,
+      state: "stopped",
+      healthStatus: "dead",
     });
     void auditTerminal(entry.ownerId, entry.projectId, "stop_process", "completed", {
       name: entry.name,
@@ -1829,19 +3262,61 @@ export function stopProcessesForProject(projectId: string, ownerId?: string): vo
     });
   }
   closeProjectDatabasesByProjectId(projectId, ownerId);
+  if (ownerId) {
+    cleanupProjectShellState(ownerId, projectId);
+  }
+}
+
+export function cleanupOrphanedPreviewProcesses(options?: {
+  ownerId?: string;
+  projectId?: string;
+  includeLivePreviewOnly?: boolean;
+}): number {
+  let cleaned = 0;
+  for (const [key, entry] of Array.from(runningProcesses.entries())) {
+    if (options?.ownerId && entry.ownerId !== options.ownerId) continue;
+    if (options?.projectId && entry.projectId !== options.projectId) continue;
+    const dead = !isEntryAlive(entry);
+    if (dead || (options?.includeLivePreviewOnly && entry.isPreviewServer)) {
+      entry.stopRequested = true;
+      entry.state = dead ? entry.state : "stopped";
+      entry.healthStatus = "dead";
+      if (!dead) {
+        killProcessTree(entry.child);
+      }
+      const timer = pendingRestartTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        pendingRestartTimers.delete(key);
+      }
+      runningProcesses.delete(key);
+      recordProcessHistory(entry);
+      cleaned += 1;
+    }
+  }
+  return cleaned;
 }
 
 export function stopAllRunningProcesses(): void {
+  for (const timer of pendingRestartTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingRestartTimers.clear();
   for (const [key, entry] of Array.from(runningProcesses.entries())) {
     entry.stopRequested = true;
+    entry.state = "stopped";
+    entry.healthStatus = "dead";
     killProcessTree(entry.child);
     runningProcesses.delete(key);
     logProcess(entry, "stopped (server shutdown)");
+    recordProcessHistory(entry);
     emitProcessUpdate({
       type: "stopped",
       ownerId: entry.ownerId,
       projectId: entry.projectId,
       name: entry.name,
+      state: "stopped",
+      healthStatus: "dead",
     });
   }
   closeAllProjectDatabases();
@@ -1869,17 +3344,27 @@ export function reapIdleProcesses(options?: {
   for (const [key, entry] of Array.from(runningProcesses.entries())) {
     const idleMs = now - entry.lastActivityAt;
     if (idleMs >= ttlMs && !entry.stopRequested) {
+      const timer = pendingRestartTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        pendingRestartTimers.delete(key);
+      }
       entry.stopRequested = true;
+      entry.state = "stopped";
+      entry.healthStatus = "dead";
       killProcessTree(entry.child);
       runningProcesses.delete(key);
       const mins = Math.max(1, Math.round(ttlMs / 60_000));
       logProcess(entry, `stopped (idle timeout ${mins} min)`);
+      recordProcessHistory(entry);
       emitProcessUpdate({
         type: "stopped",
         ownerId: entry.ownerId,
         projectId: entry.projectId,
         name: entry.name,
         code: null,
+        state: "stopped",
+        healthStatus: "dead",
       });
       void auditTerminal(entry.ownerId, entry.projectId, "stop_process", "completed", {
         name: entry.name,
@@ -1912,6 +3397,8 @@ export function listRunningProcesses(): Array<{
   ownerId: string;
   port: number;
   pid: number;
+  state: TerminalProcessState;
+  healthStatus: TerminalProcessHealthStatus;
   startedAt: number;
   idleMs: number;
 }> {
@@ -1922,11 +3409,14 @@ export function listRunningProcesses(): Array<{
     ownerId: string;
     port: number;
     pid: number;
+    state: TerminalProcessState;
+    healthStatus: TerminalProcessHealthStatus;
     startedAt: number;
     idleMs: number;
   }> = [];
   for (const [key, entry] of runningProcesses.entries()) {
     if (!isEntryAlive(entry)) {
+      recordProcessHistory(entry);
       runningProcesses.delete(key);
       continue;
     }
@@ -1936,6 +3426,8 @@ export function listRunningProcesses(): Array<{
       ownerId: entry.ownerId,
       port: entry.port,
       pid: entry.child.pid ?? -1,
+      state: entry.state,
+      healthStatus: entry.healthStatus,
       startedAt: entry.startedAt,
       idleMs: now - entry.lastActivityAt,
     });
@@ -1944,4 +3436,5 @@ export function listRunningProcesses(): Array<{
 }
 
 export const EREN_TERMINAL_ENABLED = isShellTerminalMode();
+
 

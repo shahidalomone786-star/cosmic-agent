@@ -61,6 +61,8 @@ export type ErenStatus =
 
 export type ErenEventType =
   | "session_started"
+  | "intent_classified"
+  | "environment_selected"
   | "turn_started"
   | "narration"
   | "tool_started"
@@ -85,7 +87,168 @@ export type ErenEventType =
   | "context_compacted"
   | "memory_retrieved"
   | "usage_recorded"
-  | "undo_completed";
+  | "undo_completed"
+  | "android_action"
+  | "android_approval_required"
+  | "popup_requested"
+  | "popup_resolved";
+
+export type ErenPopupType =
+  | "api_key_config"
+  | "ai_provider_connect"
+  | "android_device_pairing"
+  | "cloud_browser_config"
+  | "mcp_server_config"
+  | "oauth_authorization"
+  | "tool_integration_setup"
+  | "permission_approval"
+  | "missing_parameters"
+  | "workflow_config"
+  | "connection_diagnostics"
+  | "error_resolution"
+  | "feature_settings";
+
+export type ErenPopupSecurityClassification =
+  | "secret_credential"
+  | "oauth_token"
+  | "device_pairing"
+  | "approval_gate"
+  | "standard_input"
+  | "diagnostic";
+
+export interface ErenPopupFieldValidation {
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  patternMessage?: string;
+  enumValues?: string[];
+  mustBeHttpsOrUrl?: boolean;
+}
+
+export interface ErenPopupField {
+  name: string;
+  label: string;
+  type: "text" | "password" | "select" | "url" | "textarea" | "checkbox" | "number";
+  required?: boolean;
+  sensitive?: boolean;
+  placeholder?: string;
+  helperText?: string;
+  defaultValue?: string | boolean | number;
+  options?: Array<{ value: string; label: string; description?: string }>;
+  validation?: ErenPopupFieldValidation;
+}
+
+export interface ErenPopupRequest {
+  popupId: string;
+  popupType: ErenPopupType;
+  title: string;
+  explanation: string;
+  requiredFields: ErenPopupField[];
+  validationRules?: {
+    requireBackendVerification?: boolean;
+    requireExplicitConsent?: boolean;
+    confirmButtonLabel?: string;
+    cancelButtonLabel?: string;
+  };
+  securityClassification: ErenPopupSecurityClassification;
+  relatedTool?: string;
+  capabilityId?: string;
+  provider?: string;
+  serverId?: string;
+  approvalId?: string;
+  taskId?: string;
+  paramsHash?: string;
+  actionSummary?: string;
+  riskTier?: "low" | "medium" | "high";
+  diagnosticsContext?: Record<string, unknown>;
+  originalTaskId?: string;
+  toolCallId?: string;
+  triggerSource?: "preflight" | "tool_call" | "approval_gate" | "error_recovery" | "user_request";
+  metadata?: Record<string, unknown>;
+  requestedAt: string;
+}
+
+export interface ErenPopupResolution {
+  popupId: string;
+  popupType: ErenPopupType;
+  status: "completed" | "cancelled" | "failed";
+  verified: boolean;
+  summary: string;
+  unavailableReason?: string;
+  result?: Record<string, unknown>;
+  resolvedAt?: string;
+}
+
+export interface ErenLiveSubsystemStatus {
+  id:
+    | "android_device_host"
+    | "cloud_browser"
+    | "ai_providers"
+    | "mcp_servers"
+    | "external_integrations"
+    | "permissions";
+  label: string;
+  status: "ready" | "degraded" | "disconnected" | "attention_needed";
+  summary: string;
+  popupType: ErenPopupType;
+  details: Record<string, unknown>;
+}
+
+export interface ErenLiveStatusSnapshot {
+  checkedAt: string;
+  subsystems: ErenLiveSubsystemStatus[];
+  android: {
+    connectedHosts: number;
+    onlineDevices: number;
+    selectedDevice: {
+      id: string;
+      model: string;
+      serial: string;
+      backend: string;
+      connectionState: string;
+    } | null;
+  };
+  cloudBrowser: {
+    available: boolean;
+    executableSource: string | null;
+    activeSessions: number;
+    error?: string;
+  };
+  aiProviders: {
+    vaultEnabled: boolean;
+    credentialSource: "user_vault" | "platform_env" | "none";
+    activeUserKeys: number;
+    coolingOrInvalidKeys: number;
+    providers: Array<{ provider: string; activeCount: number; maskedLabels: string[] }>;
+    ready: boolean;
+  };
+  mcpServers: {
+    total: number;
+    connected: number;
+    degraded: number;
+    unconsentedTools: number;
+    servers: Array<{
+      id: string;
+      slug: string;
+      name: string;
+      status: string;
+      healthStatus: string;
+    }>;
+  };
+  externalIntegrations: {
+    github: { connected: boolean; status: string };
+    integrations: Array<{
+      provider: string;
+      status: string;
+      eligible: boolean;
+      accountLabel: string;
+    }>;
+  };
+  permissions: {
+    pendingApprovalsCount: number;
+    pendingApprovalIds: string[];
+  };
+}
 
 export interface ErenModelNotice {
   type: "model_fallback" | "model_escalated";
@@ -142,6 +305,31 @@ export interface ErenUsage {
   outputTokens: number;
   totalTokens: number;
   turns: number;
+  toolCallCount?: number;
+  estimatedCostUsd?: number;
+}
+
+export interface ErenModelRoutingDecisionRecord {
+  turn: number;
+  selectedCategory: ModelRoutingCategory;
+  selectedModelId: string;
+  escalatedFromModel?: string | null;
+  fallbackFromModel?: string | null;
+  reason: string;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostMicroUsd: number;
+  timestamp: string;
+}
+
+export interface ErenRecoveryAttemptRecord {
+  turn: number;
+  signature: string;
+  reason: "identical_tool_call" | "passive_read_search_streak" | "redundant_range_read" | "unchanged_plan_update";
+  attempt: number;
+  action: "warning" | "terminated";
+  tool?: string;
+  timestamp: string;
 }
 
 export interface ErenChangedFile {
@@ -316,8 +504,14 @@ export interface ErenLoopConfig {
   enableModelRouting?: boolean;
   preferredModelCategory?: ModelRoutingCategory;
   maxTotalTokensBudget?: number;
+  maxEstimatedCostUsd?: number;
+  maxConsecutiveReadSearchOps?: number;
+  maxIdenticalToolCalls?: number;
+  maxConsecutiveUnchangedPlanUpdates?: number;
+  maxRecoveryAttemptsPerSignature?: number;
   autonomyTaskId?: string;
   disableAutoMemory?: boolean;
+  enforceAiCredentialPreflight?: boolean;
   onModelDecision?: (decision: {
     selectedCategory: ModelRoutingCategory;
     selectedModelId: string;
@@ -430,6 +624,10 @@ export interface ErenSessionState {
   pausedAt?: string;
   pauseReason?: string;
   pendingQuestion?: ErenPendingQuestion;
+  pendingPopup?: ErenPopupRequest;
+  popupQueue?: ErenPopupRequest[];
+  dismissedPopupKeys?: string[];
+  resolvedPopups?: ErenPopupResolution[];
   askedUserCount?: number;
   webFetchCount?: number;
   webSearchCount?: number;
@@ -446,6 +644,10 @@ export interface ErenSessionState {
   error?: string;
   errorCode?: string;
   usage: ErenUsage;
+  toolCallCount?: number;
+  estimatedCostUsd?: number;
+  modelRoutingDecisions?: ErenModelRoutingDecisionRecord[];
+  recoveryAttempts?: ErenRecoveryAttemptRecord[];
   changedFiles: ErenChangedFile[];
   plan?: ErenPlan;
   narrationLog: Array<{
@@ -463,4 +665,30 @@ export interface ErenSessionState {
   savedContents?: GeminiContent[];
   priorTurnsSummary?: string;
   memoryAttribution?: MemoryAttributionSummary;
+  executionGate?: {
+    executionAllowed: boolean;
+    requiresClarification: boolean;
+    clarifyingQuestion: string | null;
+    category: "conversational" | "informational" | "exploratory" | "actionable";
+    toolScope: "none" | "workspace_and_browser" | "clarify_only";
+    targetSurface: "none" | "workspace" | "browser" | "android_pwa" | "android_device" | "mcp" | "official_integration";
+    isExplicitBrowserRequest: boolean;
+    isExplicitAndroidPwaRequest: boolean;
+    requiresApproval: boolean;
+    reason: string;
+  };
+  activeEnvironment?: string;
+  unifiedEnvironment?:
+    | "CLOUD_BROWSER"
+    | "ANDROID_WEB_BRIDGE"
+    | "ANDROID_DEVICE_HOST"
+    | "MCP"
+    | "OFFICIAL_INTEGRATION"
+    | "HUMAN_HANDOFF";
+  activeBrowserSessionId?: string;
+  activeTabId?: string;
+  latestBrowserUrl?: string;
+  latestScreenshotId?: string | null;
+  latestVerificationStatus?: "REAL" | "FIXTURE" | "NOT_VERIFIED";
+  activeAutonomyTaskId?: string;
 }

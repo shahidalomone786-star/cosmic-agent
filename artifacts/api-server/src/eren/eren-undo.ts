@@ -248,6 +248,96 @@ export async function recordUndoBaselineBeforeChange(input: {
   return entry;
 }
 
+/**
+ * Records a pre-command baseline snapshot when a file was modified, created, or
+ * deleted externally (e.g. via `run_command` shell execution).
+ */
+export async function recordUndoBaselineSnapshot(input: {
+  sessionId: string;
+  ownerId: string;
+  workspaceOwnerId: string;
+  projectId: string;
+  relativePath: string;
+  existed: boolean;
+  content: string | null;
+  sha256?: string | null;
+  maxUndoFiles?: number;
+  maxUndoBytes?: number;
+}): Promise<ErenUndoFileEntry> {
+  const safePath = safeWorkspaceRelative(input.relativePath);
+  const manifest = await loadOrInitManifest(input);
+  if (Object.hasOwn(manifest.entries, safePath)) {
+    return manifest.entries[safePath]!;
+  }
+
+  const maxFiles = Math.max(1, input.maxUndoFiles ?? EREN_SOFT_UNDO_FILES);
+  const maxBytes = Math.max(1, input.maxUndoBytes ?? EREN_SOFT_UNDO_BYTES);
+  const seq = manifest.nextSeq ?? Object.keys(manifest.entries).length + 1;
+  manifest.nextSeq = seq + 1;
+
+  while (Object.keys(manifest.entries).length >= maxFiles) {
+    const evicted = evictOldestUndoEntry(manifest);
+    if (!evicted) break;
+  }
+
+  let entry: ErenUndoFileEntry;
+  if (input.existed) {
+    const text = input.content ?? "";
+    const byteLength = Buffer.byteLength(text, "utf8");
+    const contentHash = input.sha256 ?? sha256Text(text);
+    if (byteLength > maxBytes) {
+      if (!Array.isArray(manifest.oversizedSkippedPaths)) {
+        manifest.oversizedSkippedPaths = [];
+      }
+      if (!manifest.oversizedSkippedPaths.includes(safePath)) {
+        manifest.oversizedSkippedPaths.push(safePath);
+      }
+      entry = {
+        path: safePath,
+        existed: true,
+        content: null,
+        sha256: contentHash,
+        byteLength: 0,
+        recordedAt: new Date().toISOString(),
+        seq,
+        oversizedSkipped: true,
+      };
+    } else {
+      while (
+        manifest.totalBytes + byteLength > maxBytes &&
+        Object.keys(manifest.entries).length > 0
+      ) {
+        const evicted = evictOldestUndoEntry(manifest);
+        if (!evicted) break;
+      }
+      entry = {
+        path: safePath,
+        existed: true,
+        content: text,
+        sha256: contentHash,
+        byteLength,
+        recordedAt: new Date().toISOString(),
+        seq,
+      };
+      manifest.totalBytes += byteLength;
+    }
+  } else {
+    entry = {
+      path: safePath,
+      existed: false,
+      content: null,
+      sha256: null,
+      byteLength: 0,
+      recordedAt: new Date().toISOString(),
+      seq,
+    };
+  }
+
+  manifest.entries[safePath] = entry;
+  await persistManifest(manifest);
+  return entry;
+}
+
 export async function getUndoManifest(
   ownerId: string,
   sessionId: string,
