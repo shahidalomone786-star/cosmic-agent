@@ -225,7 +225,7 @@ export const FREE_CODING_MODEL_REGISTRY: readonly FreeCodingModelSpec[] = [
     thinkingMode: "none",
     stripSamplingParams: false,
     contextWindow: 131_072,
-    recommendedFor: "Ultra-high-RPD chat & lightweight tasks (<16K TPM payload guard)",
+    recommendedFor: "Ultra-high-RPD Eren coding agent & chat (14K RPD · compact TPM mode)",
     recommended: false,
   },
   {
@@ -245,7 +245,7 @@ export const FREE_CODING_MODEL_REGISTRY: readonly FreeCodingModelSpec[] = [
     thinkingMode: "none",
     stripSamplingParams: false,
     contextWindow: 131_072,
-    recommendedFor: "Fast MoE chat & lightweight tasks (<16K TPM payload guard)",
+    recommendedFor: "Fast MoE Eren coding agent & chat (14K RPD · compact TPM mode)",
     recommended: false,
   },
 ] as const;

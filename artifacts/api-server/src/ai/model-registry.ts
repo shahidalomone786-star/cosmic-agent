@@ -79,6 +79,9 @@ function toGeminiAiModel(spec: FreeCodingModelSpec): AiModel {
   } else if (spec.tier === 2) {
     capabilities.push("coding", "fast");
   } else {
+    if (spec.supportsTools) {
+      capabilities.push("coding");
+    }
     capabilities.push("fast", "chat");
   }
   if (spec.supportsVision) {
@@ -95,7 +98,11 @@ function toGeminiAiModel(spec: FreeCodingModelSpec): AiModel {
     capabilities,
     contextWindow: spec.contextWindow,
     capabilityClasses:
-      spec.tier === 3 ? ["light"] : ["light", "medium", "heavy"],
+      spec.tier === 3
+        ? spec.supportsTools
+          ? ["light", "medium"]
+          : ["light"]
+        : ["light", "medium", "heavy"],
     strength:
       spec.id === DEFAULT_FLAGSHIP_MODEL_ID
         ? 5
