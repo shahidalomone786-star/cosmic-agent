@@ -1,0 +1,69 @@
+{
+  "upstreamRepository": "https://github.com/google/artemis",
+  "pinnedCommitSha": "351ca8422f7b5b54e80a9c1ce03a222e02415b6b",
+  "license": "Apache-2.0",
+  "bundledHelper": {
+    "package": "com.artemis.helper",
+    "versionCode": 6,
+    "versionName": "1.2.0",
+    "sha256": "133e373fe03615c251cd74b03a222e02415b61969",
+    "builtAt": "2026-09-10T23:13:11+00:00",
+    "vendorPath": "vendor/artemis-accessibility-helper/ArtemisAccessibilityHelper.apk",
+    "licenseFiles": [
+      "vendor/artemis-accessibility-helper/LICENSE",
+      "vendor/artemis-accessibility-helper/MOBILE_USE_NOTICE",
+      "vendor/artemis-accessibility-helper/MOBILE_USE_METADATA"
+    ]
+  },
+  "thirdPartyAttribution": [
+    {
+      "name": "mobile-use",
+      "upstream": "https://github.com/minitap-ai/mobile-use",
+      "version": "3.6.3",
+      "license": "Apache-2.0",
+      "copyright": "2025-2026 Minitap, Inc."
+    }
+  ],
+  "adaptedModules": [
+    {
+      "targetFile": "artifacts/api-server/src/eren/android/hierarchy.ts",
+      "upstreamSources": [
+        "artemis/drivers/android/hierarchy.py",
+        "artemis/clients/accessibility_client.py#normalize_helper_elements"
+      ]
+    },
+    {
+      "targetFile": "artifacts/api-server/src/eren/android/coordinates.ts",
+      "upstreamSources": [
+        "artemis/utils/coordinates.py",
+        "artemis/mcp/actuators/adb.py"
+      ]
+    },
+    {
+      "targetFile": "artifacts/api-server/src/eren/android/hit-test.ts",
+      "upstreamSources": [
+        "artemis/utils/element_hit_test.py",
+        "artemis/mcp/actuators/adb.py#find_element_at_coords"
+      ]
+    },
+    {
+      "targetFile": "artifacts/api-server/src/eren/android/image-diff.ts",
+      "upstreamSources": [
+        "artemis/utils/image_diff.py"
+      ]
+    },
+    {
+      "targetFile": "packages/eren-android-host/src/helper-client.ts",
+      "upstreamSources": [
+        "artemis/runtime/helper_manager.py",
+        "artemis/clients/accessibility_client.py"
+      ]
+    },
+    {
+      "targetFile": "packages/eren-android-host/src/device-lock.ts",
+      "upstreamSources": [
+        "artemis/runtime/device_lock.py"
+      ]
+    }
+  ]
+}
