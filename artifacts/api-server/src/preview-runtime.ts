@@ -8,6 +8,12 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { resolvePnpmOrFallback } from "./workspace/runtime-bin";
+import {
+  injectPreviewConsoleBridge,
+  rewriteRootRelativePreviewUrlsInCss,
+  rewriteRootRelativePreviewUrlsInHtml,
+  rewriteRootRelativePreviewUrlsInJs,
+} from "./eren/eren-preview";
 
 export type PreviewState = "starting" | "running" | "reloading" | "stopped" | "build_error" | "runtime_error";
 export type PreviewStatus = {
@@ -202,25 +208,129 @@ export async function proxyPreview(req: Request, res: Response, proposalId: stri
   if (!registered || (registered.ownerId && registered.ownerId !== ownerId)) { res.status(404).json({ error: "Preview not found." }); return; }
   const item = previews.get(proposalId);
   if (!item || item.state !== "running") { res.status(409).json({ error: "Preview is not running." }); return; }
+  const basePrefix = `/api/preview/${encodeURIComponent(proposalId)}`;
+  const rawSubpath = req.originalUrl.replace(basePrefix, "") || "/";
+  const subpathNoQuery = rawSubpath.split("?")[0] || "/";
+  if (subpathNoQuery === "/_aistudio-iframe.js") {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).type("application/javascript; charset=utf-8").send("/* Nested preview iframe isolation */\n");
+    return;
+  }
   if (item.port === 0) {
-    const requestPath = req.originalUrl.replace(`/api/preview/${encodeURIComponent(proposalId)}`, "").split("?")[0] || "/";
-    const relative = requestPath === "/" ? item.entryFile ?? "index.html" : requestPath.replace(/^\/+/, "");
+    const relative = subpathNoQuery === "/" ? item.entryFile ?? "index.html" : subpathNoQuery.replace(/^\/+/, "");
     try {
       const content = await readPreviewFile(item.workspaceRoot, relative);
-      const type = relative.endsWith(".html") ? "text/html; charset=utf-8" : relative.endsWith(".css") ? "text/css; charset=utf-8" : relative.endsWith(".js") ? "text/javascript; charset=utf-8" : relative.endsWith(".json") ? "application/json; charset=utf-8" : relative.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream";
+      const isHtml = relative.endsWith(".html") || relative.endsWith(".htm");
+      const isJs = /\.(?:[mc]?js|tsx?|jsx)$/i.test(relative);
+      const isCss = relative.endsWith(".css");
+      const type = isHtml ? "text/html; charset=utf-8" : isCss ? "text/css; charset=utf-8" : isJs ? "application/javascript; charset=utf-8" : relative.endsWith(".json") ? "application/json; charset=utf-8" : relative.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream";
       res.setHeader("Cache-Control", "no-store");
-      res.type(type).send(content);
+      if (isHtml) {
+        const rewritten = injectPreviewConsoleBridge(
+          rewriteRootRelativePreviewUrlsInHtml(content.toString("utf8"), basePrefix, subpathNoQuery),
+          basePrefix,
+        );
+        res.type(type).send(rewritten);
+      } else if (isJs) {
+        res.type(type).send(rewriteRootRelativePreviewUrlsInJs(content.toString("utf8"), basePrefix));
+      } else if (isCss) {
+        res.type(type).send(rewriteRootRelativePreviewUrlsInCss(content.toString("utf8"), basePrefix));
+      } else {
+        res.type(type).send(content);
+      }
     } catch {
       res.status(404).json({ error: "Preview file not found." });
     }
     return;
   }
-  const requestPath = req.originalUrl.replace(`/api/preview/${encodeURIComponent(proposalId)}`, "") || "/";
-  const proxy = http.request({ hostname: "127.0.0.1", port: item.port, path: requestPath, method: req.method, headers: { accept: req.headers.accept ?? "*/*" } }, (upstream) => {
-    res.status(upstream.statusCode ?? 502);
-    for (const [key, value] of Object.entries(upstream.headers)) if (value && !["set-cookie", "connection", "transfer-encoding"].includes(key)) res.setHeader(key, value);
-    upstream.pipe(res);
+  const proxy = http.request(
+    {
+      hostname: "127.0.0.1",
+      port: item.port,
+      path: rawSubpath,
+      method: req.method,
+      headers: {
+        accept: req.headers.accept ?? "*/*",
+        "accept-encoding": "identity",
+      },
+    },
+    (upstream) => {
+      const upstreamStatus = upstream.statusCode ?? 502;
+      const contentType = String(upstream.headers["content-type"] ?? "");
+      const lowerCt = contentType.toLowerCase();
+      const isHtml = lowerCt.includes("text/html");
+      const isJs =
+        lowerCt.includes("javascript") ||
+        lowerCt.includes("ecmascript") ||
+        /\.(?:[mc]?js|tsx?|jsx)$/i.test(subpathNoQuery);
+      const isCss = lowerCt.includes("text/css") || /\.css$/i.test(subpathNoQuery);
+      for (const [key, value] of Object.entries(upstream.headers)) {
+        const lower = key.toLowerCase();
+        if (
+          value &&
+          ![
+            "set-cookie",
+            "connection",
+            "transfer-encoding",
+            "content-length",
+            "content-security-policy",
+            "content-security-policy-report-only",
+            "x-frame-options",
+            "cache-control",
+          ].includes(lower)
+        ) {
+          res.setHeader(key, value);
+        }
+      }
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "HEAD" && (isHtml || isJs || isCss)) {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        upstream.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total <= 15 * 1024 * 1024) chunks.push(chunk);
+        });
+        upstream.on("end", () => {
+          const rawText = Buffer.concat(chunks).toString("utf8");
+          const transformed = isHtml
+            ? injectPreviewConsoleBridge(
+                rewriteRootRelativePreviewUrlsInHtml(rawText, basePrefix, subpathNoQuery),
+                basePrefix,
+              )
+            : isJs
+              ? rewriteRootRelativePreviewUrlsInJs(rawText, basePrefix)
+              : rewriteRootRelativePreviewUrlsInCss(rawText, basePrefix);
+          const accept = String(req.headers.accept ?? "").toLowerCase();
+          const bypassWarmup =
+            isHtml &&
+            (upstreamStatus === 502 || upstreamStatus === 503 || upstreamStatus === 504) &&
+            accept.includes("text/html");
+          res.status(bypassWarmup ? 200 : upstreamStatus);
+          if (bypassWarmup) res.setHeader("X-Preview-Status", String(upstreamStatus));
+          res.type(contentType || (isHtml ? "text/html; charset=utf-8" : isJs ? "application/javascript; charset=utf-8" : "text/css; charset=utf-8"));
+          res.send(Buffer.from(transformed, "utf8"));
+        });
+        return;
+      }
+      res.status(upstreamStatus);
+      upstream.pipe(res);
+    },
+  );
+  proxy.once("error", () => {
+    if (!res.headersSent) {
+      const accept = String(req.headers.accept ?? "").toLowerCase();
+      if (accept.includes("text/html") && !accept.includes("application/json")) {
+        res.status(200).setHeader("X-Preview-Status", "502");
+        res.setHeader("Cache-Control", "no-store");
+        res.type("text/html; charset=utf-8").send(
+          `<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;padding:24px;"><h2>Preview runtime unavailable (502)</h2><p>The approved preview server on port ${item.port} is not reachable.</p></body></html>`,
+        );
+      } else {
+        res.status(502).json({ error: "Preview runtime became unavailable." });
+      }
+    } else {
+      res.end();
+    }
   });
-  proxy.once("error", () => { if (!res.headersSent) res.status(502).json({ error: "Preview runtime became unavailable." }); else res.end(); });
   proxy.end();
 }

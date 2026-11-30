@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createServer } from "node:http";
+import http, { createServer } from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { recordGovernanceAudit } from "../ruflo/phase13-governance";
 import {
@@ -1255,6 +1255,12 @@ export type TerminalProcessHealthStatus =
   | "unhealthy"
   | "dead";
 
+export type PreviewProcessRole = "frontend" | "backend" | "fullstack" | "static" | "other";
+
+export type PreviewHttpHealthStatus = "unknown" | "healthy" | "degraded" | "unreachable";
+
+export type PreviewWsConnectionStatus = "none" | "connected" | "error" | "closed";
+
 export interface TerminalProcess {
   name: string;
   projectId: string;
@@ -1266,8 +1272,21 @@ export interface TerminalProcess {
   command: string;
   executedCommand: string;
   isPreviewServer: boolean;
+  role?: PreviewProcessRole;
+  framework?: string;
+  probePath?: string;
   state: TerminalProcessState;
   healthStatus: TerminalProcessHealthStatus;
+  httpHealthStatus?: PreviewHttpHealthStatus;
+  httpStatusCode?: number | null;
+  lastHealthLatencyMs?: number | null;
+  lastHttpCheckAt?: number;
+  wsStatus?: PreviewWsConnectionStatus;
+  wsActiveConnections?: number;
+  wsLastUpgradeAt?: number;
+  wsLastError?: string;
+  staleSince?: number;
+  staleReason?: string;
   exitCode: number | null;
   signal: string | null;
   failureReason?: string;
@@ -1297,8 +1316,20 @@ export interface ProcessLifecycleHistoryRecord {
   port: number;
   pid: number;
   running: boolean;
+  role?: PreviewProcessRole;
+  framework?: string;
   state: TerminalProcessState;
   healthStatus: TerminalProcessHealthStatus;
+  httpHealthStatus?: PreviewHttpHealthStatus;
+  httpStatusCode?: number | null;
+  lastHealthLatencyMs?: number | null;
+  lastHttpCheckAt?: number;
+  wsStatus?: PreviewWsConnectionStatus;
+  wsActiveConnections?: number;
+  wsLastUpgradeAt?: number;
+  wsLastError?: string;
+  staleSince?: number;
+  staleReason?: string;
   exitCode: number | null;
   signal: string | null;
   failureReason?: string;
@@ -1335,8 +1366,20 @@ function snapshotFromEntry(entry: TerminalProcess): ProcessLifecycleHistoryRecor
     port: entry.port,
     pid: entry.child.pid ?? -1,
     running,
+    ...(entry.role ? { role: entry.role } : {}),
+    ...(entry.framework ? { framework: entry.framework } : {}),
     state: running ? entry.state : entry.state === "starting" || entry.state === "listening" ? (entry.stopRequested ? "stopped" : "crashed") : entry.state,
     healthStatus: running ? entry.healthStatus : "dead",
+    ...(entry.httpHealthStatus ? { httpHealthStatus: entry.httpHealthStatus } : {}),
+    ...(entry.httpStatusCode !== undefined ? { httpStatusCode: entry.httpStatusCode } : {}),
+    ...(entry.lastHealthLatencyMs !== undefined ? { lastHealthLatencyMs: entry.lastHealthLatencyMs } : {}),
+    ...(entry.lastHttpCheckAt ? { lastHttpCheckAt: entry.lastHttpCheckAt } : {}),
+    ...(entry.wsStatus ? { wsStatus: entry.wsStatus } : {}),
+    ...(typeof entry.wsActiveConnections === "number" ? { wsActiveConnections: entry.wsActiveConnections } : {}),
+    ...(entry.wsLastUpgradeAt ? { wsLastUpgradeAt: entry.wsLastUpgradeAt } : {}),
+    ...(entry.wsLastError ? { wsLastError: entry.wsLastError } : {}),
+    ...(entry.staleSince ? { staleSince: entry.staleSince } : {}),
+    ...(entry.staleReason ? { staleReason: entry.staleReason } : {}),
     exitCode: entry.exitCode ?? entry.child.exitCode ?? null,
     signal: entry.signal ?? entry.child.signalCode ?? null,
     ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
@@ -1448,12 +1491,13 @@ function listProjectProcessEntries(projectId: string, ownerId?: string): Termina
   return matches.sort((a, b) => a.startedAt - b.startedAt);
 }
 
-function rankPrimaryPreviewProcess(name: string): number {
-  const lower = name.toLowerCase();
-  if (lower === "eren-preview-dev") return 0;
-  if (/(^|[-_])(frontend|web|client|vite|next|ui|dev)($|[-_])/.test(lower)) return 1;
-  if (/(^|[-_])(app|server|api|backend)($|[-_])/.test(lower)) return 2;
-  return 3;
+function rankPrimaryPreviewProcess(entry: TerminalProcess): number {
+  if (entry.role === "frontend" || entry.role === "fullstack") return 0;
+  const lower = entry.name.toLowerCase();
+  if (lower === "eren-preview-dev" && entry.role !== "backend") return 0;
+  if (/(^|[-_])(frontend|web|client|vite|next|ui|dev)($|[-_])/.test(lower) && entry.role !== "backend") return 1;
+  if (entry.role === "backend" || /(^|[-_])(app|server|api|backend)($|[-_])/.test(lower)) return 2;
+  return 1;
 }
 
 function findProcessEntry(
@@ -1472,7 +1516,7 @@ function findProcessEntry(
   const candidates = listProjectProcessEntries(projectId, ownerId);
   if (candidates.length === 0) return undefined;
   return [...candidates].sort((a, b) => {
-    const rankDiff = rankPrimaryPreviewProcess(a.name) - rankPrimaryPreviewProcess(b.name);
+    const rankDiff = rankPrimaryPreviewProcess(a) - rankPrimaryPreviewProcess(b);
     return rankDiff !== 0 ? rankDiff : a.startedAt - b.startedAt;
   })[0];
 }
@@ -1484,8 +1528,20 @@ export interface RunningProcessSnapshot {
   port: number;
   pid: number;
   running: boolean;
+  role?: PreviewProcessRole;
+  framework?: string;
   state: TerminalProcessState;
   healthStatus: TerminalProcessHealthStatus;
+  httpHealthStatus?: PreviewHttpHealthStatus;
+  httpStatusCode?: number | null;
+  lastHealthLatencyMs?: number | null;
+  lastHttpCheckAt?: number;
+  wsStatus?: PreviewWsConnectionStatus;
+  wsActiveConnections?: number;
+  wsLastUpgradeAt?: number;
+  wsLastError?: string;
+  staleSince?: number;
+  staleReason?: string;
   exitCode: number | null;
   signal: string | null;
   failureReason?: string;
@@ -1497,13 +1553,7 @@ export interface RunningProcessSnapshot {
   lastActivityAt: number;
 }
 
-export function getRunningProcessForProject(
-  projectId: string,
-  ownerId?: string,
-  name?: string,
-): RunningProcessSnapshot | undefined {
-  const entry = findProcessEntry(projectId, ownerId, name);
-  if (!entry) return undefined;
+function toRunningProcessSnapshot(entry: TerminalProcess): RunningProcessSnapshot {
   const running = isEntryAlive(entry);
   return {
     name: entry.name,
@@ -1512,8 +1562,20 @@ export function getRunningProcessForProject(
     port: entry.port,
     pid: entry.child.pid ?? -1,
     running,
+    ...(entry.role ? { role: entry.role } : {}),
+    ...(entry.framework ? { framework: entry.framework } : {}),
     state: entry.state,
     healthStatus: entry.healthStatus,
+    ...(entry.httpHealthStatus ? { httpHealthStatus: entry.httpHealthStatus } : {}),
+    ...(entry.httpStatusCode !== undefined ? { httpStatusCode: entry.httpStatusCode } : {}),
+    ...(entry.lastHealthLatencyMs !== undefined ? { lastHealthLatencyMs: entry.lastHealthLatencyMs } : {}),
+    ...(entry.lastHttpCheckAt ? { lastHttpCheckAt: entry.lastHttpCheckAt } : {}),
+    ...(entry.wsStatus ? { wsStatus: entry.wsStatus } : {}),
+    ...(typeof entry.wsActiveConnections === "number" ? { wsActiveConnections: entry.wsActiveConnections } : {}),
+    ...(entry.wsLastUpgradeAt ? { wsLastUpgradeAt: entry.wsLastUpgradeAt } : {}),
+    ...(entry.wsLastError ? { wsLastError: entry.wsLastError } : {}),
+    ...(entry.staleSince ? { staleSince: entry.staleSince } : {}),
+    ...(entry.staleReason ? { staleReason: entry.staleReason } : {}),
     exitCode: entry.exitCode,
     signal: entry.signal,
     ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
@@ -1524,6 +1586,30 @@ export function getRunningProcessForProject(
     startedAt: entry.startedAt,
     lastActivityAt: entry.lastActivityAt,
   };
+}
+
+export function getRunningProcessForProject(
+  projectId: string,
+  ownerId?: string,
+  name?: string,
+): RunningProcessSnapshot | undefined {
+  const entry = findProcessEntry(projectId, ownerId, name);
+  if (!entry) return undefined;
+  return toRunningProcessSnapshot(entry);
+}
+
+export function getBackendProcessForProject(
+  projectId: string,
+  ownerId?: string,
+): RunningProcessSnapshot | undefined {
+  const candidates = listProjectProcessEntries(projectId, ownerId);
+  const explicit = candidates.find(
+    (e) =>
+      e.role === "backend" ||
+      /(^|[-_])(backend|api|server)($|[-_])/i.test(e.name),
+  );
+  if (explicit) return toRunningProcessSnapshot(explicit);
+  return undefined;
 }
 
 export function getLastProcessHistoryForProject(
@@ -1543,25 +1629,49 @@ export function getRunningProcessesForProject(
   projectId: string,
   ownerId?: string,
 ): RunningProcessSnapshot[] {
-  return listProjectProcessEntries(projectId, ownerId).map((entry) => ({
-    name: entry.name,
-    projectId: entry.projectId,
-    ownerId: entry.ownerId,
-    port: entry.port,
-    pid: entry.child.pid ?? -1,
-    running: isEntryAlive(entry),
-    state: entry.state,
-    healthStatus: entry.healthStatus,
-    exitCode: entry.exitCode,
-    signal: entry.signal,
-    ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
-    restartCount: entry.restartCount,
-    ...(entry.lastRestartAt ? { lastRestartAt: entry.lastRestartAt } : {}),
-    ...(entry.lastHealthyAt ? { lastHealthyAt: entry.lastHealthyAt } : {}),
-    logs: [...entry.logs],
-    startedAt: entry.startedAt,
-    lastActivityAt: entry.lastActivityAt,
-  }));
+  return listProjectProcessEntries(projectId, ownerId).map(toRunningProcessSnapshot);
+}
+
+export function recordPreviewWsEvent(
+  projectId: string,
+  ownerId: string,
+  processName: string,
+  event: "open" | "close" | "error",
+  detail?: string,
+): void {
+  const entry = findProcessEntry(projectId, ownerId, processName);
+  if (!entry) return;
+  const now = Date.now();
+  if (event === "open") {
+    entry.wsActiveConnections = (entry.wsActiveConnections ?? 0) + 1;
+    entry.wsStatus = "connected";
+    entry.wsLastUpgradeAt = now;
+    entry.wsLastError = undefined;
+  } else if (event === "close") {
+    entry.wsActiveConnections = Math.max(0, (entry.wsActiveConnections ?? 1) - 1);
+    if (entry.wsActiveConnections === 0 && entry.wsStatus === "connected") {
+      entry.wsStatus = "closed";
+    }
+  } else {
+    entry.wsStatus = "error";
+    if (detail) entry.wsLastError = detail;
+  }
+}
+
+export function markProjectProcessesStale(
+  projectId: string,
+  ownerId: string,
+  reason: string,
+): void {
+  const entries = listProjectProcessEntries(projectId, ownerId);
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry.staleSince) {
+      entry.staleSince = now;
+    }
+    entry.staleReason = reason;
+    recordProcessHistory(entry);
+  }
 }
 
 export function touchProcessActivity(
@@ -2358,11 +2468,15 @@ export interface StartProcessInput {
   command: string;
   cwd?: string;
   isPreviewServer?: boolean;
+  role?: PreviewProcessRole;
+  framework?: string;
+  probePath?: string;
   waitForListening?: boolean;
   readinessTimeoutMs?: number;
   autoRestartOnCrash?: boolean;
   maxRestarts?: number;
   restartCount?: number;
+  retryAttempt?: number;
   onOutput?: (chunk: TerminalOutputChunk) => void;
   liveStreamOptions?: LiveStreamLimiterOptions;
 }
@@ -2373,8 +2487,13 @@ export interface StartProcessResult {
   port: number;
   pid: number;
   startedAt: number;
+  role?: PreviewProcessRole;
+  framework?: string;
   state: TerminalProcessState;
   healthStatus: TerminalProcessHealthStatus;
+  httpHealthStatus?: PreviewHttpHealthStatus;
+  httpStatusCode?: number | null;
+  lastHealthLatencyMs?: number | null;
   restartCount: number;
   executedCommand: string;
   activeProcessCount: number;
@@ -2407,12 +2526,34 @@ function prepareSingleDevServerSegment(
     return `${cleaned} -p $PORT -H 127.0.0.1`;
   }
 
-  if (/^(?:(?:npx|pnpx|bunx)\s+)?astro\s+(?:dev|preview)(?:\s|$)/i.test(trimmed)) {
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?(?:nuxi|nuxt)\s+(?:dev|preview)(?:\s|$)/i.test(trimmed)) {
     if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
     const cleaned = trimmed
       .replace(/\s+(?:--port|-p)(?:=|\s+)\d+/g, "")
       .replace(/\s+--host(?:=|\s+)\S+/g, "");
     return `${cleaned} --port $PORT --host 127.0.0.1`;
+  }
+
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?ng\s+serve(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+--port(?:=|\s+)\d+/g, "")
+      .replace(/\s+--host(?:=|\s+)\S+/g, "");
+    return `${cleaned} --port $PORT --host 127.0.0.1`;
+  }
+
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?(?:svelte-kit\s+dev|astro\s+(?:dev|preview))(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+(?:--port|-p)(?:=|\s+)\d+/g, "")
+      .replace(/\s+--host(?:=|\s+)\S+/g, "");
+    return `${cleaned} --port $PORT --host 127.0.0.1`;
+  }
+
+  if (/^(?:(?:npx|pnpx|bunx)\s+)?(?:remix|react-router)\s+dev(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed.replace(/\s+(?:--port|-p)(?:=|\s+)\d+/g, "");
+    return `${cleaned} --port $PORT`;
   }
 
   if (/^(?:(?:npx|pnpx|bunx)\s+)?serve(?:\s|$)/i.test(trimmed)) {
@@ -2437,17 +2578,34 @@ function prepareSingleDevServerSegment(
     return `${cleaned} --bind 127.0.0.1 $PORT`;
   }
 
+  if (/^(?:python3?\s+-m\s+)?uvicorn(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+--port(?:=|\s+)\d+/g, "")
+      .replace(/\s+--host(?:=|\s+)\S+/g, "");
+    return `${cleaned} --host 127.0.0.1 --port $PORT`;
+  }
+
+  if (/^(?:python3?\s+-m\s+)?flask\s+run(?:\s|$)/i.test(trimmed)) {
+    if (/(?:\$PORT\b|\$\{PORT\})/.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/\s+(?:--port|-p)(?:=|\s+)\d+/g, "")
+      .replace(/\s+(?:--host|-h)(?:=|\s+)\S+/g, "");
+    return `${cleaned} --host 127.0.0.1 --port $PORT`;
+  }
+
   if (/(?:--port\b|-p\s+\d+|\$PORT\b|\$\{PORT\})/.test(trimmed)) {
     return trimmed;
   }
 
-  // Package-manager script invocation: `npm run dev`, `npm start`, `pnpm dev`, `yarn dev`
-  let manager: "npm" | "pnpm" | "yarn" | null = null;
+  // Package-manager script invocation: `npm run dev`, `npm start`, `pnpm dev`, `yarn dev`, `bun run dev`
+  let manager: "npm" | "pnpm" | "yarn" | "bun" | null = null;
   let scriptName: string | null = null;
   const npmRunMatch = /^npm\s+run\s+([a-zA-Z0-9:_-]+)(?:\s+(.*))?$/.exec(trimmed);
   const npmStartMatch = /^npm\s+start(?:\s+(.*))?$/.exec(trimmed);
   const pnpmMatch = /^pnpm\s+(?:run\s+)?([a-zA-Z0-9:_-]+)(?:\s+(.*))?$/.exec(trimmed);
   const yarnMatch = /^yarn\s+(?:run\s+)?([a-zA-Z0-9:_-]+)(?:\s+(.*))?$/.exec(trimmed);
+  const bunMatch = /^bun\s+(?:run\s+)?([a-zA-Z0-9:_-]+)(?:\s+(.*))?$/.exec(trimmed);
 
   if (npmRunMatch) {
     manager = "npm";
@@ -2461,6 +2619,9 @@ function prepareSingleDevServerSegment(
   } else if (yarnMatch && yarnMatch[1] !== "dlx") {
     manager = "yarn";
     scriptName = yarnMatch[1]!;
+  } else if (bunMatch && bunMatch[1] !== "x") {
+    manager = "bun";
+    scriptName = bunMatch[1]!;
   }
 
   if (!manager || !scriptName) {
@@ -2485,13 +2646,21 @@ function prepareSingleDevServerSegment(
     const isVite = /\bvite\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
     const isNext = /\bnext\s+(?:dev|start)\b/i.test(scriptBody) && !/(?:--port|-p\s+\d+)/.test(scriptBody);
     const isAstro = /\bastro\s+(?:dev|preview)\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
+    const isNuxt = /\bnux(?:t|i)\s+(?:dev|preview)\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
+    const isNg = /\bng\s+serve\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
+    const isRemix = /\b(?:remix|react-router)\s+dev\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
+    const isWebpack = /\bwebpack(?:-dev-server|\s+serve)\b/i.test(scriptBody) && !/--port\b/.test(scriptBody);
 
-    if (!isVite && !isNext && !isAstro) {
+    if (!isVite && !isNext && !isAstro && !isNuxt && !isNg && !isRemix && !isWebpack) {
       return trimmed;
     }
 
-    const extraArgs = isNext ? "-p $PORT -H 127.0.0.1" : "--port $PORT --host 127.0.0.1";
-    if (manager === "yarn") {
+    const extraArgs = isNext
+      ? "-p $PORT -H 127.0.0.1"
+      : isRemix
+        ? "--port $PORT"
+        : "--port $PORT --host 127.0.0.1";
+    if (manager === "yarn" || manager === "bun") {
       return `${trimmed} ${extraArgs}`;
     }
     const hasDashDash = /\s--\s/.test(trimmed) || trimmed.endsWith(" --");
@@ -2542,8 +2711,14 @@ export function isLikelyServerCommand(command: string, executedCommand = command
   if (/^\s*(?:sleep\s+\d+|node\s+-e\s+["']?setInterval)/.test(command.trim())) {
     return false;
   }
-  return /\b(?:vite|next\s+(?:dev|start)|astro\s+(?:dev|preview)|nuxt\s+dev|serve|http-server|http\.server|createServer|\.listen\(|flask\s+run|uvicorn|gunicorn|fastapi|webpack\s+serve|parcel|nodemon|tsx\s+(?:watch\s+)?\S+|ts-node\s+\S+|node\s+[^\s-][^\s]*\.(?:js|mjs|cjs|ts)|python3?\s+[^\s-][^\s]*\.py|npm\s+(?:run\s+(?:dev|start|preview|serve)|start)|pnpm\s+(?:run\s+)?(?:dev|start|preview|serve)|yarn\s+(?:run\s+)?(?:dev|start|preview|serve))\b/i.test(
+  return /\b(?:vite|next\s+(?:dev|start)|astro\s+(?:dev|preview)|nux(?:t|i)\s+(?:dev|preview)|ng\s+serve|svelte-kit\s+dev|(?:remix|react-router)\s+dev|serve|http-server|http\.server|createServer|\.listen\(|flask\s+run|uvicorn|gunicorn|fastapi|manage\.py\s+runserver|webpack\s+serve|parcel|nodemon|tsx\s+(?:watch\s+)?\S+|ts-node\s+\S+|bun\s+(?:run\s+)?(?:dev|start|preview|serve)|node\s+[^\s-][^\s]*\.(?:js|mjs|cjs|ts)|python3?\s+[^\s-][^\s]*\.py|npm\s+(?:run\s+(?:dev|start|preview|serve)|start)|pnpm\s+(?:run\s+)?(?:dev|start|preview|serve)|yarn\s+(?:run\s+)?(?:dev|start|preview|serve))\b/i.test(
     combined,
+  );
+}
+
+function isHeavyCompilerServerCommand(command: string, executedCommand = command): boolean {
+  return /\b(?:next\s+dev|nux(?:t|i)\s+dev|ng\s+serve|svelte-kit|remix\s+dev|react-router\s+dev|astro\s+dev|webpack\s+serve|vite)\b/i.test(
+    `${command} ${executedCommand}`,
   );
 }
 
@@ -2563,6 +2738,92 @@ export function probeTcpPort(host: string, port: number, timeoutMs = 250): Promi
     socket.once("timeout", () => finish(false));
     socket.once("error", () => finish(false));
   });
+}
+
+export interface HttpHealthProbeResult {
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  error?: string;
+}
+
+export function probeHttpEndpoint(
+  host: string,
+  port: number,
+  probePath = "/",
+  timeoutMs = 1_500,
+): Promise<HttpHealthProbeResult> {
+  if (!Number.isFinite(port) || port <= 0) {
+    return Promise.resolve({ ok: false, statusCode: null, latencyMs: 0, error: "Invalid port" });
+  }
+  const cleanPath = probePath.startsWith("/") ? probePath : `/${probePath}`;
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: HttpHealthProbeResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    const req = http.request(
+      {
+        hostname: host,
+        port,
+        method: "GET",
+        path: cleanPath,
+        timeout: timeoutMs,
+        headers: {
+          Accept: "text/html,application/json,*/*",
+          Connection: "close",
+        },
+      },
+      (res) => {
+        const latencyMs = Date.now() - startedAt;
+        const statusCode = res.statusCode ?? 200;
+        res.resume();
+        finish({
+          ok: statusCode < 500,
+          statusCode,
+          latencyMs,
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error(`HTTP probe timeout after ${timeoutMs}ms`));
+    });
+    req.on("error", (err: Error) => {
+      finish({
+        ok: false,
+        statusCode: null,
+        latencyMs: Date.now() - startedAt,
+        error: err.message,
+      });
+    });
+    req.end();
+  });
+}
+
+export function diagnoseProcessFailureLogs(logs: string[]): string | null {
+  const joined = logs.slice(-18).join(" ");
+  if (!joined) return null;
+  if (/ERR_MODULE_NOT_FOUND|Cannot find module ['"]([^'"]+)['"]|ModuleNotFoundError: No module named/i.test(joined)) {
+    const modMatch = /(?:Cannot find module ['"]([^'"]+)['"]|No module named ['"]?([A-Za-z0-9_.-]+)['"]?|Cannot find package ['"]([^'"]+)['"])/i.exec(joined);
+    const mod = modMatch?.[1] || modMatch?.[2] || modMatch?.[3] || "dependency";
+    return `MISSING_DEPENDENCY: Missing module '${mod}'. Run dependency install before starting the preview server.`;
+  }
+  if (/\b(?:vite|next|nuxi|nuxt|astro|svelte-kit|ng|uvicorn|flask|tsx):\s*(?:command )?not found\b/i.test(joined)) {
+    return "MISSING_DEPENDENCY: Project framework CLI binary not found in node_modules or PATH. Install dependencies first.";
+  }
+  if (/EADDRINUSE|address already in use/i.test(joined)) {
+    return "PORT_CONFLICT: Port already in use (EADDRINUSE).";
+  }
+  if (/SyntaxError:|TypeError:|ReferenceError:/i.test(joined)) {
+    const errMatch = /((?:SyntaxError|TypeError|ReferenceError):[^\n|]{1,180})/i.exec(joined);
+    if (errMatch) {
+      return `RUNTIME_ERROR: ${errMatch[1].trim()}`;
+    }
+  }
+  return null;
 }
 
 export function detectListeningPortMismatch(logs: string[], expectedPort: number): number | null {
@@ -2595,6 +2856,7 @@ export async function checkProcessHealth(
   if (!entry) return undefined;
   if (!isEntryAlive(entry)) {
     entry.healthStatus = "dead";
+    entry.httpHealthStatus = "unreachable";
     recordProcessHistory(entry);
     return undefined;
   }
@@ -2603,8 +2865,19 @@ export async function checkProcessHealth(
     entry.state = "listening";
     entry.healthStatus = "healthy";
     entry.lastHealthyAt = Date.now();
+    const httpProbe = await probeHttpEndpoint("127.0.0.1", entry.port, entry.probePath || "/", 1_200);
+    entry.lastHttpCheckAt = Date.now();
+    entry.httpStatusCode = httpProbe.statusCode;
+    entry.lastHealthLatencyMs = httpProbe.latencyMs;
+    entry.httpHealthStatus = httpProbe.ok
+      ? "healthy"
+      : httpProbe.statusCode !== null
+        ? "degraded"
+        : "unreachable";
   } else if (entry.state === "listening") {
     entry.healthStatus = "unhealthy";
+    entry.httpHealthStatus = "unreachable";
+    entry.lastHttpCheckAt = Date.now();
   }
   recordProcessHistory(entry);
   return getRunningProcessForProject(projectId, ownerId, entry.name);
@@ -2710,7 +2983,15 @@ export async function startProcessWithPort(
     (trimmedName === "eren-preview-dev" || /^(?:preview|web|frontend-preview)$/i.test(trimmedName));
 
   if (isPreviewServer) {
-    const duplicatePreview = existingEntries.find((entry) => entry.isPreviewServer);
+    const requestedRole = input.role ?? "other";
+    const duplicatePreview = existingEntries.find((entry) => {
+      if (!entry.isPreviewServer) return false;
+      const existingRole = entry.role ?? "other";
+      if (requestedRole === "backend" || existingRole === "backend") {
+        return requestedRole === existingRole;
+      }
+      return true;
+    });
     if (duplicatePreview) {
       throw new Error(
         `Preview server '${duplicatePreview.name}' is already running on port ${duplicatePreview.port} for project '${projectId}'. Stop it first to avoid duplicate preview servers.`,
@@ -2737,7 +3018,11 @@ export async function startProcessWithPort(
   await ensureProjectDatabase(workspace.ownerId, workspace.projectId);
 
   const executedCommand = prepareDevServerProcessCommand(trimmed, absoluteCwd);
-  const port = await pickFreePort();
+  let port = await pickFreePort();
+  if (await probeTcpPort("127.0.0.1", port, 80)) {
+    // Retry once immediately in case OS handed out an ephemeral port mid-race
+    port = await pickFreePort();
+  }
   const portBusyBeforeStart = await probeTcpPort("127.0.0.1", port, 80);
   if (portBusyBeforeStart) {
     throw new Error(
@@ -2747,6 +3032,7 @@ export async function startProcessWithPort(
 
   const env = buildJailedProjectEnv(workspace.ownerId, workspace.projectId, {
     PORT: String(port),
+    HOST: "127.0.0.1",
   });
 
   const scratchTmpDir = getProjectScratchTmpDir(workspace.ownerId, workspace.projectId);
@@ -2806,8 +3092,16 @@ export async function startProcessWithPort(
     command: trimmed,
     executedCommand,
     isPreviewServer,
+    ...(input.role ? { role: input.role } : {}),
+    ...(input.framework ? { framework: input.framework } : {}),
+    probePath: input.probePath || "/",
     state: "starting",
     healthStatus: "starting",
+    httpHealthStatus: "unknown",
+    httpStatusCode: null,
+    lastHealthLatencyMs: null,
+    wsStatus: "none",
+    wsActiveConnections: 0,
     exitCode: null,
     signal: null,
     logs: [],
@@ -2921,15 +3215,16 @@ export async function startProcessWithPort(
     const cleanExit = processEntry.stopRequested || code === 0;
     const crashed = !processEntry.stopRequested && (code !== 0 || closeSignal !== null);
     if (!processEntry.failureReason && crashed) {
-      const combinedLogs = processEntry.logs.slice(-10).join(" ");
-      if (/EADDRINUSE|address already in use/i.test(combinedLogs)) {
-        processEntry.failureReason = `Port ${port} conflict (EADDRINUSE)`;
+      const diagnosed = diagnoseProcessFailureLogs(processEntry.logs);
+      if (diagnosed) {
+        processEntry.failureReason = diagnosed;
       } else {
         processEntry.failureReason = `Unexpected termination (exit code ${code ?? "null"}${closeSignal ? `, signal ${closeSignal}` : ""})`;
       }
     }
     processEntry.state = cleanExit ? "stopped" : "crashed";
     processEntry.healthStatus = "dead";
+    processEntry.httpHealthStatus = "unreachable";
     logProcess(
       processEntry,
       `exited with code ${code ?? "unknown"}${closeSignal ? ` (signal ${closeSignal})` : ""}`,
@@ -2961,6 +3256,7 @@ export async function startProcessWithPort(
     processEntry.exitCode = 1;
     processEntry.state = "failed";
     processEntry.healthStatus = "dead";
+    processEntry.httpHealthStatus = "unreachable";
     processEntry.failureReason = `spawn error: ${err.message}`;
     logProcess(processEntry, `spawn error: ${err.message}`);
     if (runningProcesses.get(key) === processEntry) {
@@ -2980,23 +3276,40 @@ export async function startProcessWithPort(
     });
   });
 
-  // Verify process startup & TCP listening readiness before reporting preview readiness
+  // Verify process startup, TCP listening, AND actual HTTP endpoint readiness before reporting preview ready
   const shouldWaitForTcp = input.waitForListening ?? isLikelyServerCommand(trimmed, executedCommand);
+  const defaultReadinessMs = isHeavyCompilerServerCommand(trimmed, executedCommand) ? 25_000 : 8_000;
   const readinessTimeoutMs =
     typeof input.readinessTimeoutMs === "number" && Number.isFinite(input.readinessTimeoutMs)
       ? Math.max(150, Math.min(30_000, Math.floor(input.readinessTimeoutMs)))
       : shouldWaitForTcp
-        ? 8_000
+        ? defaultReadinessMs
         : 120;
   const probeDeadline = Date.now() + readinessTimeoutMs;
   let detectedMismatchGraceStart = 0;
+  let tcpReadyAt = 0;
 
   while (Date.now() < probeDeadline) {
     if (processEntry.stopRequested || processEntry.child.exitCode !== null || processEntry.child.signalCode !== null) {
       // Exited before probe completed
       const exitLogs = processEntry.logs.slice(-8).join(" | ");
       if (processEntry.stopRequested) break;
-      const errDetail = processEntry.failureReason || `exited early with code ${processEntry.exitCode ?? processEntry.child.exitCode ?? 1}`;
+      const diagnosed = diagnoseProcessFailureLogs(processEntry.logs);
+      const isPortConflict = diagnosed?.startsWith("PORT_CONFLICT:");
+      const retryCount = input.retryAttempt ?? 0;
+      if (isPortConflict && retryCount < 2) {
+        logProcess(processEntry, `Port ${port} conflict during startup — automatically allocating a fresh dynamic port (retry ${retryCount + 1}/2).`);
+        if (runningProcesses.get(key) === processEntry) {
+          runningProcesses.delete(key);
+        }
+        return startProcessWithPort({
+          ...input,
+          retryAttempt: retryCount + 1,
+        });
+      }
+      const errDetail = diagnosed || processEntry.failureReason || `exited early with code ${processEntry.exitCode ?? processEntry.child.exitCode ?? 1}`;
+      processEntry.failureReason = errDetail;
+      recordProcessHistory(processEntry);
       throw new Error(
         `Process '${trimmedName}' failed to start on allocated port ${port}: ${errDetail}.${exitLogs ? ` Logs: ${exitLogs}` : ""}`,
       );
@@ -3004,22 +3317,36 @@ export async function startProcessWithPort(
 
     const tcpUp = await probeTcpPort("127.0.0.1", port, 150);
     if (tcpUp) {
-      processEntry.state = "listening";
-      processEntry.healthStatus = "healthy";
-      processEntry.lastHealthyAt = Date.now();
-      recordProcessHistory(processEntry);
-      emitProcessUpdate({
-        type: "started",
-        ownerId: workspace.ownerId,
-        projectId: workspace.projectId,
-        name: trimmedName,
-        port,
-        state: "listening",
-        healthStatus: "healthy",
-        restartCount: processEntry.restartCount,
-        ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
-      });
-      break;
+      if (!tcpReadyAt) tcpReadyAt = Date.now();
+      const httpProbe = await probeHttpEndpoint("127.0.0.1", port, processEntry.probePath || "/", 1_500);
+      processEntry.lastHttpCheckAt = Date.now();
+      processEntry.httpStatusCode = httpProbe.statusCode;
+      processEntry.lastHealthLatencyMs = httpProbe.latencyMs;
+
+      // Accept HTTP < 500 immediately, or settle on TCP readiness after a brief 1.5s grace period
+      if (httpProbe.ok || Date.now() - tcpReadyAt >= 1_500) {
+        processEntry.state = "listening";
+        processEntry.healthStatus = "healthy";
+        processEntry.httpHealthStatus = httpProbe.ok
+          ? "healthy"
+          : httpProbe.statusCode !== null
+            ? "degraded"
+            : "unreachable";
+        processEntry.lastHealthyAt = Date.now();
+        recordProcessHistory(processEntry);
+        emitProcessUpdate({
+          type: "started",
+          ownerId: workspace.ownerId,
+          projectId: workspace.projectId,
+          name: trimmedName,
+          port,
+          state: "listening",
+          healthStatus: "healthy",
+          restartCount: processEntry.restartCount,
+          ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
+        });
+        break;
+      }
     }
 
     const mismatchPort = detectListeningPortMismatch(processEntry.logs, port);
@@ -3030,6 +3357,7 @@ export async function startProcessWithPort(
         processEntry.failureReason = "PORT_MISMATCH";
         processEntry.state = "failed";
         processEntry.healthStatus = "dead";
+        processEntry.httpHealthStatus = "unreachable";
         processEntry.stopRequested = true;
         killProcessTree(processEntry.child);
         runningProcesses.delete(key);
@@ -3051,7 +3379,7 @@ export async function startProcessWithPort(
       }
     }
 
-    await new Promise((r) => setTimeout(r, 45));
+    await new Promise((r) => setTimeout(r, 60));
   }
 
   if (shouldWaitForTcp && processEntry.state !== "listening" && isEntryAlive(processEntry)) {
@@ -3071,6 +3399,7 @@ export async function startProcessWithPort(
     if (input.waitForListening === true) {
       processEntry.failureReason = `Did not listen on 127.0.0.1:${port} within ${readinessTimeoutMs}ms`;
       processEntry.healthStatus = "unhealthy";
+      processEntry.httpHealthStatus = "unreachable";
       processEntry.stopRequested = true;
       killProcessTree(processEntry.child);
       runningProcesses.delete(key);
@@ -3091,11 +3420,21 @@ export async function startProcessWithPort(
         clearInterval(bgTimer);
         return;
       }
-      void probeTcpPort("127.0.0.1", port, 120).then((up) => {
+      void probeTcpPort("127.0.0.1", port, 120).then(async (up) => {
         if (!up || !isEntryAlive(processEntry) || processEntry.state !== "starting") return;
+        const httpProbe = await probeHttpEndpoint("127.0.0.1", port, processEntry.probePath || "/", 1_200);
+        if (!isEntryAlive(processEntry) || processEntry.state !== "starting") return;
         clearInterval(bgTimer);
         processEntry.state = "listening";
         processEntry.healthStatus = "healthy";
+        processEntry.httpHealthStatus = httpProbe.ok
+          ? "healthy"
+          : httpProbe.statusCode !== null
+            ? "degraded"
+            : "unreachable";
+        processEntry.httpStatusCode = httpProbe.statusCode;
+        processEntry.lastHealthLatencyMs = httpProbe.latencyMs;
+        processEntry.lastHttpCheckAt = Date.now();
         processEntry.lastHealthyAt = Date.now();
         recordProcessHistory(processEntry);
         emitProcessUpdate({
@@ -3120,8 +3459,13 @@ export async function startProcessWithPort(
     port,
     pid: child.pid ?? -1,
     startedAt: processEntry.startedAt,
+    ...(processEntry.role ? { role: processEntry.role } : {}),
+    ...(processEntry.framework ? { framework: processEntry.framework } : {}),
     state: processEntry.state,
     healthStatus: processEntry.healthStatus,
+    ...(processEntry.httpHealthStatus ? { httpHealthStatus: processEntry.httpHealthStatus } : {}),
+    ...(processEntry.httpStatusCode !== undefined ? { httpStatusCode: processEntry.httpStatusCode } : {}),
+    ...(processEntry.lastHealthLatencyMs !== undefined ? { lastHealthLatencyMs: processEntry.lastHealthLatencyMs } : {}),
     restartCount: processEntry.restartCount,
     executedCommand,
     activeProcessCount: listProjectProcessEntries(workspace.projectId, workspace.ownerId).length,

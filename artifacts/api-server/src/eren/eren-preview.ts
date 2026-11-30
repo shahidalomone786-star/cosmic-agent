@@ -12,22 +12,35 @@ import {
 } from "../workspace/local-workspace";
 import { canReadWorkspace, resolveWorkspaceAccess } from "../ruflo/phase13-governance";
 import {
+  checkProcessHealth,
+  diagnoseProcessFailureLogs,
+  getBackendProcessForProject,
   getLastProcessHistoryForProject,
   getRunningProcessesForProject,
   getRunningProcessForProject,
   isShellTerminalMode,
+  markProjectProcessesStale,
+  probeHttpEndpoint,
   probeTcpPort,
+  recordPreviewWsEvent,
   subscribeProcessUpdates,
+  type PreviewHttpHealthStatus,
+  type PreviewProcessRole,
+  type PreviewWsConnectionStatus,
   touchProcessActivity,
   type TerminalProcessHealthStatus,
   type TerminalProcessState,
 } from "./eren-terminal";
+import {
+  detectPreviewProjectRuntime,
+  type PreviewProjectRuntimeDetection,
+} from "./preview-runtime-detector";
 
 export const EREN_PREVIEW_CSP =
   "sandbox allow-scripts allow-forms allow-modals allow-popups";
 export const EREN_PREVIEW_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 export const EREN_PREVIEW_WATCH_DEBOUNCE_MS = 300;
-export const EREN_PREVIEW_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const EREN_PREVIEW_MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const ALLOWED_DEV_PROXY_METHODS = new Set([
   "GET",
   "HEAD",
@@ -45,6 +58,7 @@ const RESERVED_PREVIEW_PATH_SEGMENTS = new Set([
   "file",
   "events",
   "dev-server",
+  "diagnostics",
 ]);
 
 const BLOCKED_HOST_COOKIE_NAMES = new Set([
@@ -131,6 +145,8 @@ export function sanitizePreviewSetCookie(
 
 const BLOCKED_PREVIEW_SEGMENTS =
   /(^|\/)(\.git|node_modules|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
+const BLOCKED_DEV_PROXY_SEGMENTS =
+  /(^|\/)(\.git|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
 const PROTECTED_AUTH_FILE =
   /(^|\/)(authStore|AuthContext|auth-[^/]+)\.(ts|tsx|js|jsx|mjs|cjs)$/i;
 
@@ -294,6 +310,22 @@ export function applyPreviewSecurityHeaders(
   target.setHeader("X-Content-Type-Options", "nosniff");
   target.setHeader("Cache-Control", "no-store");
   target.setHeader("Referrer-Policy", "no-referrer");
+  // Sandboxed preview iframes omit allow-same-origin, so Chromium/Firefox/Safari
+  // run the document with an opaque `Origin: null` and enforce CORS on ESM scripts,
+  // fetch(), XHR, and EventSource requests back to `/api/eren/preview/<token>/*`.
+  target.setHeader("Access-Control-Allow-Origin", "*");
+  target.setHeader(
+    "Access-Control-Allow-Methods",
+    "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+  );
+  target.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization, X-Requested-With, Accept, Range, X-Eren-Process",
+  );
+  target.setHeader(
+    "Access-Control-Expose-Headers",
+    "Content-Range, Accept-Ranges, Content-Length, Content-Type",
+  );
 }
 
 function decodeMultiPass(raw: string): string {
@@ -310,7 +342,10 @@ function decodeMultiPass(raw: string): string {
   return current;
 }
 
-export function safePreviewRelativePath(rawPath: string): string {
+export function safePreviewRelativePath(
+  rawPath: string,
+  options?: { forDevServerProxy?: boolean },
+): string {
   if (typeof rawPath !== "string" || rawPath.includes("\0")) {
     throw new Error("Unsafe preview path rejected.");
   }
@@ -340,13 +375,16 @@ export function safePreviewRelativePath(rawPath: string): string {
   ) {
     return "";
   }
+  const blockedPattern = options?.forDevServerProxy
+    ? BLOCKED_DEV_PROXY_SEGMENTS
+    : BLOCKED_PREVIEW_SEGMENTS;
   if (
     normalized === ".." ||
     normalized.startsWith("../") ||
     path.posix.isAbsolute(normalized) ||
     /^[a-zA-Z]:/.test(slashed) ||
-    BLOCKED_PREVIEW_SEGMENTS.test(normalized) ||
-    PROTECTED_AUTH_FILE.test(normalized)
+    blockedPattern.test(normalized) ||
+    (!options?.forDevServerProxy && PROTECTED_AUTH_FILE.test(normalized))
   ) {
     throw new Error("Unsafe or blocked preview path rejected.");
   }
@@ -369,6 +407,58 @@ export const EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT = `<script data-eren-preview-bri
       }
     } catch (_) {}
   }
+  function installSafeStorage(name) {
+    try {
+      var s = window[name];
+      var k = "__eren_probe__";
+      s.setItem(k, "1");
+      s.removeItem(k);
+    } catch (_) {
+      var store = Object.create(null);
+      var shim = {
+        getItem: function(key) { return Object.prototype.hasOwnProperty.call(store, String(key)) ? store[String(key)] : null; },
+        setItem: function(key, val) { store[String(key)] = String(val); },
+        removeItem: function(key) { delete store[String(key)]; },
+        clear: function() { store = Object.create(null); },
+        key: function(i) { var keys = Object.keys(store); return i >= 0 && i < keys.length ? keys[i] : null; },
+        get length() { return Object.keys(store).length; }
+      };
+      try {
+        Object.defineProperty(window, name, { value: shim, configurable: true });
+      } catch (_) {}
+    }
+  }
+  installSafeStorage("localStorage");
+  installSafeStorage("sessionStorage");
+  (function installSafeCookie() {
+    try {
+      void document.cookie;
+    } catch (_) {
+      var jar = Object.create(null);
+      try {
+        Object.defineProperty(document, "cookie", {
+          configurable: true,
+          get: function() {
+            return Object.keys(jar).map(function(k) { return k + "=" + jar[k]; }).join("; ");
+          },
+          set: function(val) {
+            var first = String(val).split(";")[0] || "";
+            var eq = first.indexOf("=");
+            if (eq > 0) {
+              var key = first.slice(0, eq).trim();
+              var v = first.slice(eq + 1).trim();
+              if (/max-age\s*=\s*0/i.test(String(val))) {
+                delete jar[key];
+              } else if (key) {
+                jar[key] = v;
+              }
+            }
+          }
+        });
+      } catch (_) {}
+    }
+  })();
+
   function formatArg(val) {
     if (val === null) return "null";
     if (val === undefined) return "undefined";
@@ -383,11 +473,19 @@ export const EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT = `<script data-eren-preview-bri
     var orig = console[level];
     console[level] = function() {
       var args = Array.prototype.slice.call(arguments);
+      var msg = args.map(formatArg).join(" ");
       send({
         type: "console",
         level: level === "debug" ? "log" : level,
-        message: args.map(formatArg).join(" ")
+        message: msg
       });
+      if (/\\[vite\\]\\s+connected\\./i.test(msg)) {
+        send({ type: "hmr_status", level: "info", status: "connected", message: msg });
+      } else if (/\\[vite\\]\\s+hot updated/i.test(msg) || /\\[HMR\\]/i.test(msg)) {
+        send({ type: "hmr_status", level: "info", status: "connected", message: msg });
+      } else if (/\\[vite\\]\\s+server connection lost/i.test(msg)) {
+        send({ type: "hmr_status", level: "warn", status: "disconnected", message: msg });
+      }
       if (typeof orig === "function") {
         return orig.apply(console, arguments);
       }
@@ -428,8 +526,25 @@ export const EREN_PREVIEW_CONSOLE_BRIDGE_SCRIPT = `<script data-eren-preview-bri
       url: location.href
     });
   });
+  function emitNav() {
+    send({ type: "navigation", level: "info", url: location.pathname + location.search + location.hash });
+  }
+  window.addEventListener("popstate", emitNav);
+  window.addEventListener("hashchange", emitNav);
+  try {
+    ["pushState", "replaceState"].forEach(function(fn) {
+      var origHist = history[fn];
+      if (typeof origHist === "function") {
+        history[fn] = function() {
+          var r = origHist.apply(this, arguments);
+          emitNav();
+          return r;
+        };
+      }
+    });
+  } catch (_) {}
   function notifyReady() {
-    send({ type: "ready", level: "info", message: "Preview ready", url: location.pathname });
+    send({ type: "ready", level: "info", message: "Preview ready", url: location.pathname + location.search });
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", notifyReady);
@@ -461,12 +576,85 @@ export function injectPreviewConsoleBridge(
       mode: "preview"
     });
   }
+  var initialAppPath = "/";
+  try {
+    var curPath = String(location.pathname || "/");
+    if (curPath === basePath || curPath.indexOf(basePath + "/") === 0) {
+      initialAppPath = curPath.slice(basePath.length) || "/";
+      if (initialAppPath === "/index.html") initialAppPath = "/";
+      var normalizedHref = initialAppPath + (location.search || "") + (location.hash || "");
+      if (window.history && typeof window.history.replaceState === "function") {
+        window.history.replaceState(window.history.state, "", normalizedHref);
+      }
+    } else if (curPath) {
+      initialAppPath = curPath === "/index.html" ? "/" : curPath;
+    }
+  } catch (_) {}
+  function getHttpOrigin() {
+    try {
+      if (location.origin && location.origin !== "null") return location.origin;
+      var parsed = new URL(location.href);
+      return parsed.protocol + "//" + parsed.host;
+    } catch (_) {
+      return "";
+    }
+  }
+  function getHttpHost() {
+    try {
+      return location.host || new URL(location.href).host;
+    } catch (_) {
+      return "";
+    }
+  }
+  function sendNetError(message, url) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({
+          source: "eren-preview-bridge",
+          type: "network_error",
+          level: "error",
+          message: message,
+          url: url,
+          timestamp: Date.now()
+        }, "*");
+      }
+    } catch (_) {}
+  }
+  function getCurrentAppPath() {
+    try {
+      var p = String(location.pathname || "/");
+      if (p === basePath || p.indexOf(basePath + "/") === 0) {
+        return p.slice(basePath.length) || "/";
+      }
+      return p || initialAppPath || "/";
+    } catch (_) {
+      return initialAppPath || "/";
+    }
+  }
   function resolvePreviewUrl(raw) {
     if (typeof raw !== "string") return raw;
     var trimmed = raw.trim();
     if (!trimmed) return raw;
-    if (/^(?:https?:\\/\\/|\\/\\/|data:|blob:|mailto:|tel:|javascript:|#)/i.test(trimmed)) return raw;
+    if (/^(?:\\/\\/|data:|blob:|mailto:|tel:|javascript:|about:|ws:|wss:|#)/i.test(trimmed)) return raw;
     var activeTokenMatch = /^\\/api\\/eren\\/preview\\/([^/?#]+)/.exec(basePath);
+    if (/^https?:\\/\\//i.test(trimmed)) {
+      try {
+        var absParsed = new URL(trimmed);
+        var hostOrigin = getHttpOrigin();
+        if (!hostOrigin || absParsed.origin !== hostOrigin) return raw;
+        var absTokenMatch = /^\\/api\\/eren\\/preview\\/([^/?#]+)/.exec(absParsed.pathname);
+        if (absTokenMatch) {
+          if (activeTokenMatch && absTokenMatch[1] !== activeTokenMatch[1]) {
+            throw new Error("PREVIEW_URL_SCOPE_VIOLATION: Cross-token preview access rejected.");
+          }
+          return raw;
+        }
+        return hostOrigin + basePath + absParsed.pathname + absParsed.search + absParsed.hash;
+      } catch (absErr) {
+        if (absErr && absErr.message && absErr.message.indexOf("PREVIEW_URL_SCOPE_VIOLATION") !== -1) throw absErr;
+        return raw;
+      }
+    }
     var targetTokenMatch = /^\\/api\\/eren\\/preview\\/([^/?#]+)/.exec(trimmed);
     if (targetTokenMatch) {
       if (activeTokenMatch && targetTokenMatch[1] !== activeTokenMatch[1]) {
@@ -474,31 +662,275 @@ export function injectPreviewConsoleBridge(
       }
       return raw;
     }
-    var appRel = trimmed.indexOf("./") === 0 ? "/" + trimmed.slice(2) : (trimmed.charAt(0) === "/" ? trimmed : "/" + trimmed);
-    if (appRel.indexOf("/api/") === 0 || appRel === "/api") {
-      return basePath + appRel;
+    if (trimmed.charAt(0) === "/") {
+      return basePath + trimmed;
     }
+    if (trimmed.charAt(0) === "?") {
+      return basePath + getCurrentAppPath() + trimmed;
+    }
+    try {
+      var relResolved = new URL(trimmed, "http://eren.preview" + getCurrentAppPath());
+      return basePath + relResolved.pathname + relResolved.search + relResolved.hash;
+    } catch (_) {
+      return basePath + "/" + trimmed.replace(/^\\.\\//, "");
+    }
+  }
+  window.__EREN_RELOAD__ = function() {
+    try {
+      var curApp = getCurrentAppPath() + String(location.search || "") + String(location.hash || "");
+      var target = resolvePreviewUrl(curApp);
+      if (target && target !== String(location.pathname || "/") + String(location.search || "") + String(location.hash || "")) {
+        location.replace(target);
+        return;
+      }
+    } catch (_) {}
+    location.reload();
+  };
+  function resolvePreviewWsUrl(raw) {
+    if (typeof raw !== "string") return raw;
+    var trimmed = raw.trim();
+    if (!trimmed) return raw;
+    var httpOrigin = getHttpOrigin();
+    var wsProto = /^https:/i.test(httpOrigin) ? "wss:" : "ws:";
+    var host = getHttpHost();
+    if (trimmed.indexOf("/") === 0 && trimmed.indexOf("//") !== 0) {
+      var cleanPath = trimmed.indexOf(basePath) === 0 ? trimmed : (basePath + trimmed);
+      return host ? (wsProto + "//" + host + cleanPath) : cleanPath;
+    }
+    try {
+      var parsed = new URL(trimmed, httpOrigin || "http://127.0.0.1");
+      var isLoopback =
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]";
+      if (host && (parsed.host === host || isLoopback) && parsed.pathname.indexOf("/api/eren/preview/") !== 0) {
+        parsed.protocol = wsProto;
+        parsed.host = host;
+        parsed.pathname = basePath + (parsed.pathname.charAt(0) === "/" ? parsed.pathname : "/" + parsed.pathname);
+        return parsed.toString();
+      }
+    } catch (_) {}
     return raw;
   }
   window.__EREN_RESOLVE_API_URL__ = resolvePreviewUrl;
+  function rewriteDomUrlAttr(el, attr) {
+    if (!el || !el.getAttribute) return;
+    var cur = el.getAttribute(attr);
+    if (!cur) return;
+    try {
+      var next = resolvePreviewUrl(cur);
+      if (typeof next === "string" && next !== cur) {
+        el.setAttribute(attr, next);
+      }
+    } catch (_) {}
+  }
+  function rewriteElementAssets(node) {
+    if (!node || node.nodeType !== 1) return;
+    var tag = node.tagName;
+    if (tag === "IMG" || tag === "SOURCE" || tag === "VIDEO" || tag === "AUDIO" || tag === "TRACK" || tag === "SCRIPT") {
+      rewriteDomUrlAttr(node, "src");
+      if (tag === "VIDEO") rewriteDomUrlAttr(node, "poster");
+      if ((tag === "IMG" || tag === "SOURCE") && node.getAttribute("srcset")) {
+        var rawSet = node.getAttribute("srcset");
+        var nextSet = rawSet.split(",").map(function(part) {
+          var m = /^(\\s*)(\\S+)([\\s\\S]*)$/.exec(part);
+          if (!m) return part;
+          try {
+            return m[1] + resolvePreviewUrl(m[2]) + m[3];
+          } catch (_) {
+            return part;
+          }
+        }).join(",");
+        if (nextSet !== rawSet) node.setAttribute("srcset", nextSet);
+      }
+    } else if (tag === "LINK") {
+      rewriteDomUrlAttr(node, "href");
+    }
+  }
+  if (typeof MutationObserver === "function" && !window.__erenDomUrlObserver) {
+    try {
+      var obs = new MutationObserver(function(mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+          var m = mutations[i];
+          if (m.type === "attributes" && m.target) {
+            rewriteElementAssets(m.target);
+          } else if (m.addedNodes && m.addedNodes.length) {
+            for (var j = 0; j < m.addedNodes.length; j++) {
+              var added = m.addedNodes[j];
+              if (added && added.nodeType === 1) {
+                rewriteElementAssets(added);
+                if (added.querySelectorAll) {
+                  var kids = added.querySelectorAll("img,source,video,audio,track,script,link");
+                  for (var k = 0; k < kids.length; k++) rewriteElementAssets(kids[k]);
+                }
+              }
+            }
+          }
+        }
+      });
+      obs.observe(document.documentElement || document, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["src", "poster", "srcset", "href"]
+      });
+      window.__erenDomUrlObserver = obs;
+    } catch (_) {}
+  }
+  if (!window.__erenNavListenersAttached) {
+    window.__erenNavListenersAttached = true;
+    document.addEventListener("click", function(event) {
+      if (!event || event.defaultPrevented) return;
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var target = event.target;
+      while (target && target !== document && target.tagName !== "A") {
+        target = target.parentElement;
+      }
+      if (!target || target.tagName !== "A") return;
+      if (target.hasAttribute("download")) return;
+      var targetAttr = (target.getAttribute("target") || "").trim();
+      if (targetAttr && targetAttr !== "_self") return;
+      var hrefAttr = target.getAttribute("href");
+      if (!hrefAttr || hrefAttr.charAt(0) === "#") return;
+      try {
+        var resolvedHref = resolvePreviewUrl(hrefAttr);
+        if (resolvedHref && resolvedHref !== hrefAttr) {
+          event.preventDefault();
+          location.href = resolvedHref;
+        }
+      } catch (_) {}
+    }, false);
+    document.addEventListener("submit", function(event) {
+      if (!event || event.defaultPrevented) return;
+      var form = event.target;
+      if (!form || form.tagName !== "FORM") return;
+      var rawAction = form.getAttribute("action");
+      var toResolve = rawAction || (getCurrentAppPath() + (location.search || ""));
+      try {
+        var resolvedAction = resolvePreviewUrl(toResolve);
+        if (resolvedAction && resolvedAction !== rawAction) {
+          form.setAttribute("action", resolvedAction);
+        }
+      } catch (_) {}
+    }, false);
+  }
   if (typeof window.fetch === "function" && !window.__erenFetchWrapped) {
     window.__erenFetchWrapped = true;
     var origFetch = window.fetch.bind(window);
     window.fetch = function(input, init) {
+      var reqUrl = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      var headersObj = init && init.headers;
+      var acceptHdr = "";
+      try {
+        if (headersObj && typeof headersObj.get === "function") {
+          acceptHdr = String(headersObj.get("Accept") || headersObj.get("accept") || "");
+        } else if (headersObj && typeof headersObj === "object") {
+          acceptHdr = String(headersObj.Accept || headersObj.accept || "");
+        }
+      } catch (_) {}
       if (typeof input === "string") {
-        input = resolvePreviewUrl(input);
+        if (acceptHdr.indexOf("text/x-vite-ping") !== -1 && input.indexOf("/api/eren/preview/") === -1) {
+          var hostOrigin = getHttpOrigin();
+          input = (hostOrigin ? hostOrigin : "") + basePath + "/";
+        } else {
+          input = resolvePreviewUrl(input);
+        }
+        reqUrl = input;
       } else if (input && typeof input === "object" && typeof input.url === "string" && typeof Request === "function" && input instanceof Request) {
         try {
-          var nextUrl = resolvePreviewUrl(input.url);
+          if (!acceptHdr && input.headers && typeof input.headers.get === "function") {
+            acceptHdr = String(input.headers.get("Accept") || input.headers.get("accept") || "");
+          }
+          var nextUrl = acceptHdr.indexOf("text/x-vite-ping") !== -1 && input.url.indexOf("/api/eren/preview/") === -1
+            ? ((getHttpOrigin() || "") + basePath + "/")
+            : resolvePreviewUrl(input.url);
           if (nextUrl !== input.url) {
             input = new Request(nextUrl, input);
+            reqUrl = nextUrl;
           }
         } catch (err) {
           return Promise.reject(err);
         }
       }
-      return origFetch(input, init);
+      return origFetch(input, init).then(function(response) {
+        if (response && response.status >= 400 && String(reqUrl).indexOf("favicon.ico") === -1) {
+          sendNetError("HTTP " + response.status + " " + (response.statusText || "") + " (" + reqUrl + ")", String(reqUrl));
+        }
+        return response;
+      }, function(err) {
+        sendNetError("Fetch failed: " + (err && err.message ? err.message : String(err)) + " (" + reqUrl + ")", String(reqUrl));
+        throw err;
+      });
     };
+  }
+  if (typeof window.XMLHttpRequest === "function" && !window.__erenXhrWrapped) {
+    window.__erenXhrWrapped = true;
+    var origOpen = window.XMLHttpRequest.prototype.open;
+    var origSend = window.XMLHttpRequest.prototype.send;
+    window.XMLHttpRequest.prototype.open = function(method, url) {
+      var resolved = typeof url === "string" ? resolvePreviewUrl(url) : url;
+      this.__erenUrl = resolved;
+      var args = Array.prototype.slice.call(arguments);
+      args[1] = resolved;
+      return origOpen.apply(this, args);
+    };
+    window.XMLHttpRequest.prototype.send = function() {
+      var xhr = this;
+      xhr.addEventListener("loadend", function() {
+        if (xhr.status >= 400) {
+          sendNetError("XHR HTTP " + xhr.status + " (" + (xhr.__erenUrl || "") + ")", String(xhr.__erenUrl || ""));
+        }
+      });
+      xhr.addEventListener("error", function() {
+        sendNetError("XHR network error (" + (xhr.__erenUrl || "") + ")", String(xhr.__erenUrl || ""));
+      });
+      return origSend.apply(this, arguments);
+    };
+  }
+  if (typeof window.EventSource === "function" && !window.__erenEsWrapped) {
+    window.__erenEsWrapped = true;
+    var OrigES = window.EventSource;
+    window.EventSource = function(url, eventSourceInitDict) {
+      var next = typeof url === "string" ? resolvePreviewUrl(url) : url;
+      var es = new OrigES(next, eventSourceInitDict);
+      es.addEventListener("error", function() {
+        sendNetError("EventSource error (" + next + ")", String(next));
+      });
+      return es;
+    };
+    window.EventSource.prototype = OrigES.prototype;
+  }
+  if (typeof window.WebSocket === "function" && !window.__erenWsWrapped) {
+    window.__erenWsWrapped = true;
+    var OrigWS = window.WebSocket;
+    window.WebSocket = function(url, protocols) {
+      var rewritten = typeof url === "string" ? resolvePreviewWsUrl(url) : url;
+      var ws = protocols !== undefined ? new OrigWS(rewritten, protocols) : new OrigWS(rewritten);
+      if (String(rewritten).indexOf("vite") !== -1 || String(rewritten).indexOf("hmr") !== -1 || String(rewritten).indexOf("webpack") !== -1) {
+        ws.addEventListener("open", function() {
+          try {
+            window.parent.postMessage({ source: "eren-preview-bridge", type: "hmr_status", level: "info", status: "connected", message: "HMR WebSocket connected", timestamp: Date.now() }, "*");
+          } catch (_) {}
+        });
+        ws.addEventListener("close", function() {
+          try {
+            window.parent.postMessage({ source: "eren-preview-bridge", type: "hmr_status", level: "warn", status: "disconnected", message: "HMR WebSocket closed", timestamp: Date.now() }, "*");
+          } catch (_) {}
+        });
+        ws.addEventListener("error", function() {
+          try {
+            window.parent.postMessage({ source: "eren-preview-bridge", type: "hmr_status", level: "error", status: "error", message: "HMR WebSocket error", timestamp: Date.now() }, "*");
+          } catch (_) {}
+        });
+      }
+      return ws;
+    };
+    window.WebSocket.prototype = OrigWS.prototype;
+    window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+    window.WebSocket.OPEN = OrigWS.OPEN;
+    window.WebSocket.CLOSING = OrigWS.CLOSING;
+    window.WebSocket.CLOSED = OrigWS.CLOSED;
   }
 })();
 </script>`
@@ -743,14 +1175,42 @@ function serializeParsedBodyFallback(req: IncomingMessage | Request): Buffer | n
   return Buffer.from(JSON.stringify(expressReq.body), "utf8");
 }
 
-function rewriteRootRelativePreviewUrlsInHtml(
+function isBrowserHtmlPreviewNavigation(req: IncomingMessage | Request): boolean {
+  const accept = String(req.headers.accept ?? "").toLowerCase();
+  if (accept.includes("application/json")) return false;
+  const dest = String(req.headers["sec-fetch-dest"] ?? "").toLowerCase();
+  return accept.includes("text/html") || dest === "iframe" || dest === "document";
+}
+
+export function rewriteRootRelativePreviewUrlsInHtml(
   html: string,
   baseTokenPrefix: string,
+  requestAppPath = "/",
 ): string {
   const normalizedPrefix = baseTokenPrefix.replace(/\/+$/, "");
   if (!normalizedPrefix || normalizedPrefix === "/") return html;
   const escapedPrefix = normalizedPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const alreadyPrefixedRe = new RegExp(`^${escapedPrefix}(?:/|$)`);
+  const cleanAppPath = requestAppPath.startsWith("/") ? requestAppPath : `/${requestAppPath}`;
+  const resolveRelativeHtmlAsset = (rawRel: string): string | null => {
+    const trimmed = rawRel.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("#") ||
+      trimmed.startsWith("?") ||
+      /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+    ) {
+      return null;
+    }
+    try {
+      const u = new URL(trimmed, `http://eren.preview${cleanAppPath}`);
+      if (alreadyPrefixedRe.test(u.pathname)) return null;
+      return `${normalizedPrefix}${u.pathname}${u.search}${u.hash}`;
+    } catch {
+      return null;
+    }
+  };
 
   // Rewrite root-relative src/href/action/poster="/..." (skip protocol-relative "//..." and already prefixed).
   let out = html.replace(
@@ -759,6 +1219,44 @@ function rewriteRootRelativePreviewUrlsInHtml(
       const candidate = `/${rest.slice(0, -1)}`;
       if (alreadyPrefixedRe.test(candidate)) return full;
       return `${attrHead}${normalizedPrefix}/${rest}`;
+    },
+  );
+
+  // Rewrite relative src/poster on media/script tags and href on <link> tags so assets work after history.replaceState.
+  out = out.replace(
+    /(<(?:script|img|source|video|audio|track)\b[^>]*\b(?:src|poster)\s*=\s*)(["'])([^"']+)\2/gi,
+    (full, prefix: string, quote: string, val: string) => {
+      const rewritten = resolveRelativeHtmlAsset(val);
+      return rewritten ? `${prefix}${quote}${rewritten}${quote}` : full;
+    },
+  );
+  out = out.replace(
+    /(<link\b[^>]*\bhref\s*=\s*)(["'])([^"']+)\2/gi,
+    (full, prefix: string, quote: string, val: string) => {
+      const rewritten = resolveRelativeHtmlAsset(val);
+      return rewritten ? `${prefix}${quote}${rewritten}${quote}` : full;
+    },
+  );
+
+  // Rewrite root-relative entries inside srcset="..."
+  out = out.replace(
+    /(\bsrcset\s*=\s*["'])([^"']+)(["'])/gi,
+    (_full, head: string, list: string, quote: string) => {
+      const rewrittenList = list
+        .split(",")
+        .map((part) => {
+          const m = /^(\s*)(\S+)([\s\S]*)$/.exec(part);
+          if (!m) return part;
+          const urlPart = m[2]!;
+          if (urlPart.startsWith("/")) {
+            if (urlPart.startsWith("//") || alreadyPrefixedRe.test(urlPart)) return part;
+            return `${m[1]}${normalizedPrefix}${urlPart}${m[3]}`;
+          }
+          const rewritten = resolveRelativeHtmlAsset(urlPart);
+          return rewritten ? `${m[1]}${rewritten}${m[3]}` : part;
+        })
+        .join(",");
+      return `${head}${rewrittenList}${quote}`;
     },
   );
 
@@ -775,7 +1273,7 @@ function rewriteRootRelativePreviewUrlsInHtml(
   return out;
 }
 
-function rewriteRootRelativePreviewUrlsInJs(
+export function rewriteRootRelativePreviewUrlsInJs(
   js: string,
   baseTokenPrefix: string,
 ): string {
@@ -794,15 +1292,42 @@ function rewriteRootRelativePreviewUrlsInJs(
     },
   );
 
-  // Rewrite Vite client internal ping / base path constants if present
+  // Rewrite `new URL("/...", import.meta.url)`
   out = out.replace(
-    /(["'])\/__vite_ping\1/g,
-    `$1${normalizedPrefix}/__vite_ping$1`,
+    /(\bnew\s+URL\(\s*["'])\/(?!\/)([^"'\n]*["']\s*,\s*import\.meta\.url)/g,
+    (full, head: string, rest: string) => {
+      const urlCandidate = `/${rest.split(/["']/)[0] ?? ""}`;
+      if (alreadyPrefixedRe.test(urlCandidate)) return full;
+      return `${head}${normalizedPrefix}/${rest}`;
+    },
+  );
+
+  // Rewrite Vite / Next framework root-relative internal endpoints when referenced as string literals
+  out = out.replace(
+    /(["'])\/(?:__vite_ping|@vite\/client|@vite\/env|@react-refresh|@fs\/|@id\/|node_modules\/|_next\/)([^"'\n]*)\1/g,
+    (full, quote: string) => {
+      if (full.includes(normalizedPrefix)) return full;
+      const matched = full.slice(1, -1);
+      if (alreadyPrefixedRe.test(matched)) return full;
+      return `${quote}${normalizedPrefix}${matched}${quote}`;
+    },
+  );
+
+  // Rewrite Vite HMR client `const base = "/" || "/"` so dynamic HMR module & CSS updates route via proxy prefix
+  out = out.replace(
+    /(\b(?:const|let|var)\s+base(?:\$\d+)?\s*=\s*["'])\/(["']\s*\|\|\s*["'])\/(["'])/g,
+    `$1${normalizedPrefix}/$2${normalizedPrefix}/$3`,
+  );
+
+  // Route JS/Vite `location.reload()` through __EREN_RELOAD__ so normalized SPA routes don't reload `/`
+  out = out.replace(
+    /(^|[^\w$.])(?:window\.)?location\.reload\(\s*\)/g,
+    "$1(window.__EREN_RELOAD__?window.__EREN_RELOAD__():location.reload())",
   );
   return out;
 }
 
-function rewriteRootRelativePreviewUrlsInCss(
+export function rewriteRootRelativePreviewUrlsInCss(
   css: string,
   baseTokenPrefix: string,
 ): string {
@@ -811,7 +1336,7 @@ function rewriteRootRelativePreviewUrlsInCss(
   const escapedPrefix = normalizedPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const alreadyPrefixedRe = new RegExp(`^${escapedPrefix}(?:/|$)`);
 
-  return css.replace(
+  let out = css.replace(
     /(\burl\(\s*["']?)\/(?!\/)([^"')]+["']?\s*\))/gi,
     (full, head: string, rest: string) => {
       const candidate = `/${rest}`;
@@ -819,6 +1344,17 @@ function rewriteRootRelativePreviewUrlsInCss(
       return `${head}${normalizedPrefix}/${rest}`;
     },
   );
+
+  out = out.replace(
+    /(@import\s+["'])\/(?!\/)([^"']+["'])/gi,
+    (full, head: string, rest: string) => {
+      const candidate = `/${rest.slice(0, -1)}`;
+      if (alreadyPrefixedRe.test(candidate)) return full;
+      return `${head}${normalizedPrefix}/${rest}`;
+    },
+  );
+
+  return out;
 }
 
 async function proxyToLocalDevServer(input: {
@@ -944,7 +1480,11 @@ async function proxyToLocalDevServer(input: {
               lower === "cache-control" ||
               lower === "content-length" ||
               lower === "transfer-encoding" ||
-              lower === "connection"
+              lower === "connection" ||
+              lower === "access-control-allow-origin" ||
+              lower === "access-control-allow-credentials" ||
+              lower === "access-control-allow-methods" ||
+              lower === "access-control-allow-headers"
             ) {
               continue;
             }
@@ -970,7 +1510,7 @@ async function proxyToLocalDevServer(input: {
             let total = 0;
             upstreamRes.on("data", (chunk: Buffer) => {
               total += chunk.length;
-              if (total <= 5 * 1024 * 1024) {
+              if (total <= 15 * 1024 * 1024) {
                 chunks.push(chunk);
               }
             });
@@ -979,7 +1519,7 @@ async function proxyToLocalDevServer(input: {
               let transformed = rawText;
               if (isHtml) {
                 transformed = injectPreviewConsoleBridge(
-                  rewriteRootRelativePreviewUrlsInHtml(rawText, baseTokenPrefix),
+                  rewriteRootRelativePreviewUrlsInHtml(rawText, baseTokenPrefix, targetUrl.pathname),
                   baseTokenPrefix,
                 );
               } else if (isJs) {
@@ -998,17 +1538,33 @@ async function proxyToLocalDevServer(input: {
                       : "text/css; charset=utf-8"),
               );
               res.setHeader("Content-Length", String(buf.byteLength));
-              res.statusCode = statusCode;
+              const upstreamErrorStatus =
+                isHtml &&
+                (statusCode === 502 || statusCode === 503 || statusCode === 504) &&
+                isBrowserHtmlPreviewNavigation(req);
+              res.statusCode = upstreamErrorStatus ? 200 : statusCode;
+              if (upstreamErrorStatus) {
+                res.setHeader("X-Eren-Preview-Status", String(statusCode));
+              }
               res.end(buf);
               resolve("done");
             });
             upstreamRes.on("error", () => {
               if (!res.headersSent) {
-                res.statusCode = 502;
+                const isHtmlNav = isBrowserHtmlPreviewNavigation(req);
+                res.statusCode = isHtmlNav ? 200 : 502;
+                if (isHtmlNav) {
+                  res.setHeader("X-Eren-Preview-Status", "502");
+                }
                 applyPreviewSecurityHeaders(res);
                 res.setHeader("Content-Type", "text/html; charset=utf-8");
               }
-              res.end("Bad Gateway from local preview dev server.");
+              res.end(
+                injectPreviewConsoleBridge(
+                  `<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;padding:24px;"><h2>Bad Gateway from local preview dev server (502)</h2><p>The local dev server closed the response stream before finishing.</p></body></html>`,
+                  baseTokenPrefix,
+                ),
+              );
               resolve("done");
             });
             return;
@@ -1043,11 +1599,15 @@ async function proxyToLocalDevServer(input: {
           return;
         }
         if (!res.headersSent) {
-          res.statusCode = 502;
-          applyPreviewSecurityHeaders(res);
           const prefersJson =
             String(req.headers.accept ?? "").includes("application/json") ||
             targetUrl.pathname.startsWith("/api/");
+          const isHtmlNav = !prefersJson && isBrowserHtmlPreviewNavigation(req);
+          res.statusCode = isHtmlNav ? 200 : 502;
+          if (isHtmlNav) {
+            res.setHeader("X-Eren-Preview-Status", "502");
+          }
+          applyPreviewSecurityHeaders(res);
           if (prefersJson) {
             res.setHeader("Content-Type", "application/json; charset=utf-8");
             res.end(
@@ -1094,6 +1654,59 @@ async function proxyToLocalDevServer(input: {
   }
 }
 
+function isAllowedPreviewWsOrigin(
+  rawOrigin: string | string[] | undefined,
+  reqHost: string | undefined,
+  forwardedHost?: string | string[] | undefined,
+): boolean {
+  const originStr = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
+  if (!originStr) return true; // non-browser / direct WS clients without Origin header
+  const trimmed = originStr.trim();
+  if (!trimmed || trimmed === "null") {
+    // Sandboxed iframe without allow-same-origin produces literal Origin: null,
+    // and requests are already authenticated via HMAC-signed preview token.
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      hostname === "127.0.0.1" ||
+      hostname === "localhost" ||
+      hostname === "::1" ||
+      hostname === "[::1]"
+    ) {
+      return true;
+    }
+    const parsedHost = parsed.host.toLowerCase();
+    if (reqHost && parsedHost === reqHost.trim().toLowerCase()) {
+      return true;
+    }
+    const fwdRaw = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
+    if (fwdRaw) {
+      for (const candidate of fwdRaw.split(",")) {
+        if (candidate.trim().toLowerCase() === parsedHost) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isBackendRoutedPath(pathnamePart: string): boolean {
+  const normalized = pathnamePart.startsWith("/") ? pathnamePart : `/${pathnamePart}`;
+  return (
+    normalized === "/api" ||
+    normalized.startsWith("/api/") ||
+    normalized === "/ws" ||
+    normalized.startsWith("/ws/") ||
+    normalized.startsWith("/socket.io")
+  );
+}
+
 /**
  * Transparent WebSocket (HMR & full-stack WS) upgrade proxy for `/api/eren/preview/<token>/*`.
  * Returns true if the URL matched the preview token route and was handled (upgraded or rejected).
@@ -1128,6 +1741,12 @@ export function handleErenPreviewWebSocketUpgrade(
     return true;
   }
 
+  if (!isAllowedPreviewWsOrigin(req.headers.origin, req.headers.host, req.headers["x-forwarded-host"])) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
+
   const rawRest = match[2] || "/";
   const normalizedRest = rawRest.startsWith("?") ? `/${rawRest}` : rawRest || "/";
   const qIdx = normalizedRest.indexOf("?");
@@ -1135,7 +1754,7 @@ export function handleErenPreviewWebSocketUpgrade(
   const queryPart = qIdx >= 0 ? normalizedRest.slice(qIdx) : "";
 
   try {
-    safePreviewRelativePath(pathnamePart || "/");
+    safePreviewRelativePath(pathnamePart || "/", { forDevServerProxy: true });
   } catch {
     socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     socket.destroy();
@@ -1143,11 +1762,17 @@ export function handleErenPreviewWebSocketUpgrade(
   }
 
   const { processName, cleanedQuery } = extractRequestedProcessName(req, queryPart);
-  const runningProc = getRunningProcessForProject(
+  let runningProc = getRunningProcessForProject(
     verified.projectId,
     verified.ownerId,
     processName,
   );
+  if (!processName && runningProc && runningProc.role !== "backend" && isBackendRoutedPath(pathnamePart)) {
+    const backendProc = getBackendProcessForProject(verified.projectId, verified.ownerId);
+    if (backendProc && backendProc.running && backendProc.port > 0) {
+      runningProc = backendProc;
+    }
+  }
   if (
     !runningProc ||
     !runningProc.running ||
@@ -1210,14 +1835,20 @@ export function handleErenPreviewWebSocketUpgrade(
   };
 
   let closed = false;
+  let recordedOpen = false;
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    if (recordedOpen) {
+      recordPreviewWsEvent(verified.projectId, verified.ownerId, runningProc.name, "close");
+    }
     if (!upstreamSocket.destroyed) upstreamSocket.destroy();
     if (!socket.destroyed) socket.destroy();
   };
 
   upstreamSocket.once("connect", () => {
+    recordedOpen = true;
+    recordPreviewWsEvent(verified.projectId, verified.ownerId, runningProc.name, "open");
     upstreamSocket.write(`${headerLines.join("\r\n")}\r\n\r\n`);
     if (head && head.length > 0) {
       upstreamSocket.write(head);
@@ -1229,7 +1860,14 @@ export function handleErenPreviewWebSocketUpgrade(
   socket.on("data", maybeTouch);
   upstreamSocket.on("data", maybeTouch);
 
-  upstreamSocket.on("error", () => {
+  upstreamSocket.on("error", (err: Error) => {
+    recordPreviewWsEvent(
+      verified.projectId,
+      verified.ownerId,
+      runningProc.name,
+      "error",
+      err?.message || "WebSocket upstream error",
+    );
     if (!closed && !socket.destroyed && !socket.writableEnded) {
       try {
         socket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
@@ -1273,7 +1911,11 @@ export async function serveErenPreviewRequest(input: {
 
   const verified = verifyErenPreviewToken(token);
   if (!verified.valid) {
-    res.statusCode = 403;
+    const isHtmlNav = isBrowserHtmlPreviewNavigation(req);
+    res.statusCode = isHtmlNav ? 200 : 403;
+    if (isHtmlNav) {
+      res.setHeader("X-Eren-Preview-Status", "403");
+    }
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.end(
       injectPreviewConsoleBridge(
@@ -1283,16 +1925,39 @@ export async function serveErenPreviewRequest(input: {
     return;
   }
 
+  // Answer CORS preflight OPTIONS from opaque sandboxed iframe cleanly for both static & dev proxies
+  if (method === "OPTIONS" && req.headers["access-control-request-method"]) {
+    res.statusCode = 204;
+    res.setHeader("Access-Control-Max-Age", "600");
+    res.end();
+    return;
+  }
+
   // Check if an active dev-server process is running for this project (full-stack HTTP proxy).
   const queryIdx = rawSubpath.indexOf("?");
   const pathnamePart = queryIdx >= 0 ? rawSubpath.slice(0, queryIdx) : rawSubpath;
   const queryPart = queryIdx >= 0 ? rawSubpath.slice(queryIdx) : "";
+
+  // Never let host-injected /_aistudio-iframe.js execute or 404 inside nested preview iframes.
+  if (pathnamePart === "/_aistudio-iframe.js" || pathnamePart === "_aistudio-iframe.js") {
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.end("/* Nested preview iframe isolation */\n");
+    return;
+  }
   const { processName, cleanedQuery } = extractRequestedProcessName(req, queryPart);
-  const runningProc = getRunningProcessForProject(
+  let runningProc = getRunningProcessForProject(
     verified.projectId,
     verified.ownerId,
     processName,
   );
+  if (!processName && runningProc && runningProc.role !== "backend" && isBackendRoutedPath(pathnamePart)) {
+    const backendProc = getBackendProcessForProject(verified.projectId, verified.ownerId);
+    if (backendProc && backendProc.running && backendProc.port > 0) {
+      runningProc = backendProc;
+    }
+  }
 
   if (
     runningProc &&
@@ -1300,9 +1965,9 @@ export async function serveErenPreviewRequest(input: {
     runningProc.port > 0 &&
     runningProc.ownerId === verified.ownerId
   ) {
-    // Still run traversal check on the pathname before proxying
+    // Still run traversal & secret checks on the pathname before proxying (allowing node_modules & user source files)
     try {
-      safePreviewRelativePath(pathnamePart || "/");
+      safePreviewRelativePath(pathnamePart || "/", { forDevServerProxy: true });
     } catch {
       res.statusCode = 403;
       res.setHeader("Content-Type", "text/plain; charset=utf-8");
@@ -1378,6 +2043,36 @@ export async function serveErenPreviewRequest(input: {
           req,
           absolutePath: buildAsset.absolutePath,
           baseTokenPrefix,
+          requestAppPath: `/${candidateBuildRel}`,
+        });
+        return;
+      }
+    }
+  }
+
+  // SPA client-side route fallback for extensionless paths when a built SPA (dist/build/out) or SPA root index.html exists.
+  if (resolved.status === "not_found" && safeRel && !path.posix.extname(safeRel)) {
+    for (const spaCandidate of ["dist/index.html", "build/index.html", "out/index.html"]) {
+      const spaRes = await resolveSafeFileOrDir(rootDir, spaCandidate);
+      if (spaRes.status === "file" && spaRes.absolutePath) {
+        await sendStaticFile({
+          res,
+          req,
+          absolutePath: spaRes.absolutePath,
+          baseTokenPrefix,
+        });
+        return;
+      }
+    }
+    const pkgExists = fsSync.existsSync(path.join(rootDir, "package.json"));
+    if (pkgExists) {
+      const rootIndexRes = await resolveSafeFileOrDir(rootDir, "index.html");
+      if (rootIndexRes.status === "file" && rootIndexRes.absolutePath) {
+        await sendStaticFile({
+          res,
+          req,
+          absolutePath: rootIndexRes.absolutePath,
+          baseTokenPrefix,
         });
         return;
       }
@@ -1415,6 +2110,7 @@ export async function serveErenPreviewRequest(input: {
             req,
             absolutePath: indexRes.absolutePath,
             baseTokenPrefix,
+            requestAppPath: `/${candidateRel}`,
           });
           return;
         }
@@ -1449,8 +2145,12 @@ export async function serveErenPreviewRequest(input: {
           ? "No active dev server is running and no verified static build (dist/index.html or build/index.html) exists."
           : "No verified static entry file (index.html, dist/index.html, build/index.html) exists in this project yet.";
 
-      res.statusCode = 503;
       const prefersJson = String(req.headers.accept ?? "").includes("application/json");
+      const isHtmlNav = !prefersJson && isBrowserHtmlPreviewNavigation(req);
+      res.statusCode = isHtmlNav ? 200 : 503;
+      if (isHtmlNav) {
+        res.setHeader("X-Eren-Preview-Status", "503");
+      }
       if (prefersJson) {
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         res.end(
@@ -1520,6 +2220,7 @@ export async function serveErenPreviewRequest(input: {
     req,
     absolutePath: resolved.absolutePath,
     baseTokenPrefix,
+    requestAppPath: safeRel ? `/${safeRel}` : "/",
   });
 }
 
@@ -1528,13 +2229,14 @@ async function sendStaticFile(input: {
   req: IncomingMessage | Request;
   absolutePath: string;
   baseTokenPrefix?: string;
+  requestAppPath?: string;
 }): Promise<void> {
-  const { res, req, absolutePath, baseTokenPrefix } = input;
+  const { res, req, absolutePath, baseTokenPrefix, requestAppPath } = input;
   const stat = await fs.stat(absolutePath);
   if (stat.size > EREN_PREVIEW_MAX_FILE_BYTES) {
     res.statusCode = 413;
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.end("Preview file exceeds 20 MB limit.");
+    res.end("Preview file exceeds 50 MB limit.");
     return;
   }
 
@@ -1547,7 +2249,7 @@ async function sendStaticFile(input: {
   if (isHtml) {
     const rawHtml = await fs.readFile(absolutePath, "utf8");
     const rewrittenHtml = baseTokenPrefix
-      ? rewriteRootRelativePreviewUrlsInHtml(rawHtml, baseTokenPrefix)
+      ? rewriteRootRelativePreviewUrlsInHtml(rawHtml, baseTokenPrefix, requestAppPath || "/")
       : rawHtml;
     const bridgedHtml = injectPreviewConsoleBridge(rewrittenHtml, baseTokenPrefix);
     const buf = Buffer.from(bridgedHtml, "utf8");
@@ -1562,8 +2264,55 @@ async function sendStaticFile(input: {
     return;
   }
 
-  res.statusCode = 200;
   res.setHeader("Content-Type", mime);
+  res.setHeader("Accept-Ranges", "bytes");
+
+  const rangeHeader =
+    typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+  if (rangeHeader && stat.size > 0 && req.method !== "HEAD") {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+    if (m) {
+      let start = m[1] ? Number(m[1]) : 0;
+      let end = m[2] ? Number(m[2]) : stat.size - 1;
+      if (!m[1] && m[2]) {
+        const suffixLen = Number(m[2]);
+        start = Math.max(0, stat.size - suffixLen);
+        end = stat.size - 1;
+      }
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        end < start ||
+        start >= stat.size
+      ) {
+        res.statusCode = 416;
+        res.setHeader("Content-Range", `bytes */${stat.size}`);
+        res.end();
+        return;
+      }
+      end = Math.min(end, stat.size - 1);
+      const chunkLen = end - start + 1;
+      res.statusCode = 206;
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+      res.setHeader("Content-Length", String(chunkLen));
+      await new Promise<void>((resolve) => {
+        const stream = fsSync.createReadStream(absolutePath, { start, end });
+        const done = () => resolve();
+        res.once("finish", done);
+        res.once("close", done);
+        stream.once("error", () => {
+          if (!res.headersSent) res.statusCode = 500;
+          if (!res.writableEnded) res.end();
+          resolve();
+        });
+        stream.pipe(res);
+      });
+      return;
+    }
+  }
+
+  res.statusCode = 200;
   res.setHeader("Content-Length", String(stat.size));
   if (req.method === "HEAD") {
     res.end();
@@ -1688,6 +2437,51 @@ function previewChannelKey(ownerId: string, projectId: string): string {
   return `${ownerId}::${projectId}`;
 }
 
+function isTransientOrBuildArtifactPath(filePath: string): boolean {
+  const normalized = filePath.replaceAll("\\", "/");
+  const lower = normalized.toLowerCase();
+  const base = path.posix.basename(lower);
+  if (
+    /\.timestamp-\d+(?:-[a-z0-9]+)?\.(?:mjs|js|cjs|mts|cts)$/i.test(base) ||
+    base.endsWith(".tmp") ||
+    base.endsWith(".swp") ||
+    base.endsWith(".swo") ||
+    base.endsWith("~") ||
+    base.endsWith(".pyc") ||
+    base === ".ds_store"
+  ) {
+    return true;
+  }
+  return /(?:^|\/)(?:\.vite|\.next|\.nuxt|\.svelte-kit|\.astro|\.parcel-cache|\.turbo|__pycache__|\.pytest_cache|dist|build|out)(?:\/|$)/.test(
+    lower,
+  );
+}
+
+function isConfigOrServerFile(filePath: string): boolean {
+  const lower = filePath.replaceAll("\\", "/").toLowerCase();
+  if (isTransientOrBuildArtifactPath(lower)) {
+    return false;
+  }
+  const base = path.posix.basename(lower);
+  if (
+    base === "package.json" ||
+    base === "package-lock.json" ||
+    base === "pnpm-lock.yaml" ||
+    base === "yarn.lock" ||
+    base.startsWith("vite.config.") ||
+    base.startsWith("next.config.") ||
+    base.startsWith("nuxt.config.") ||
+    base.startsWith("svelte.config.") ||
+    base.startsWith("astro.config.") ||
+    base === "tsconfig.json" ||
+    base === "requirements.txt" ||
+    base === "pyproject.toml"
+  ) {
+    return true;
+  }
+  return /(?:^|\/)(?:server|app|index|main)\.(?:py|rb|go)$/.test(lower);
+}
+
 function flushDebouncedPreviewReload(channel: PreviewChannel): void {
   if (channel.debounceTimer) {
     clearTimeout(channel.debounceTimer);
@@ -1696,6 +2490,27 @@ function flushDebouncedPreviewReload(channel: PreviewChannel): void {
   if (channel.pendingPaths.size === 0) return;
   const paths = Array.from(channel.pendingPaths);
   channel.pendingPaths.clear();
+  const activeProc = getRunningProcessForProject(channel.projectId, channel.ownerId);
+  if (activeProc && activeProc.running) {
+    const nonHmrFramework =
+      activeProc.role === "backend" ||
+      activeProc.framework === "express" ||
+      activeProc.framework === "node" ||
+      activeProc.framework === "python-flask" ||
+      activeProc.framework === "python-fastapi" ||
+      activeProc.framework === "python-django" ||
+      activeProc.framework === "python-static" ||
+      activeProc.framework === "static-html";
+    if (nonHmrFramework || paths.some(isConfigOrServerFile)) {
+      markProjectProcessesStale(
+        channel.projectId,
+        channel.ownerId,
+        paths.some(isConfigOrServerFile)
+          ? `Configuration or server dependency changed (${paths.slice(0, 2).join(", ")}); restart recommended.`
+          : `Files changed (${paths.slice(0, 2).join(", ")}) while non-HMR runtime is active; restart recommended if changes do not appear.`,
+      );
+    }
+  }
   const ev: ErenPreviewSseEvent = {
     type: "file_changed",
     projectId: channel.projectId,
@@ -1716,14 +2531,16 @@ function scheduleDebouncedPreviewReload(
   changedPath: string,
   debounceMs = EREN_PREVIEW_WATCH_DEBOUNCE_MS,
 ): void {
+  const normalized = changedPath.replaceAll("\\", "/");
   if (
     !changedPath ||
-    changedPath.includes(".cosmic-") && changedPath.endsWith(".tmp") ||
-    BLOCKED_PREVIEW_SEGMENTS.test(changedPath.replaceAll("\\", "/"))
+    (changedPath.includes(".cosmic-") && changedPath.endsWith(".tmp")) ||
+    isTransientOrBuildArtifactPath(normalized) ||
+    BLOCKED_PREVIEW_SEGMENTS.test(normalized)
   ) {
     return;
   }
-  channel.pendingPaths.add(changedPath.replaceAll("\\", "/"));
+  channel.pendingPaths.add(normalized);
   if (channel.debounceTimer) {
     clearTimeout(channel.debounceTimer);
   }
@@ -1871,6 +2688,39 @@ export interface ErenPreviewFileNode {
   modifiedAt?: string;
 }
 
+export interface ErenPreviewDiagnosticsSnapshot {
+  framework: string;
+  frameworkLabel: string;
+  appKind: string;
+  packageManager: string;
+  rootSubdir: string;
+  backendSubdir: string | null;
+  isFullStack: boolean;
+  hmrSupported: boolean;
+  httpHealthStatus: PreviewHttpHealthStatus;
+  httpStatusCode: number | null;
+  latencyMs: number | null;
+  lastHealthyAt: number | null;
+  lastHttpCheckAt: number | null;
+  wsStatus: PreviewWsConnectionStatus;
+  wsActiveConnections: number;
+  wsLastError: string | null;
+  stale: boolean;
+  staleReason: string | null;
+  missingDependencies: boolean;
+  missingDependencyReason: string | null;
+  installCommand: string | null;
+  actionableError: string | null;
+  recoveryHint: string | null;
+  backendProcess: {
+    name: string;
+    port: number;
+    running: boolean;
+    state: TerminalProcessState;
+    healthStatus: TerminalProcessHealthStatus;
+  } | null;
+}
+
 export interface ErenPreviewProjectInfo {
   projectId: string;
   hasEntryFile: boolean;
@@ -1881,13 +2731,24 @@ export interface ErenPreviewProjectInfo {
   devScriptName: "dev" | "start" | null;
   devScriptCommand: string | null;
   terminalMode: "shell" | "checks";
+  runtime: PreviewProjectRuntimeDetection;
+  diagnostics: ErenPreviewDiagnosticsSnapshot;
   devServer: {
     running: boolean;
     name?: string;
     port?: number;
     pid?: number;
+    role?: PreviewProcessRole;
+    framework?: string;
     state?: TerminalProcessState;
     healthStatus?: TerminalProcessHealthStatus;
+    httpHealthStatus?: PreviewHttpHealthStatus;
+    httpStatusCode?: number | null;
+    lastHealthLatencyMs?: number | null;
+    wsStatus?: PreviewWsConnectionStatus;
+    wsActiveConnections?: number;
+    staleSince?: number;
+    staleReason?: string;
     exitCode?: number | null;
     failureReason?: string;
     restartCount?: number;
@@ -1899,8 +2760,12 @@ export interface ErenPreviewProjectInfo {
     name: string;
     port: number;
     running: boolean;
+    role?: PreviewProcessRole;
+    framework?: string;
     state: TerminalProcessState;
     healthStatus: TerminalProcessHealthStatus;
+    httpHealthStatus?: PreviewHttpHealthStatus;
+    lastHealthLatencyMs?: number | null;
     restartCount: number;
     startedAt: number;
     lastActivityAt: number;
@@ -2004,21 +2869,29 @@ export async function readPreviewWorkspaceFileText(
 export async function getErenPreviewProjectInfo(
   ownerId: string,
   projectId: string,
+  options?: { probeHttp?: boolean },
 ): Promise<ErenPreviewProjectInfo> {
   const rootDir = await ensureWorkspace(ownerId, projectId);
-  const tree = await listPreviewWorkspaceTree(ownerId, projectId, 500);
+  const [tree, runtime] = await Promise.all([
+    listPreviewWorkspaceTree(ownerId, projectId, 500),
+    detectPreviewProjectRuntime(rootDir),
+  ]);
   const filePaths = tree.filter((n) => n.type === "file").map((n) => n.path);
 
   const htmlFiles = filePaths.filter((p) => /\.html?$/i.test(p));
   const preferredOrder = [
+    ...(runtime.entryHtmlPath ? [runtime.entryHtmlPath] : []),
     "index.html",
     "index.htm",
     "public/index.html",
     "dist/index.html",
+    "build/index.html",
+    "out/index.html",
   ];
+  const dedupedPreferred = Array.from(new Set(preferredOrder));
   const entryFiles = [
-    ...preferredOrder.filter((p) => htmlFiles.includes(p)),
-    ...htmlFiles.filter((p) => !preferredOrder.includes(p)),
+    ...dedupedPreferred.filter((p) => htmlFiles.includes(p)),
+    ...htmlFiles.filter((p) => !dedupedPreferred.includes(p)),
   ];
 
   let hasDevScript = false;
@@ -2026,7 +2899,13 @@ export async function getErenPreviewProjectInfo(
   let devScriptName: "dev" | "start" | null = null;
   let devScriptCommand: string | null = null;
 
-  const pkgPath = path.join(rootDir, "package.json");
+  const targetPkgPath = path.join(
+    rootDir,
+    runtime.rootSubdir === "." ? "" : runtime.rootSubdir,
+    "package.json",
+  );
+  const fallbackPkgPath = path.join(rootDir, "package.json");
+  const pkgPath = fsSync.existsSync(targetPkgPath) ? targetPkgPath : fallbackPkgPath;
   if (fsSync.existsSync(pkgPath)) {
     try {
       const raw = await fs.readFile(pkgPath, "utf8");
@@ -2050,20 +2929,60 @@ export async function getErenPreviewProjectInfo(
     }
   }
 
-  const runningProc = getRunningProcessForProject(projectId, ownerId);
+  // Also allow universal non-npm servers (Python / standalone Node / fullstack) to trigger Dev Server Controls cleanly
+  if (!hasDevScript && runtime.canStartServer && runtime.startPlan) {
+    hasDevScript = true;
+    devScriptName = "start";
+    devScriptCommand = runtime.startPlan.command;
+  }
+
+  let runningProc = getRunningProcessForProject(projectId, ownerId);
+  if (options?.probeHttp && runningProc && runningProc.running) {
+    runningProc = (await checkProcessHealth(projectId, ownerId, runningProc.name)) ?? runningProc;
+  }
+  const backendProc = getBackendProcessForProject(projectId, ownerId);
   const runningProcs = getRunningProcessesForProject(projectId, ownerId);
   const history = getLastProcessHistoryForProject(projectId, ownerId);
 
   let devServer: ErenPreviewProjectInfo["devServer"];
+  let httpHealthStatus: PreviewHttpHealthStatus = "unknown";
+  let httpStatusCode: number | null = null;
+  let latencyMs: number | null = null;
+  let lastHealthyAt: number | null = null;
+  let lastHttpCheckAt: number | null = null;
+
   if (runningProc && runningProc.running) {
     const tcpAlive = runningProc.port > 0 ? await probeTcpPort("127.0.0.1", runningProc.port, 120) : false;
+    if (tcpAlive && runningProc.port > 0 && runningProc.httpHealthStatus === undefined) {
+      const probe = await probeHttpEndpoint("127.0.0.1", runningProc.port, runtime.startPlan?.probePath || "/", 600);
+      httpHealthStatus = probe.ok ? "healthy" : probe.statusCode !== null ? "degraded" : "unreachable";
+      httpStatusCode = probe.statusCode;
+      latencyMs = probe.latencyMs;
+      lastHttpCheckAt = Date.now();
+      if (probe.ok) lastHealthyAt = lastHttpCheckAt;
+    } else {
+      httpHealthStatus = runningProc.httpHealthStatus ?? (tcpAlive ? "healthy" : "unreachable");
+      httpStatusCode = runningProc.httpStatusCode ?? null;
+      latencyMs = runningProc.lastHealthLatencyMs ?? null;
+      lastHealthyAt = runningProc.lastHealthyAt ?? null;
+      lastHttpCheckAt = runningProc.lastHttpCheckAt ?? null;
+    }
     devServer = {
       running: true,
       name: runningProc.name,
       port: runningProc.port,
       pid: runningProc.pid,
+      role: runningProc.role ?? runtime.startPlan?.role,
+      framework: runningProc.framework ?? runtime.framework,
       state: tcpAlive ? "listening" : runningProc.state,
       healthStatus: tcpAlive ? "healthy" : runningProc.healthStatus,
+      httpHealthStatus,
+      httpStatusCode,
+      lastHealthLatencyMs: latencyMs,
+      wsStatus: runningProc.wsStatus ?? "none",
+      wsActiveConnections: runningProc.wsActiveConnections ?? 0,
+      ...(runningProc.staleSince ? { staleSince: runningProc.staleSince } : {}),
+      ...(runningProc.staleReason ? { staleReason: runningProc.staleReason } : {}),
       exitCode: runningProc.exitCode,
       ...(runningProc.failureReason ? { failureReason: runningProc.failureReason } : {}),
       restartCount: runningProc.restartCount,
@@ -2072,13 +2991,21 @@ export async function getErenPreviewProjectInfo(
       logs: runningProc.logs.slice(-200),
     };
   } else if (history) {
+    httpHealthStatus = "unreachable";
     devServer = {
       running: false,
       name: history.name,
       port: history.port,
       pid: history.pid,
+      role: history.role ?? runtime.startPlan?.role,
+      framework: history.framework ?? runtime.framework,
       state: history.state,
       healthStatus: history.healthStatus,
+      httpHealthStatus: "unreachable",
+      httpStatusCode: history.httpStatusCode ?? null,
+      lastHealthLatencyMs: history.lastHealthLatencyMs ?? null,
+      wsStatus: history.wsStatus ?? "none",
+      wsActiveConnections: 0,
       exitCode: history.exitCode,
       ...(history.failureReason ? { failureReason: history.failureReason } : {}),
       restartCount: history.restartCount,
@@ -2089,12 +3016,66 @@ export async function getErenPreviewProjectInfo(
   } else {
     devServer = {
       running: false,
+      role: runtime.startPlan?.role,
+      framework: runtime.framework,
       state: "stopped",
       healthStatus: "dead",
+      httpHealthStatus: "unknown",
+      wsStatus: "none",
+      wsActiveConnections: 0,
       restartCount: 0,
       logs: [],
     };
   }
+
+  const logDiagnosis = diagnoseProcessFailureLogs(devServer.logs);
+  const actionableError =
+    runtime.missingDependencies && !devServer.running
+      ? runtime.missingDependencyReason
+      : devServer.failureReason ?? logDiagnosis ?? null;
+  const recoveryHint =
+    runtime.missingDependencies && runtime.installCommand
+      ? `Run '${runtime.installCommand}' to install project dependencies.`
+      : devServer.state === "crashed" || devServer.state === "failed"
+        ? "Inspect logs below, click Restart Server, or ask Eren to fix the failing startup error."
+        : devServer.staleReason
+          ? devServer.staleReason
+          : null;
+
+  const diagnostics: ErenPreviewDiagnosticsSnapshot = {
+    framework: runtime.framework,
+    frameworkLabel: runtime.frameworkLabel,
+    appKind: runtime.appKind,
+    packageManager: runtime.packageManager,
+    rootSubdir: runtime.rootSubdir,
+    backendSubdir: runtime.backendSubdir,
+    isFullStack: runtime.isFullStack,
+    hmrSupported: runtime.hmrSupported,
+    httpHealthStatus,
+    httpStatusCode,
+    latencyMs,
+    lastHealthyAt,
+    lastHttpCheckAt,
+    wsStatus: runningProc?.wsStatus ?? "none",
+    wsActiveConnections: runningProc?.wsActiveConnections ?? 0,
+    wsLastError: runningProc?.wsLastError ?? null,
+    stale: Boolean(runningProc?.staleSince),
+    staleReason: runningProc?.staleReason ?? null,
+    missingDependencies: runtime.missingDependencies,
+    missingDependencyReason: runtime.missingDependencyReason,
+    installCommand: runtime.installCommand,
+    actionableError,
+    recoveryHint,
+    backendProcess: backendProc
+      ? {
+          name: backendProc.name,
+          port: backendProc.port,
+          running: backendProc.running,
+          state: backendProc.state,
+          healthStatus: backendProc.healthStatus,
+        }
+      : null,
+  };
 
   return {
     projectId,
@@ -2106,13 +3087,19 @@ export async function getErenPreviewProjectInfo(
     devScriptName,
     devScriptCommand,
     terminalMode: isShellTerminalMode() ? "shell" : "checks",
+    runtime,
+    diagnostics,
     devServer,
     processes: runningProcs.map((proc) => ({
       name: proc.name,
       port: proc.port,
       running: proc.running,
+      ...(proc.role ? { role: proc.role } : {}),
+      ...(proc.framework ? { framework: proc.framework } : {}),
       state: proc.state,
       healthStatus: proc.healthStatus,
+      ...(proc.httpHealthStatus ? { httpHealthStatus: proc.httpHealthStatus } : {}),
+      ...(proc.lastHealthLatencyMs !== undefined ? { lastHealthLatencyMs: proc.lastHealthLatencyMs } : {}),
       restartCount: proc.restartCount,
       startedAt: proc.startedAt,
       lastActivityAt: proc.lastActivityAt,
