@@ -10,6 +10,7 @@ process.env.KEY_VAULT_MASTER_KEY =
   process.env.KEY_VAULT_MASTER_KEY || Buffer.alloc(32, 41).toString("base64");
 
 const {
+  acknowledgeErenSessionPopupLifecycle,
   androidDeviceRouter,
   buildPopupRequest,
   createAndroidPairingCode,
@@ -17,6 +18,7 @@ const {
   erenRouter,
   evaluateContextualPopupForPrompt,
   getErenLiveStatusSnapshot,
+  getErenSession,
   handleAndroidDeviceWebSocketUpgrade,
   resolveErenSessionPopup,
   sanitizePopupResolution,
@@ -626,3 +628,171 @@ test("evaluateContextualPopupForPrompt respects already-configured keys and neve
     await cleanupUserData(user.id);
   }
 });
+
+test("Explicit 'Ui me pop-up do' infers prior Android pairing context, emits UI_POPUP_REQUEST, and tracks lifecycle ACKs via HTTP", async () => {
+  const { user, sessionToken } = await createTempTestUser();
+  const projectId = `proj-uipop-${randomUUID().slice(0, 6)}`;
+  const rootDir = await ensureWorkspace(user.id, projectId);
+  const server = await startTestHttpServer();
+  try {
+    const stubClient = {
+      async generateTurn() {
+        return {
+          content: {
+            role: "model",
+            parts: [{ text: "Resumed Android task after popup." }],
+          },
+          usage: { inputTokens: 60, outputTokens: 12, totalTokens: 72 },
+        };
+      },
+    };
+
+    const started = await startErenSession({
+      ownerId: user.id,
+      projectId,
+      conversationId: `conv-${randomUUID().slice(0, 8)}`,
+      turnOrder: 2,
+      priorTurns: [
+        {
+          order: 1,
+          prompt: "Connect my Android phone via Live Cockpit -> Android Device pairing",
+          summary: "Pair your Android Device Host to enable mobile control.",
+          changedFiles: [],
+        },
+      ],
+      task: "Ui me pop-up do",
+      model: "gemini-2.5-flash",
+      modelClient: stubClient,
+      skipRateLimit: true,
+    });
+
+    const waiting = await started.completionPromise;
+    assert.equal(waiting.status, "waiting_for_user");
+    assert.ok(waiting.pendingPopup, "Expected UI_POPUP_REQUEST pendingPopup to open");
+    assert.equal(waiting.pendingPopup.popupType, "android_device_pairing");
+    assert.ok(waiting.pendingPopup.requestId, "Expected requestId");
+    assert.ok(waiting.pendingPopup.expiresAt, "Expected expiresAt");
+    assert.equal(waiting.pendingPopup.relatedCapability, "eren.get_connected_devices");
+    assert.equal(waiting.pendingPopup.lifecycleState, "EMITTED");
+
+    const uiReqEvent = waiting.events.find((ev) => ev.type === "UI_POPUP_REQUEST");
+    assert.ok(uiReqEvent, "Expected typed UI_POPUP_REQUEST event in trace/SSE stream");
+    assert.equal(uiReqEvent.output.popupType, "android_device_pairing");
+    assert.equal(uiReqEvent.output.requestId, waiting.pendingPopup.requestId);
+    assert.equal(uiReqEvent.output.relatedCapability, "eren.get_connected_devices");
+    assert.equal(uiReqEvent.output.securityClassification, "device_pairing");
+
+    // Verify lifecycle acks RECEIVED -> RENDERED -> SUBMITTED via HTTP route
+    for (const stage of ["RECEIVED", "RENDERED", "SUBMITTED"]) {
+      const ackRes = await fetch(
+        `${server.baseUrl}/api/eren/sessions/${encodeURIComponent(waiting.id)}/popup-ack`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `${SESSION_COOKIE}=${sessionToken}`,
+          },
+          body: JSON.stringify({
+            popupId: waiting.pendingPopup.popupId,
+            requestId: waiting.pendingPopup.requestId,
+            stage,
+          }),
+        },
+      );
+      assert.equal(ackRes.status, 200, `Expected 200 for stage ${stage}`);
+      const ackJson = await ackRes.json();
+      assert.equal(ackJson.lifecycleState, stage);
+    }
+
+    const updated = await getErenSession(user.id, waiting.id);
+    assert.equal(updated?.pendingPopup?.lifecycleState, "SUBMITTED");
+    assert.ok(updated?.pendingPopup?.lifecycleTimestamps?.REQUESTED);
+    assert.ok(updated?.pendingPopup?.lifecycleTimestamps?.EMITTED);
+    assert.ok(updated?.pendingPopup?.lifecycleTimestamps?.RECEIVED);
+    assert.ok(updated?.pendingPopup?.lifecycleTimestamps?.RENDERED);
+    assert.ok(updated?.pendingPopup?.lifecycleTimestamps?.SUBMITTED);
+
+    // Verify RENDER_FAILED records exact failure honestly
+    const failRes = await acknowledgeErenSessionPopupLifecycle({
+      ownerId: user.id,
+      sessionId: waiting.id,
+      popupId: waiting.pendingPopup.popupId,
+      stage: "RENDER_FAILED",
+      error: "Portal container blocked by test fault",
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.lifecycleState, "FAILED");
+    assert.match(failRes.session.pendingPopup?.renderError || "", /Portal container blocked/);
+
+    // Cancel clears pendingPopup and marks CANCELLED
+    const cancelledRes = await resolveErenSessionPopup({
+      ownerId: user.id,
+      sessionId: waiting.id,
+      resolution: {
+        popupId: waiting.pendingPopup.popupId,
+        popupType: "android_device_pairing",
+        status: "cancelled",
+        verified: false,
+        summary: "Cancelled by user.",
+        unavailableReason: "Pairing cancelled by user.",
+      },
+      modelClient: stubClient,
+    });
+    const cancelled = await cancelledRes.completionPromise;
+    assert.equal(cancelled.status, "completed");
+    assert.equal(cancelled.pendingPopup, undefined);
+    assert.ok(cancelled.resolvedPopups?.[0]?.resolvedAt);
+  } finally {
+    await server.close();
+    await cleanupUserData(user.id);
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Execution honesty guard rejects unbacked false popup claims when no popup was triggered", async () => {
+  const { user } = await createTempTestUser();
+  const projectId = `proj-honesty-${randomUUID().slice(0, 6)}`;
+  const rootDir = await ensureWorkspace(user.id, projectId);
+  try {
+    const dishonestClient = {
+      async generateTurn() {
+        return {
+          content: {
+            role: "model",
+            parts: [
+              {
+                text: "Main Live Cockpit -> Android Device pairing ke liye UI mein direct in-chat pop-up trigger kar raha hoon.",
+              },
+            ],
+          },
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        };
+      },
+    };
+
+    const started = await startErenSession({
+      ownerId: user.id,
+      projectId,
+      task: "Hello Eren",
+      model: "gemini-2.5-flash",
+      modelClient: dishonestClient,
+      skipRateLimit: true,
+    });
+    const finished = await started.completionPromise;
+    assert.equal(finished.pendingPopup, undefined);
+    assert.doesNotMatch(
+      finished.summary || "",
+      /pop-up trigger kar raha hoon/i,
+      "False popup claim must not reach user when no UI_POPUP_REQUEST was emitted",
+    );
+    assert.match(
+      finished.summary || "",
+      /no verified UI_POPUP_REQUEST was triggered/i,
+      "Honesty guard must report exact failure instead of claiming success",
+    );
+  } finally {
+    await cleanupUserData(user.id);
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
