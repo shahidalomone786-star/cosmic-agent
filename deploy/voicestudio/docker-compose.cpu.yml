@@ -1,0 +1,45 @@
+services:
+  voicestudio-cpu:
+    image: ghcr.io/debpalash/voicestudio:cpu-latest
+    container_name: eren-voicestudio-cpu
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3900:3900"
+    environment:
+      - VOICESTUDIO_HOST=0.0.0.0
+      - VOICESTUDIO_PORT=3900
+      - VOICESTUDIO_DEVICE=cpu
+      - VOICESTUDIO_MAX_WORKERS=1
+      - OMP_NUM_THREADS=4
+      - VOICESTUDIO_DEFAULT_MODEL=kokoro
+      - VOICESTUDIO_DISABLE_ASR=1
+    volumes:
+      - voicestudio_models:/data/models
+      - voicestudio_cache:/tmp/voicestudio
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 8G
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3900/v1/audio/voices"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  voicestudio-gateway-proxy:
+    image: nginx:1.27-alpine
+    container_name: eren-voicestudio-cpu-proxy
+    restart: unless-stopped
+    depends_on:
+      - voicestudio-cpu
+    ports:
+      - "127.0.0.1:3910:3910"
+    environment:
+      - VOICESTUDIO_GATEWAY_TOKEN=${VOICESTUDIO_GATEWAY_TOKEN:?Set VOICESTUDIO_GATEWAY_TOKEN}
+    volumes:
+      - ./nginx-speech-gateway.conf:/etc/nginx/templates/default.conf.template:ro
+
+volumes:
+  voicestudio_models:
+  voicestudio_cache:

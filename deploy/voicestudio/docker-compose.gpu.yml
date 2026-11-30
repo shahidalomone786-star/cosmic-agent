@@ -1,0 +1,47 @@
+services:
+  voicestudio-gpu:
+    image: ghcr.io/debpalash/voicestudio:cuda-latest
+    container_name: eren-voicestudio-gpu
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3900:3900"
+    environment:
+      - VOICESTUDIO_HOST=0.0.0.0
+      - VOICESTUDIO_PORT=3900
+      - VOICESTUDIO_DEVICE=cuda
+      - VOICESTUDIO_MAX_WORKERS=4
+      - VOICESTUDIO_DEFAULT_MODEL=omnivoice
+      - VOICESTUDIO_DISABLE_ASR=1
+    volumes:
+      - voicestudio_gpu_models:/data/models
+      - voicestudio_gpu_cache:/tmp/voicestudio
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3900/v1/audio/voices"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  voicestudio-gateway-proxy:
+    image: nginx:1.27-alpine
+    container_name: eren-voicestudio-gpu-proxy
+    restart: unless-stopped
+    depends_on:
+      - voicestudio-gpu
+    ports:
+      # Bind only to private Tailscale/VPC interface IP in production, or expose over TLS reverse tunnel
+      - "127.0.0.1:3910:3910"
+    environment:
+      - VOICESTUDIO_GATEWAY_TOKEN=${VOICESTUDIO_GATEWAY_TOKEN:?Set VOICESTUDIO_GATEWAY_TOKEN}
+    volumes:
+      - ./nginx-speech-gateway.conf:/etc/nginx/templates/default.conf.template:ro
+
+volumes:
+  voicestudio_gpu_models:
+  voicestudio_gpu_cache:
