@@ -22,6 +22,7 @@ import { rufloToolAuditLog } from "./ruflo/ruflo-audit";
 import { persistRufloToolAudit } from "./ruflo/ruflo-durable-audit";
 
 const app: Express = express();
+app.set("trust proxy", true);
 app.disable("x-powered-by");
 
 app.use((_req, res, next) => {
@@ -116,6 +117,7 @@ const RESERVED_EREN_PREVIEW_ROUTES = new Set([
   "file",
   "events",
   "dev-server",
+  "diagnostics",
 ]);
 const isErenPreviewProxyPath = (reqPath: string): boolean => {
   const match = /^\/api\/eren\/preview\/([^/]+)(\/|$)/.exec(reqPath);
@@ -128,10 +130,16 @@ const isMobileAutonomyUploadPath = (reqPath: string): boolean =>
   /^\/api\/mobile-autonomy\/tasks\/[^/]+\/(?:handoff\/resume|artifacts)$/.test(
     reqPath,
   );
+const isSpeechCloneUploadPath = (reqPath: string): boolean =>
+  reqPath === "/api/eren/speech/profiles/clone";
 
 app.use(cookieParser());
 app.use((req, res, next) => {
-  if (isRawProxyPath(req.path) || isMobileAutonomyUploadPath(req.path)) {
+  if (
+    isRawProxyPath(req.path) ||
+    isMobileAutonomyUploadPath(req.path) ||
+    isSpeechCloneUploadPath(req.path)
+  ) {
     next();
     return;
   }
@@ -149,7 +157,8 @@ app.use("/api", (req, res, next) => {
   if (
     !req.authUser ||
     req.path.startsWith("/health") ||
-    req.path.startsWith("/auth/")
+    req.path.startsWith("/auth/") ||
+    isErenPreviewProxyPath(req.path)
   ) {
     next();
     return;

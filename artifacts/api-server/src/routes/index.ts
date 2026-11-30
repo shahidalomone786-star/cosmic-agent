@@ -20,11 +20,13 @@ import cloudBrowserRouter from "./cloud-browser";
 import memoryRouter from "./memory";
 import mcpStoreRouter from "./mcp-store";
 import androidDeviceRouter from "./android-device";
+import speechRouter from "./speech";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
 router.use(erenPreviewPublicRouter);
+router.use(androidDeviceRouter);
 router.use(authRouter);
 router.use(keysRouter);
 router.use(aiRouter);
@@ -35,6 +37,7 @@ router.use(pixStudioRouter);
 router.use(rufloRouter);
 router.use(independentAgentRouter);
 router.use(erenRouter);
+router.use(speechRouter);
 router.use(chatRouter);
 router.use(libraryRouter);
 router.use(visualFoundryRouter);
@@ -42,7 +45,6 @@ router.use(mobileAutonomyRouter);
 router.use(cloudBrowserRouter);
 router.use(memoryRouter);
 router.use(mcpStoreRouter);
-router.use(androidDeviceRouter);
 
 router.use((req, res, next) => {
   if (!req.path.startsWith("/preview")) { next(); return; }
