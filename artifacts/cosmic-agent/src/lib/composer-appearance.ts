@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { safeStorage } from '@/lib/safe-storage';
 
 export type ComposerAppearanceMode = 'glass' | 'standard';
 export type ComposerGlassStyle = 'noir' | 'liquid' | 'frosted' | 'clear' | 'blur' | 'crystal';
@@ -81,22 +82,14 @@ function isValidGlassStyle(value: string | null): value is ComposerGlassStyle {
 }
 
 function readStoredAppearance(): ComposerAppearanceMode {
-  try {
-    const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY);
-    return raw === 'standard' ? 'standard' : 'glass';
-  } catch {
-    return 'glass';
-  }
+  const raw = safeStorage.get(APPEARANCE_STORAGE_KEY);
+  return raw === 'standard' ? 'standard' : 'glass';
 }
 
 function readStoredGlassStyle(): ComposerGlassStyle {
-  try {
-    const raw = localStorage.getItem(GLASS_STYLE_STORAGE_KEY);
-    if (isValidGlassStyle(raw)) {
-      return raw;
-    }
-  } catch {
-    // ignore storage errors
+  const raw = safeStorage.get(GLASS_STYLE_STORAGE_KEY);
+  if (isValidGlassStyle(raw)) {
+    return raw;
   }
   return DEFAULT_COMPOSER_GLASS_STYLE;
 }
@@ -146,11 +139,7 @@ export function useComposerAppearance() {
   const setAppearance = useCallback(
     (next: ComposerAppearanceMode) => {
       setAppearanceState(next);
-      try {
-        localStorage.setItem(APPEARANCE_STORAGE_KEY, next);
-      } catch {
-        // ignore storage errors
-      }
+      safeStorage.set(APPEARANCE_STORAGE_KEY, next);
       broadcastAppearanceChange(next, readStoredGlassStyle());
     },
     [],
@@ -159,11 +148,7 @@ export function useComposerAppearance() {
   const setGlassStyle = useCallback(
     (next: ComposerGlassStyle) => {
       setGlassStyleState(next);
-      try {
-        localStorage.setItem(GLASS_STYLE_STORAGE_KEY, next);
-      } catch {
-        // ignore storage errors
-      }
+      safeStorage.set(GLASS_STYLE_STORAGE_KEY, next);
       broadcastAppearanceChange(readStoredAppearance(), next);
     },
     [],

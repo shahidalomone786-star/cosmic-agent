@@ -79,11 +79,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never intercept or cache API / SSE / mutation requests
+  // Never intercept or cache API / SSE / mutation requests / container proxy helpers / Vite internals
   if (
     event.request.method !== 'GET' ||
     url.origin !== self.location.origin ||
-    url.pathname.startsWith('/api/')
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/_aistudio') ||
+    url.pathname.startsWith('/__cookie_check') ||
+    url.pathname === '/warmup.html' ||
+    url.pathname === '/forbidden.html' ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/')
   ) {
     return;
   }

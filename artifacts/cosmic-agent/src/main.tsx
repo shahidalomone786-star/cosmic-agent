@@ -8,6 +8,19 @@ import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
+    let isEmbeddedIframe = false;
+    try {
+      isEmbeddedIframe = window.self !== window.top;
+    } catch {
+      isEmbeddedIframe = true;
+    }
+    if (import.meta.env.DEV || isEmbeddedIframe) {
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((reg) => reg.unregister())))
+        .catch(() => undefined);
+      return;
+    }
     void navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => undefined);
   });
 }
