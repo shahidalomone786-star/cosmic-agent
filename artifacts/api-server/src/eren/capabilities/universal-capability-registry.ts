@@ -430,7 +430,10 @@ export async function discoverCapabilitiesForUser(input: {
 
   // 2. Native Eren Workspace & Runtime Tools
   for (const decl of getErenFunctionDeclarations()) {
-    const riskTier = classifyNativeToolRisk(decl.name);
+    const riskTier =
+      decl.name === "question_popup" || decl.name === "visual_demo_popup"
+        ? "low"
+        : classifyNativeToolRisk(decl.name);
     const isBrowserTool = decl.name === "cloud_browser" || decl.name === "preview_screenshot";
     const isAndroidTool = ANDROID_NATIVE_TOOL_NAMES.has(decl.name);
     const androidDeviceReady = onlineAndroidDevices.length > 0;
@@ -452,13 +455,17 @@ export async function discoverCapabilitiesForUser(input: {
           ? "Chromium runtime binary is unavailable for Cloud Browser."
           : undefined;
     const nativePopupType: ErenPopupType | null =
-      isAndroidTool && !androidDeviceReady && !isDiscoveryReadTool
-        ? "android_device_pairing"
-        : isBrowserTool && !browserExecutableAvailable
-          ? "cloud_browser_config"
-          : riskTier === "high"
-            ? "permission_approval"
-            : null;
+      decl.name === "question_popup"
+        ? "question_popup"
+        : decl.name === "visual_demo_popup"
+          ? "visual_demo_popup"
+          : isAndroidTool && !androidDeviceReady && !isDiscoveryReadTool
+            ? "android_device_pairing"
+            : isBrowserTool && !browserExecutableAvailable
+              ? "cloud_browser_config"
+              : riskTier === "high"
+                ? "permission_approval"
+                : null;
     registerCap({
       id: `eren.${decl.name}`,
       name: decl.name,

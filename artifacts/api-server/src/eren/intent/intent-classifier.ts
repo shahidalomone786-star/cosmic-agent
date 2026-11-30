@@ -41,6 +41,9 @@ const PASSIVE_NARRATIVE_PATTERN =
 const IMPERATIVE_EXECUTION_DIRECTIVE_PATTERN =
   /\b(kholo|khol\s+do|search\s+karo|dhoondho|bhejo|send\s+karo|fill\s+karo|bharo|complete\s+karo|chalao|dikhao|please\s+(?:open|search|send|fill|complete|build|fix|run|check|read|message)|can\s+you\s+(?:open|search|send|fill|complete|build|fix|run|check|read)|could\s+you\s+(?:open|search|send|fill|complete|build|fix|run|check|read))\b/i;
 
+const EXPLICIT_UI_POPUP_ACTION_RE =
+  /(?:\b(?:pop[\s_-]?up|modal)\b.*\b(?:do|de|dedo|de\s+do|dijiye|chahiye|kholo|khol\s+do|dikhao|open|show|trigger|launch|display|send|give|bhejo|ui\s+me(?:in)?)\b|\b(?:open|show|trigger|launch|display|kholo|dikhao|give|send|ui\s+me(?:in)?)\b.*\b(?:pop[\s_-]?up|modal)\b|^\s*(?:ui\s+me(?:in)?\s+)?(?:[\w\s]{0,30}\s+)?(?:pop[\s_-]?up|modal)\s*(?:do|de\s+do|de|dedo|kholo|dikhao|bhejo|please)?[!.?\s]*$)/i;
+
 function extractUrls(prompt: string): string[] {
   const matches = prompt.match(/https?:\/\/[^\s<>"')]+/gi) ?? [];
   return Array.from(
@@ -158,10 +161,17 @@ export function classifyUserIntent(promptInput: string): IntentClassification {
     );
 
   const isPassiveDiscussion = isConceptualOrNonExecutableQuestion(prompt, lower, urls);
+  const isExplicitPopupAction =
+    !isPassiveDiscussion &&
+    !CONVERSATIONAL_GREETINGS.test(prompt) &&
+    EXPLICIT_UI_POPUP_ACTION_RE.test(lower);
   const isExplicitVisualBrowserIntent =
-    !isPassiveDiscussion && EXPLICIT_VISUAL_BROWSER_PATTERN.test(lower);
+    !isPassiveDiscussion && !isExplicitPopupAction && EXPLICIT_VISUAL_BROWSER_PATTERN.test(lower);
   const isExplicitAndroidDeviceIntent =
-    !isPassiveDiscussion && EXPLICIT_ANDROID_DEVICE_HOST_PATTERN.test(lower);
+    !isPassiveDiscussion &&
+    (EXPLICIT_ANDROID_DEVICE_HOST_PATTERN.test(lower) ||
+      (isExplicitPopupAction &&
+        /\b(?:android|device\s+host|live\s+cockpit|pairing|adb)\b/i.test(lower)));
   const isExplicitAndroidPwaIntent =
     !isPassiveDiscussion &&
     !isExplicitAndroidDeviceIntent &&
@@ -172,6 +182,7 @@ export function classifyUserIntent(promptInput: string): IntentClassification {
     );
   const isUnderspecifiedTask =
     !isPassiveDiscussion &&
+    !isExplicitPopupAction &&
     urls.length === 0 &&
     !hasSpecificAppOrDomain &&
     (/\b(mere\s+liye\s+ye\s+online\s+task\s+complete\s+karo|complete\s+(?:this|the)\s+online\s+task|(?:is|ye|this)\s+website\s+par\s+form\s+fill\s+karo|fill\s+(?:out\s+)?(?:the\s+|this\s+)?form\s+on\s+(?:this|the)\s+website|phone\s+par\s+ye\s+(?:app|application)\s+kholo|open\s+this\s+(?:app|application)\s+on\s+my\s+phone)\b/i.test(
@@ -188,7 +199,11 @@ export function classifyUserIntent(promptInput: string): IntentClassification {
   if (
     !prompt ||
     CONVERSATIONAL_GREETINGS.test(prompt) ||
-    (prompt.length <= 28 && !EXPLICIT_ACTION_VERBS.test(lower) && urls.length === 0 && !isExplicitAndroidPwaIntent)
+    (prompt.length <= 28 &&
+      !EXPLICIT_ACTION_VERBS.test(lower) &&
+      !isExplicitPopupAction &&
+      urls.length === 0 &&
+      !isExplicitAndroidPwaIntent)
   ) {
     category = "conversational";
     confidence = 0.97;

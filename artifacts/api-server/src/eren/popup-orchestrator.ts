@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, db, erenActionApprovalsTable } from "@workspace/db";
+import { and, desc, eq, db, erenActionApprovalsTable, erenPopupRequestsTable } from "@workspace/db";
 import { getKeyVaultStatus, listOwnerKeys } from "../keys";
 import { getGitHubCredentialStatus } from "../lib/github-credentials";
 import {
@@ -23,11 +23,14 @@ import type {
   ErenPopupResolution,
   ErenPopupSecurityClassification,
   ErenPopupType,
+  ErenQuestionPopupInput,
   ErenSessionState,
+  ErenVisualDemoPopupInput,
 } from "./eren-types";
 import type { ErenExecutionGateResult } from "./intent";
 import { listUserMcpServers, listUserMcpTools } from "./mcp";
 import { checkModelRuntimeReadiness } from "./model-router";
+import { computePopupSemanticSignature, PopupContractError } from "./popup-contracts";
 
 const SECRET_RESOLUTION_KEY_RE =
   /^(?:api[_-]?key|keys?|token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|secret|password|passwd|credential|credentials|headers|private[_-]?key|client[_-]?secret|master[_-]?key|x-goog-api-key|authorization)$/i;
@@ -51,8 +54,26 @@ function stripSecretKeysDeep(value: unknown, depth = 0): unknown {
 }
 
 export function popupDismissalKey(
-  popup: Pick<ErenPopupRequest, "popupType" | "provider" | "serverId" | "capabilityId" | "relatedTool">,
+  popup: Pick<
+    ErenPopupRequest,
+    | "popupType"
+    | "title"
+    | "questionPayload"
+    | "visualDemoPayload"
+    | "provider"
+    | "serverId"
+    | "capabilityId"
+    | "relatedTool"
+  >,
 ): string {
+  if (popup.popupType === "question_popup" || popup.popupType === "visual_demo_popup") {
+    return computePopupSemanticSignature({
+      popupType: popup.popupType,
+      title: popup.title,
+      questionPayload: popup.questionPayload,
+      visualDemoPayload: popup.visualDemoPayload,
+    });
+  }
   const scope =
     popup.provider ||
     popup.serverId ||
@@ -106,13 +127,19 @@ export function sanitizePopupResolution(
 }
 
 export function buildPopupRequest(input: {
+  requestId?: string;
   popupId?: string;
   popupType: ErenPopupType;
   title?: string;
   explanation?: string;
+  description?: string;
   requiredFields?: ErenPopupField[];
+  questionPayload?: ErenQuestionPopupInput;
+  visualDemoPayload?: ErenVisualDemoPopupInput;
+  conversationId?: string;
   validationRules?: ErenPopupRequest["validationRules"];
   securityClassification?: ErenPopupSecurityClassification;
+  relatedCapability?: string;
   relatedTool?: string;
   capabilityId?: string;
   provider?: string;
@@ -127,31 +154,57 @@ export function buildPopupRequest(input: {
   toolCallId?: string;
   triggerSource?: ErenPopupRequest["triggerSource"];
   metadata?: Record<string, unknown>;
+  expiresAt?: string;
+  expiresInMs?: number;
 }): ErenPopupRequest {
-  const popupId = input.popupId?.trim() || `popup_${randomUUID()}`;
+  const requestId = input.requestId?.trim() || input.popupId?.trim() || `popup_${randomUUID()}`;
+  const popupId = input.popupId?.trim() || requestId;
   const requestedAt = new Date().toISOString();
+  const expiresInMs =
+    typeof input.expiresInMs === "number" && Number.isFinite(input.expiresInMs) && input.expiresInMs > 0
+      ? input.expiresInMs
+      : 10 * 60 * 1000;
+  const expiresAt = input.expiresAt?.trim() || new Date(Date.now() + expiresInMs).toISOString();
   const provider = input.provider?.trim();
 
   const defaults = getPopupTemplateDefaults(input.popupType, {
     provider,
     title: input.title,
-    explanation: input.explanation,
+    explanation: input.explanation ?? input.description,
     actionSummary: input.actionSummary,
     riskTier: input.riskTier,
   });
 
+  const hasExplicitExplanation = input.explanation !== undefined || input.description !== undefined;
+  const resolvedExplanation =
+    input.popupType === "question_popup" && hasExplicitExplanation
+      ? (input.explanation?.trim() || input.description?.trim() || "")
+      : (input.explanation?.trim() || input.description?.trim() || defaults.explanation);
+  const resolvedCapability = input.relatedCapability?.trim() || input.capabilityId?.trim() || input.relatedTool?.trim();
+
   return {
+    requestId,
     popupId,
     popupType: input.popupType,
     title: input.title?.trim() || defaults.title,
-    explanation: input.explanation?.trim() || defaults.explanation,
+    description:
+      input.popupType === "question_popup" && hasExplicitExplanation
+        ? (input.description?.trim() ?? resolvedExplanation)
+        : (input.description?.trim() || resolvedExplanation),
+    explanation: resolvedExplanation,
     requiredFields:
-      input.requiredFields && input.requiredFields.length > 0
-        ? input.requiredFields
-        : defaults.requiredFields,
+      input.popupType === "question_popup" || input.popupType === "visual_demo_popup"
+        ? input.requiredFields ?? []
+        : input.requiredFields && input.requiredFields.length > 0
+          ? input.requiredFields
+          : defaults.requiredFields,
+    ...(input.questionPayload ? { questionPayload: input.questionPayload } : {}),
+    ...(input.visualDemoPayload ? { visualDemoPayload: input.visualDemoPayload } : {}),
+    ...(input.conversationId ? { conversationId: input.conversationId } : {}),
     validationRules: input.validationRules ?? defaults.validationRules,
     securityClassification:
       input.securityClassification ?? defaults.securityClassification,
+    ...(resolvedCapability ? { relatedCapability: resolvedCapability } : {}),
     ...(input.relatedTool ? { relatedTool: input.relatedTool } : {}),
     ...(input.capabilityId ? { capabilityId: input.capabilityId } : {}),
     ...(provider ? { provider } : {}),
@@ -167,6 +220,11 @@ export function buildPopupRequest(input: {
     ...(input.triggerSource ? { triggerSource: input.triggerSource } : {}),
     ...(input.metadata ? { metadata: redactSecretsInObject(input.metadata) } : {}),
     requestedAt,
+    expiresAt,
+    lifecycleState: "REQUESTED",
+    lifecycleTimestamps: {
+      REQUESTED: requestedAt,
+    },
   };
 }
 
@@ -676,7 +734,232 @@ function getPopupTemplateDefaults(
           },
         ],
       };
+
+    case "question_popup":
+      return {
+        title: opts.title || "Select an Option",
+        explanation: opts.explanation?.trim() ?? "",
+        securityClassification: "standard_input",
+        validationRules: {
+          requireBackendVerification: true,
+          confirmButtonLabel: "Submit Selection",
+          cancelButtonLabel: "Cancel",
+        },
+        requiredFields: [],
+      };
+
+    case "visual_demo_popup":
+      return {
+        title: opts.title || "Choose Visual Preview",
+        explanation:
+          opts.explanation || "Inspect the verified visual previews below and select your preferred design.",
+        securityClassification: "standard_input",
+        validationRules: {
+          requireBackendVerification: true,
+          confirmButtonLabel: "Use Selected Design",
+          cancelButtonLabel: "Cancel",
+        },
+        requiredFields: [],
+      };
   }
+}
+
+export interface PersistedPopupRequestRecord {
+  id: string;
+  requestId: string;
+  ownerId: string;
+  sessionId: string;
+  conversationId: string | null;
+  toolCallId: string | null;
+  toolName: string;
+  popupType: ErenPopupType;
+  status: "pending" | "submitted" | "skipped" | "cancelled" | "expired" | "failed";
+  requestPayload: Record<string, unknown>;
+  responsePayload: Record<string, unknown> | null;
+  responseFingerprint: string | null;
+  executionCount: number;
+  expiresAt: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const popupLockQueues = new Map<string, Promise<void>>();
+
+export async function runWithPopupRequestLock<T>(
+  requestId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = popupLockQueues.get(requestId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  popupLockQueues.set(requestId, current);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (popupLockQueues.get(requestId) === current) {
+      popupLockQueues.delete(requestId);
+    }
+  }
+}
+
+function mapDbPopupRow(row: typeof erenPopupRequestsTable.$inferSelect): PersistedPopupRequestRecord {
+  return {
+    id: row.id,
+    requestId: row.requestId,
+    ownerId: row.ownerId,
+    sessionId: row.sessionId,
+    conversationId: row.conversationId ?? null,
+    toolCallId: row.toolCallId ?? null,
+    toolName: row.toolName,
+    popupType: row.popupType as ErenPopupType,
+    status: row.status as PersistedPopupRequestRecord["status"],
+    requestPayload:
+      row.requestPayload && typeof row.requestPayload === "object"
+        ? (row.requestPayload as Record<string, unknown>)
+        : {},
+    responsePayload:
+      row.responsePayload && typeof row.responsePayload === "object"
+        ? (row.responsePayload as Record<string, unknown>)
+        : null,
+    responseFingerprint: row.responseFingerprint ?? null,
+    executionCount: typeof row.executionCount === "number" ? row.executionCount : 0,
+    expiresAt: row.expiresAt ? new Date(row.expiresAt).toISOString() : null,
+    resolvedAt: row.resolvedAt ? new Date(row.resolvedAt).toISOString() : null,
+    createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : new Date().toISOString(),
+    updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function registerPopupRequestRecord(input: {
+  requestId: string;
+  ownerId: string;
+  sessionId: string;
+  conversationId?: string;
+  toolCallId?: string;
+  toolName: string;
+  popupType: ErenPopupType;
+  requestPayload: Record<string, unknown>;
+  expiresAt?: string;
+}): Promise<PersistedPopupRequestRecord> {
+  const now = new Date();
+  const expiresAtDate =
+    input.expiresAt && Number.isFinite(Date.parse(input.expiresAt))
+      ? new Date(input.expiresAt)
+      : new Date(Date.now() + 10 * 60 * 1000);
+
+  const [existing] = await db
+    .select()
+    .from(erenPopupRequestsTable)
+    .where(eq(erenPopupRequestsTable.requestId, input.requestId))
+    .limit(1);
+
+  if (existing) {
+    throw new PopupContractError(
+      `Duplicate popup request_id '${input.requestId}' rejected. Each popup invocation requires a unique request_id.`,
+      409,
+      "duplicate_request_id",
+    );
+  }
+
+  try {
+    const [inserted] = await db
+      .insert(erenPopupRequestsTable)
+      .values({
+        id: input.requestId,
+        requestId: input.requestId,
+        ownerId: input.ownerId,
+        sessionId: input.sessionId,
+        conversationId: input.conversationId ?? null,
+        toolCallId: input.toolCallId ?? null,
+        toolName: input.toolName,
+        popupType: input.popupType,
+        status: "pending",
+        requestPayload: input.requestPayload,
+        responsePayload: null,
+        responseFingerprint: null,
+        executionCount: 0,
+        expiresAt: expiresAtDate,
+        resolvedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+    return mapDbPopupRow(inserted);
+  } catch (err: any) {
+    if (err?.code === "23505") {
+      throw new PopupContractError(
+        `Duplicate popup request_id '${input.requestId}' rejected.`,
+        409,
+        "duplicate_request_id",
+      );
+    }
+    throw err;
+  }
+}
+
+export async function getPopupRequestRecord(
+  requestId: string,
+): Promise<PersistedPopupRequestRecord | null> {
+  if (!requestId.trim()) return null;
+  const [row] = await db
+    .select()
+    .from(erenPopupRequestsTable)
+    .where(eq(erenPopupRequestsTable.requestId, requestId.trim()))
+    .limit(1);
+  return row ? mapDbPopupRow(row) : null;
+}
+
+export async function updatePopupRequestRecord(input: {
+  requestId: string;
+  status: PersistedPopupRequestRecord["status"];
+  responsePayload?: Record<string, unknown> | null;
+  responseFingerprint?: string | null;
+  executionCount?: number;
+  resolvedAt?: string | null;
+}): Promise<PersistedPopupRequestRecord | null> {
+  const now = new Date();
+  const [updated] = await db
+    .update(erenPopupRequestsTable)
+    .set({
+      status: input.status,
+      ...(input.responsePayload !== undefined ? { responsePayload: input.responsePayload } : {}),
+      ...(input.responseFingerprint !== undefined
+        ? { responseFingerprint: input.responseFingerprint }
+        : {}),
+      ...(typeof input.executionCount === "number"
+        ? { executionCount: input.executionCount }
+        : {}),
+      ...(input.resolvedAt !== undefined
+        ? { resolvedAt: input.resolvedAt ? new Date(input.resolvedAt) : null }
+        : {}),
+      updatedAt: now,
+    })
+    .where(eq(erenPopupRequestsTable.requestId, input.requestId))
+    .returning();
+  return updated ? mapDbPopupRow(updated) : null;
+}
+
+export async function listSessionPopupRequests(
+  ownerId: string,
+  sessionId: string,
+): Promise<PersistedPopupRequestRecord[]> {
+  const rows = await db
+    .select()
+    .from(erenPopupRequestsTable)
+    .where(
+      and(
+        eq(erenPopupRequestsTable.ownerId, ownerId),
+        eq(erenPopupRequestsTable.sessionId, sessionId),
+      ),
+    )
+    .orderBy(desc(erenPopupRequestsTable.createdAt))
+    .limit(50);
+  return rows.map(mapDbPopupRow);
 }
 
 async function safeQuery<T>(promise: Promise<T>, fallback: T): Promise<T> {
@@ -1017,7 +1300,134 @@ const EXPLICIT_GEMINI_OR_PROVIDER_REQUEST_RE =
   /\b(?:connect|configure|set\s*up|setup|link|enable|add)\s+(?:my\s+|to\s+)?(?:gemini|groq|openai|anthropic|ai\s+(?:model|provider))\b/i;
 
 const EXPLICIT_ANDROID_PAIR_REQUEST_RE =
-  /\b(?:pair|connect|link|set\s*up|setup|attach)\s+(?:my\s+|an?\s+)?(?:android\s+(?:phone|device|emulator|host)|phone|mobile\s+device)\b/i;
+  /\b(?:pair|pairing|link|attach)\b.*\b(?:android(?:\s+(?:phone|device|emulator|host))?|phone|mobile\s+device)\b|\b(?:connect|set\s*up|setup)\s+(?:my\s+|an?\s+)?(?:android\s+(?:phone|device|emulator|host)|android\s+device\s+host)\b|\b(?:android(?:\s+device)?\s+pairing|live\s+cockpit\s*(?:->|to)?\s*android)\b.*\b(?:pop[\s_-]?up|popup|modal|open|show|kholo|dikhao|do)?\b|\b(?:open|show|trigger|kholo|dikhao)\b.*\b(?:android(?:\s+device)?\s+pairing|pairing\s+(?:pop[\s_-]?up|popup|modal))\b/i;
+
+const EXPLICIT_GENERIC_UI_POPUP_RE =
+  /(?:\b(?:pop[\s_-]?up|modal)\b.*\b(?:do|de|dedo|de\s+do|dijiye|chahiye|kholo|khol\s+do|dikhao|open|show|trigger|launch|display|send|give|bhejo|ui\s+me(?:in)?)\b|\b(?:open|show|trigger|launch|display|kholo|dikhao|give|send|ui\s+me(?:in)?)\b.*\b(?:pop[\s_-]?up|modal)\b|^\s*(?:ui\s+me(?:in)?\s+)?(?:[\w\s]{0,30}\s+)?(?:pop[\s_-]?up|modal)\s*(?:do|de\s+do|de|dedo|kholo|dikhao|bhejo|please)?[!.?\s]*$)/i;
+
+export interface InferredPopupHint {
+  popupType: ErenPopupType;
+  provider?: string;
+  capabilityId?: string;
+  relatedTool?: string;
+  reason: string;
+}
+
+function inferPopupHintFromText(text: string): InferredPopupHint | null {
+  const clean = text.trim();
+  if (!clean) return null;
+
+  if (
+    /\b(?:android\s+(?:device|phone|host|pairing|emulator)|device\s+pairing|live\s+cockpit|artemis|adb\s+(?:device|pairing|host)|pair\s+(?:my\s+)?(?:android|phone))\b/i.test(
+      clean,
+    )
+  ) {
+    return {
+      popupType: "android_device_pairing",
+      provider: "android_device_host",
+      capabilityId: "eren.get_connected_devices",
+      relatedTool: "get_connected_devices",
+      reason: "Requesting Android Device Host pairing popup in the UI.",
+    };
+  }
+  if (
+    /\b(?:api[\s_-]?key|gemini\s+key|groq\s+key|openai\s+key|anthropic\s+key|key\s+vault)\b/i.test(
+      clean,
+    )
+  ) {
+    const provider = /\bgroq\b/i.test(clean)
+      ? "groq"
+      : /\bopenai\b/i.test(clean)
+        ? "openai"
+        : /\banthropic|claude\b/i.test(clean)
+          ? "anthropic"
+          : "gemini";
+    return {
+      popupType: "api_key_config",
+      provider,
+      reason: `Requesting secure ${provider.toUpperCase()} API key configuration popup in the UI.`,
+    };
+  }
+  if (/\bmcp(?:\s+server|\s+config|\s+tool)?\b/i.test(clean)) {
+    return {
+      popupType: "mcp_server_config",
+      provider: "mcp",
+      relatedTool: "execute_mcp_tool",
+      reason: "Requesting MCP server configuration popup in the UI.",
+    };
+  }
+  if (
+    /\b(?:oauth|google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram\s+professional)\b/i.test(
+      clean,
+    )
+  ) {
+    const provider = /\binstagram/i.test(clean)
+      ? "instagram_professional"
+      : "google_workspace";
+    return {
+      popupType: "oauth_authorization",
+      provider,
+      reason: `Requesting ${provider} authorization popup in the UI.`,
+    };
+  }
+  if (/\bcloud\s+browser\b/i.test(clean)) {
+    return {
+      popupType: "cloud_browser_config",
+      provider: "cloud_browser",
+      relatedTool: "cloud_browser",
+      reason: "Requesting Cloud Browser configuration popup in the UI.",
+    };
+  }
+  if (/\b(?:diagnostics?|health\s+check)\b/i.test(clean)) {
+    return {
+      popupType: "connection_diagnostics",
+      provider: "diagnostics",
+      reason: "Requesting live connection diagnostics popup in the UI.",
+    };
+  }
+  if (/\b(?:feature\s+settings|key\s+rotation|fallback\s+settings)\b/i.test(clean)) {
+    return {
+      popupType: "feature_settings",
+      provider: "key_vault",
+      reason: "Requesting Eren feature settings popup in the UI.",
+    };
+  }
+  return null;
+}
+
+export function inferPopupTypeFromContext(input: {
+  prompt: string;
+  priorTurnsSummary?: string;
+  resolvedPopups?: ErenPopupResolution[];
+}): InferredPopupHint | null {
+  const fromPrompt = inferPopupHintFromText(input.prompt);
+  if (fromPrompt) return fromPrompt;
+
+  if (input.priorTurnsSummary && input.priorTurnsSummary.trim()) {
+    const turnSegments = input.priorTurnsSummary
+      .split(/---\s*Turn\s+\d+\s*---/i)
+      .map((seg) => seg.trim())
+      .filter(Boolean);
+    for (let i = turnSegments.length - 1; i >= 0; i -= 1) {
+      const match = inferPopupHintFromText(turnSegments[i]);
+      if (match) return match;
+    }
+    const wholePrior = inferPopupHintFromText(input.priorTurnsSummary);
+    if (wholePrior) return wholePrior;
+  }
+
+  if (Array.isArray(input.resolvedPopups) && input.resolvedPopups.length > 0) {
+    const latest = input.resolvedPopups[input.resolvedPopups.length - 1];
+    if (latest?.popupType) {
+      return {
+        popupType: latest.popupType,
+        reason: `Requesting ${latest.popupType} popup in the UI.`,
+      };
+    }
+  }
+
+  return null;
+}
 
 const EXPLICIT_MCP_CONNECT_REQUEST_RE =
   /\b(?:connect|add|configure|set\s*up|setup|register)\s+(?:an?\s+|my\s+)?mcp(?:\s+server)?\b/i;
@@ -1099,7 +1509,7 @@ export async function evaluateContextualPopupForPrompt(input: {
       }),
       true,
     );
-    reasons.push(`Opening secure ${prov.toUpperCase()} API key configuration.`);
+    reasons.push(`Requesting secure ${prov.toUpperCase()} API key configuration popup in the UI.`);
   } else if (EXPLICIT_GEMINI_OR_PROVIDER_REQUEST_RE.test(prompt)) {
     const prov = /\bgroq\b/i.test(prompt)
       ? "groq"
@@ -1117,7 +1527,7 @@ export async function evaluateContextualPopupForPrompt(input: {
       }),
       true,
     );
-    reasons.push(`Opening ${prov} provider connection setup.`);
+    reasons.push(`Requesting ${prov} provider connection popup in the UI.`);
   }
 
   if (EXPLICIT_ANDROID_PAIR_REQUEST_RE.test(prompt)) {
@@ -1125,12 +1535,14 @@ export async function evaluateContextualPopupForPrompt(input: {
       buildPopupRequest({
         popupType: "android_device_pairing",
         provider: "android_device_host",
+        capabilityId: "eren.get_connected_devices",
+        relatedTool: "get_connected_devices",
         originalTaskId: session.id,
         triggerSource: "user_request",
       }),
       true,
     );
-    reasons.push("Opening Android Device Host pairing.");
+    reasons.push("Requesting Android Device Host pairing popup in the UI.");
   }
 
   if (EXPLICIT_MCP_CONNECT_REQUEST_RE.test(prompt)) {
@@ -1143,7 +1555,7 @@ export async function evaluateContextualPopupForPrompt(input: {
       }),
       true,
     );
-    reasons.push("Opening MCP server configuration.");
+    reasons.push("Requesting MCP server configuration popup in the UI.");
   }
 
   if (EXPLICIT_OAUTH_REQUEST_RE.test(prompt)) {
@@ -1170,7 +1582,7 @@ export async function evaluateContextualPopupForPrompt(input: {
         }),
         true,
       );
-      reasons.push(`Opening authorization for ${prov}.`);
+      reasons.push(`Requesting authorization popup for ${prov} in the UI.`);
     }
   }
 
@@ -1184,7 +1596,7 @@ export async function evaluateContextualPopupForPrompt(input: {
       }),
       true,
     );
-    reasons.push("Opening Cloud Browser configuration.");
+    reasons.push("Requesting Cloud Browser configuration popup in the UI.");
   }
 
   if (EXPLICIT_DIAGNOSTICS_REQUEST_RE.test(prompt)) {
@@ -1201,7 +1613,7 @@ export async function evaluateContextualPopupForPrompt(input: {
       }),
       true,
     );
-    reasons.push("Opening live connection diagnostics.");
+    reasons.push("Requesting live connection diagnostics popup in the UI.");
   }
 
   if (EXPLICIT_FEATURE_SETTINGS_RE.test(prompt)) {
@@ -1214,7 +1626,7 @@ export async function evaluateContextualPopupForPrompt(input: {
       }),
       true,
     );
-    reasons.push("Opening Eren feature settings.");
+    reasons.push("Requesting Eren feature settings popup in the UI.");
   }
 
   if (EXPLICIT_WORKFLOW_CONFIG_RE.test(prompt)) {
@@ -1227,7 +1639,38 @@ export async function evaluateContextualPopupForPrompt(input: {
       }),
       true,
     );
-    reasons.push("Opening autonomous workflow configuration.");
+    reasons.push("Requesting autonomous workflow configuration popup in the UI.");
+  }
+
+  // 1b. Explicit generic UI popup request (e.g. "Ui me pop-up do", "open popup") inferred from prompt or prior conversation turns
+  if (queue.length === 0 && EXPLICIT_GENERIC_UI_POPUP_RE.test(prompt)) {
+    const inferred = inferPopupTypeFromContext({
+      prompt,
+      priorTurnsSummary: session.priorTurnsSummary,
+      resolvedPopups: session.resolvedPopups,
+    });
+    if (inferred) {
+      pushUnique(
+        buildPopupRequest({
+          popupType: inferred.popupType,
+          ...(inferred.provider ? { provider: inferred.provider } : {}),
+          ...(inferred.capabilityId ? { capabilityId: inferred.capabilityId } : {}),
+          ...(inferred.relatedTool ? { relatedTool: inferred.relatedTool } : {}),
+          ...(inferred.popupType === "connection_diagnostics"
+            ? {
+                diagnosticsContext: {
+                  checkedAt: liveStatus.checkedAt,
+                  subsystems: liveStatus.subsystems,
+                },
+              }
+            : {}),
+          originalTaskId: session.id,
+          triggerSource: "user_request",
+        }),
+        true,
+      );
+      reasons.push(inferred.reason);
+    }
   }
 
   // 2. Capability preflight checks for actionable execution requests
