@@ -299,3 +299,252 @@ test('EREN Phase 7 UI: ErenLivePreviewPanel displays dev-server lifecycle teleme
   assert.match(crashedHtml, /Restarts: 2/);
   assert.match(crashedHtml, /PORT_MISMATCH \(expected 4124, bound 3000\)/);
 });
+
+test('EREN Phase 8 UI: renders Back/Forward/Fullscreen controls, Install Deps action, Stale banner, and Diagnostics tab', () => {
+  const missingDepsHtml = renderToStaticMarkup(
+    createElement(ErenLivePreviewPanel, {
+      open: true,
+      projectId: 'proj-p8-deps',
+      userId: 'user-1',
+      onDismiss: () => undefined,
+      testInitialState: {
+        token: 'tok-p8-deps',
+        tab: 'preview',
+        isFullscreen: true,
+        info: {
+          projectId: 'proj-p8-deps',
+          hasEntryFile: false,
+          entryFiles: [],
+          defaultEntryPath: null,
+          hasDevScript: true,
+          hasStartScript: false,
+          devScriptName: 'dev',
+          terminalMode: 'shell',
+          runtime: {
+            framework: 'vite-react',
+            frameworkLabel: 'React + Vite',
+            appKind: 'spa',
+            packageManager: 'pnpm',
+            rootSubdir: 'web',
+            hmrSupported: true,
+            missingDependencies: true,
+            missingDependencyReason: 'node_modules missing in web',
+            installCommand: 'pnpm install',
+          },
+          diagnostics: {
+            framework: 'vite-react',
+            frameworkLabel: 'React + Vite',
+            appKind: 'spa',
+            packageManager: 'pnpm',
+            rootSubdir: 'web',
+            hmrSupported: true,
+            missingDependencies: true,
+            missingDependencyReason: 'node_modules missing in web',
+            installCommand: 'pnpm install',
+          },
+          devServer: {
+            running: false,
+            name: null,
+            port: null,
+            startedAt: null,
+            state: 'stopped',
+            healthStatus: 'dead',
+          },
+        },
+      },
+    }),
+  );
+
+  assert.match(missingDepsHtml, /is-fullscreen/);
+  assert.match(missingDepsHtml, /data-testid="button-eren-preview-back"/);
+  assert.match(missingDepsHtml, /data-testid="button-eren-preview-forward"/);
+  assert.match(missingDepsHtml, /data-testid="button-eren-preview-fullscreen"/);
+  assert.match(missingDepsHtml, /data-testid="tab-eren-preview-diagnostics"/);
+  assert.match(missingDepsHtml, /data-testid="badge-eren-diagnostics-issues"/);
+  assert.match(missingDepsHtml, /data-testid="eren-preview-runtime-badge"/);
+  assert.match(missingDepsHtml, /React \+ Vite/);
+  assert.match(missingDepsHtml, /data-testid="button-eren-devserver-install"/);
+  assert.match(missingDepsHtml, /data-testid="button-eren-empty-install"/);
+  assert.match(missingDepsHtml, /pnpm install/);
+
+  const diagHtml = renderToStaticMarkup(
+    createElement(ErenLivePreviewPanel, {
+      open: true,
+      projectId: 'proj-p8-diag',
+      userId: 'user-1',
+      onDismiss: () => undefined,
+      onAskErenToFix: () => undefined,
+      testInitialState: {
+        token: 'tok-p8-diag',
+        tab: 'diagnostics',
+        status: 'error',
+        consoleEntries: [
+          {
+            id: 'net-1',
+            level: 'error',
+            kind: 'network_error',
+            message: 'HTTP 502 Bad Gateway',
+            url: '/api/users',
+            timestamp: 2000,
+          },
+        ],
+        info: {
+          projectId: 'proj-p8-diag',
+          hasEntryFile: true,
+          entryFiles: ['index.html'],
+          defaultEntryPath: 'index.html',
+          hasDevScript: true,
+          hasStartScript: true,
+          devScriptName: 'dev',
+          terminalMode: 'shell',
+          runtime: {
+            framework: 'fullstack',
+            frameworkLabel: 'Full-Stack Web',
+            appKind: 'fullstack',
+            packageManager: 'npm',
+            rootSubdir: 'frontend',
+            backendSubdir: 'backend',
+            isFullStack: true,
+            hmrSupported: true,
+          },
+          diagnostics: {
+            framework: 'fullstack',
+            frameworkLabel: 'Full-Stack Web',
+            appKind: 'fullstack',
+            packageManager: 'npm',
+            rootSubdir: 'frontend',
+            backendSubdir: 'backend',
+            isFullStack: true,
+            hmrSupported: true,
+            httpHealthStatus: 'healthy',
+            httpStatusCode: 200,
+            latencyMs: 14,
+            wsStatus: 'connected',
+            wsActiveConnections: 1,
+            stale: true,
+            staleReason: 'vite.config.ts changed; restart preview server',
+            actionableError: 'Backend /api/users returned 502',
+            recoveryHint: 'Restart server and verify backend health',
+            backendProcess: {
+              name: 'eren-preview-backend',
+              port: 4510,
+              running: true,
+              state: 'listening',
+              healthStatus: 'healthy',
+            },
+          },
+          devServer: {
+            running: true,
+            name: 'eren-preview-frontend',
+            port: 4511,
+            startedAt: 1730000000000,
+            state: 'listening',
+            healthStatus: 'healthy',
+            httpHealthStatus: 'healthy',
+            lastHealthLatencyMs: 14,
+            wsStatus: 'connected',
+            wsActiveConnections: 1,
+            staleReason: 'vite.config.ts changed; restart preview server',
+            pid: 9100,
+            restartCount: 0,
+            logs: ['VITE ready in 210 ms', 'Backend /api mounted on 4510'],
+          },
+        },
+      },
+    }),
+  );
+
+  assert.match(diagHtml, /data-testid="panel-eren-preview-diagnostics"/);
+  assert.match(diagHtml, /data-testid="eren-devserver-stale"/);
+  assert.match(diagHtml, /data-testid="button-eren-devserver-restart"/);
+  assert.match(diagHtml, /Restart \(Stale\)/);
+  assert.match(diagHtml, /data-testid="eren-diagnostics-alert"/);
+  assert.match(diagHtml, /Backend \/api\/users returned 502/);
+  assert.match(diagHtml, /Full-Stack Backend/);
+  assert.match(diagHtml, /Running \(port 4510\)/);
+  assert.match(diagHtml, /Latency: 14 ms/);
+  assert.match(diagHtml, /Failed Network Requests \(1\)/);
+  assert.match(diagHtml, /HTTP 502 Bad Gateway \(\/api\/users\)/);
+  assert.match(diagHtml, /VITE ready in 210 ms/);
+  assert.match(diagHtml, /data-testid="button-eren-diagnostics-ask-fix"/);
+});
+
+test('EREN Phase 8 human-preview fix: uncompiled dev project with root index.html waits for dev server gate unless built output exists', () => {
+  const unbuiltViteHtml = renderToStaticMarkup(
+    createElement(ErenLivePreviewPanel, {
+      open: true,
+      projectId: 'proj-vite-boot',
+      userId: 'user-1',
+      onDismiss: () => undefined,
+      testInitialState: {
+        token: 'tok-vite-boot',
+        tab: 'preview',
+        status: 'loading',
+        info: {
+          projectId: 'proj-vite-boot',
+          hasEntryFile: true,
+          entryFiles: ['index.html'],
+          defaultEntryPath: 'index.html',
+          hasDevScript: true,
+          hasStartScript: false,
+          devScriptName: 'dev',
+          terminalMode: 'shell',
+          runtime: {
+            framework: 'vite-react',
+            frameworkLabel: 'React + Vite',
+            appKind: 'spa',
+            hasBuildOutput: false,
+            buildOutputDir: null,
+          },
+          devServer: {
+            running: false,
+            state: 'stopped',
+            healthStatus: 'dead',
+          },
+        },
+      },
+    }),
+  );
+
+  assert.match(unbuiltViteHtml, /data-testid="eren-preview-needs-devserver"/);
+  assert.doesNotMatch(unbuiltViteHtml, /data-testid="iframe-eren-preview"/);
+
+  const builtViteHtml = renderToStaticMarkup(
+    createElement(ErenLivePreviewPanel, {
+      open: true,
+      projectId: 'proj-vite-built',
+      userId: 'user-1',
+      onDismiss: () => undefined,
+      testInitialState: {
+        token: 'tok-vite-built',
+        tab: 'preview',
+        status: 'live',
+        info: {
+          projectId: 'proj-vite-built',
+          hasEntryFile: true,
+          entryFiles: ['dist/index.html', 'index.html'],
+          defaultEntryPath: 'dist/index.html',
+          hasDevScript: true,
+          hasStartScript: false,
+          devScriptName: 'dev',
+          terminalMode: 'shell',
+          runtime: {
+            framework: 'vite-react',
+            frameworkLabel: 'React + Vite',
+            appKind: 'spa',
+            hasBuildOutput: true,
+            buildOutputDir: 'dist',
+          },
+          devServer: {
+            running: false,
+            state: 'stopped',
+            healthStatus: 'dead',
+          },
+        },
+      },
+    }),
+  );
+
+  assert.match(builtViteHtml, /data-testid="iframe-eren-preview"/);
+});
+
