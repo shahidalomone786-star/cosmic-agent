@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppIcon } from '../icons';
+import { getStoredSessionToken } from '@/lib/session-token';
 
 export type ErenPopupType =
   | 'api_key_config'
@@ -14,7 +15,56 @@ export type ErenPopupType =
   | 'workflow_config'
   | 'connection_diagnostics'
   | 'error_resolution'
-  | 'feature_settings';
+  | 'feature_settings'
+  | 'question_popup'
+  | 'visual_demo_popup';
+
+export interface ErenQuestionOption {
+  id: string;
+  label: string;
+  value: string;
+}
+
+export interface ErenQuestionPopupPayload {
+  request_id: string;
+  question: string;
+  explanation: string;
+  options: ErenQuestionOption[];
+  allow_other: boolean;
+  allow_skip: boolean;
+  selection_mode: 'single' | 'multiple';
+  expires_in_ms?: number;
+}
+
+export interface ErenVisualDemoPreviewItem {
+  id: string;
+  title: string;
+  description: string;
+  image_url?: string;
+  asset_ref?: string;
+  asset_kind?:
+    | 'screenshot'
+    | 'html_preview'
+    | 'project_asset'
+    | 'verified_url'
+    | 'generated_design';
+  html_preview?: {
+    html: string;
+    css?: string;
+  };
+  resolved_src?: string;
+  verified_hash?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface ErenVisualDemoPopupPayload {
+  request_id: string;
+  title: string;
+  description: string;
+  previews: ErenVisualDemoPreviewItem[];
+  expires_in_ms?: number;
+}
 
 export type ErenPopupSecurityClassification =
   | 'secret_credential'
@@ -23,6 +73,17 @@ export type ErenPopupSecurityClassification =
   | 'approval_gate'
   | 'standard_input'
   | 'diagnostic';
+
+export type ErenPopupLifecycleStage =
+  | 'REQUESTED'
+  | 'EMITTED'
+  | 'RECEIVED'
+  | 'RENDERED'
+  | 'SUBMITTED'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'FAILED'
+  | 'EXPIRED';
 
 export interface ErenPopupFieldOption {
   value: string;
@@ -50,11 +111,16 @@ export interface ErenPopupField {
 }
 
 export interface ErenPopupRequest {
+  requestId?: string;
   popupId: string;
   popupType: ErenPopupType;
   title: string;
+  description?: string;
   explanation: string;
   requiredFields: ErenPopupField[];
+  questionPayload?: ErenQuestionPopupPayload;
+  visualDemoPayload?: ErenVisualDemoPopupPayload;
+  conversationId?: string;
   validationRules?: {
     requireBackendVerification?: boolean;
     requireExplicitConsent?: boolean;
@@ -62,6 +128,7 @@ export interface ErenPopupRequest {
     cancelButtonLabel?: string;
   };
   securityClassification: ErenPopupSecurityClassification;
+  relatedCapability?: string;
   relatedTool?: string;
   capabilityId?: string;
   provider?: string;
@@ -82,15 +149,29 @@ export interface ErenPopupRequest {
     | 'user_trigger';
   metadata?: Record<string, unknown>;
   requestedAt: string;
+  expiresAt?: string;
+  cancelledAt?: string;
+  lifecycleState?: ErenPopupLifecycleStage;
+  lifecycleTimestamps?: Partial<Record<ErenPopupLifecycleStage, string>>;
+  renderError?: string;
 }
 
 export interface ErenPopupResolution {
+  requestId?: string;
   popupId: string;
   popupType: ErenPopupType;
-  status: 'completed' | 'cancelled' | 'failed';
+  status: 'completed' | 'submitted' | 'skipped' | 'cancelled' | 'failed';
   verified: boolean;
   summary: string;
   unavailableReason?: string;
+  selected_option_id?: string | null;
+  selected_option_ids?: string[];
+  selected_value?: string | string[] | null;
+  other_text?: string;
+  selected_preview_id?: string | null;
+  duplicate?: boolean;
+  alreadyResolved?: boolean;
+  executionCount?: number;
   result?: Record<string, unknown>;
   resolvedAt?: string;
 }
@@ -170,21 +251,12 @@ export interface ErenLiveStatusSnapshot {
   };
 }
 
-const COSMIC_SESSION_STORAGE_KEY = 'cosmic_session_token';
-
 function buildPopupAuthHeaders(
   authToken?: string | null,
   extra?: Record<string, string>,
 ): Record<string, string> {
   const headers: Record<string, string> = { ...(extra ?? {}) };
-  let effectiveToken = authToken?.trim() || '';
-  if (!effectiveToken && typeof window !== 'undefined') {
-    try {
-      effectiveToken = window.localStorage.getItem(COSMIC_SESSION_STORAGE_KEY)?.trim() || '';
-    } catch {
-      effectiveToken = '';
-    }
-  }
+  const effectiveToken = authToken?.trim() || getStoredSessionToken()?.trim() || '';
   if (effectiveToken) {
     headers['x-cosmic-session'] = effectiveToken;
     headers.Authorization = `Bearer ${effectiveToken}`;
@@ -702,6 +774,10 @@ export interface ErenContextualPopupModalProps {
   authToken?: string | null;
   submitting?: boolean;
   onResolve: (resolution: ErenPopupResolution) => Promise<void> | void;
+  onLifecycleAck?: (
+    stage: 'RENDERED' | 'RENDER_FAILED' | 'SUBMITTED',
+    error?: string,
+  ) => void | Promise<void>;
   onMinimize?: () => void;
   onSwitchPopup?: (nextPopup: ErenPopupRequest) => void;
 }
@@ -713,6 +789,7 @@ export function ErenContextualPopupModal({
   authToken,
   submitting = false,
   onResolve,
+  onLifecycleAck,
   onMinimize,
   onSwitchPopup,
 }: ErenContextualPopupModalProps) {
@@ -725,30 +802,113 @@ export function ErenContextualPopupModal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [liveDiagnostics, setLiveDiagnostics] = useState<ErenLiveStatusSnapshot | null>(null);
+  const [pairingPhase, setPairingPhase] = useState<'loading' | 'ready' | 'error' | 'expired'>('loading');
+  const [pairingError, setPairingError] = useState<string | null>(null);
   const [pairingInfo, setPairingInfo] = useState<{
     pairingCode: string;
     hostName?: string;
     commandHint?: string;
     expiresAt?: string;
   } | null>(null);
+  const [hostStatus, setHostStatus] = useState<{
+    connectedHosts: number;
+    hosts: Array<{ id: string; hostName?: string; name?: string; status: string }>;
+    onlineDevicesCount: number;
+    totalDevicesCount: number;
+    reconnecting: boolean;
+    everConnected: boolean;
+    lastCheckedAt?: string;
+  }>({
+    connectedHosts: 0,
+    hosts: [],
+    onlineDevicesCount: 0,
+    totalDevicesCount: 0,
+    reconnecting: false,
+    everConnected: false,
+  });
   const [detectedOnlineDevice, setDetectedOnlineDevice] = useState<{
     id: string;
     model: string;
     serialMasked?: string;
   } | null>(null);
+  const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([]);
+  const [otherSelected, setOtherSelected] = useState(false);
+  const [otherText, setOtherText] = useState('');
+  const [selectedPreviewId, setSelectedPreviewId] = useState<string | null>(null);
+  const [brokenPreviewIds, setBrokenPreviewIds] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const optionButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const previewCardRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const otherInputRef = useRef<HTMLInputElement | null>(null);
   const resolvedOnceRef = useRef(false);
+  const renderedAckIdRef = useRef<string | null>(null);
+  const prevPopupKeyRef = useRef<string>(popup.requestId || popup.popupId);
 
   useEffect(() => {
     setActivePopup(popup);
+    const nextKey = popup.requestId || popup.popupId;
+    if (prevPopupKeyRef.current === nextKey) {
+      return;
+    }
+    prevPopupKeyRef.current = nextKey;
     setValues(buildInitialFieldState(popup));
     setVisibleSecrets({});
+    setSelectedOptionIds([]);
+    setOtherSelected(false);
+    setOtherText('');
+    setSelectedPreviewId(null);
+    setBrokenPreviewIds({});
+    optionButtonRefs.current = [];
+    previewCardRefs.current = [];
     setPhase('idle');
     setErrorMessage(null);
     setStatusMessage(null);
+    setPairingPhase('loading');
+    setPairingError(null);
     setPairingInfo(null);
+    setHostStatus({
+      connectedHosts: 0,
+      hosts: [],
+      onlineDevicesCount: 0,
+      totalDevicesCount: 0,
+      reconnecting: false,
+      everConnected: false,
+    });
     setDetectedOnlineDevice(null);
     resolvedOnceRef.current = false;
   }, [popup]);
+
+  // Confirm modal actually rendered in the DOM for execution-honesty lifecycle tracking
+  useEffect(() => {
+    const ackKey = popup.requestId || popup.popupId;
+    if (!ackKey || renderedAckIdRef.current === ackKey) return;
+    renderedAckIdRef.current = ackKey;
+    try {
+      void onLifecycleAck?.('RENDERED');
+    } catch (err) {
+      void onLifecycleAck?.(
+        'RENDER_FAILED',
+        err instanceof Error ? err.message : 'Popup render acknowledgement failed.',
+      );
+    }
+  }, [onLifecycleAck, popup.popupId, popup.requestId]);
+
+  useEffect(() => {
+    if (!activePopup.expiresAt) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activePopup.expiresAt, activePopup.requestId, activePopup.popupId]);
+
+  const isPopupExpired = useMemo(() => {
+    if (activePopup.lifecycleState === 'EXPIRED') return true;
+    if (activePopup.expiresAt && Number.isFinite(Date.parse(activePopup.expiresAt))) {
+      return nowMs > Date.parse(activePopup.expiresAt);
+    }
+    return false;
+  }, [activePopup.expiresAt, activePopup.lifecycleState, nowMs]);
 
   const clearSensitiveFields = useCallback(() => {
     setValues((prev) => {
@@ -788,9 +948,67 @@ export function ErenContextualPopupModal({
     }
   }, [apiBase, authToken]);
 
+  const pollAndroidHostsOnce = useCallback(async () => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const res = await fetch(`${apiBase}/api/eren/android/hosts`, {
+        headers: buildPopupAuthHeaders(authToken),
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        hosts?: Array<{ id: string; hostName?: string; name?: string; status: string }>;
+        devices?: Array<{
+          id: string;
+          model: string;
+          serialMasked?: string;
+          connectionState?: string;
+        }>;
+      };
+      const hosts = data.hosts ?? [];
+      const devices = data.devices ?? [];
+      const connectedHosts = hosts.filter(
+        (h) => h.status === 'online' || h.status === 'connected',
+      );
+      const onlineDevices = devices.filter(
+        (d) => d.connectionState === 'online' || d.connectionState === 'busy',
+      );
+      const online = onlineDevices[0] ?? null;
+      setDetectedOnlineDevice(
+        online
+          ? {
+              id: online.id,
+              model: online.model,
+              serialMasked: online.serialMasked,
+            }
+          : null,
+      );
+      setHostStatus((prev) => {
+        const hasConnectionNow = connectedHosts.length > 0 || onlineDevices.length > 0;
+        const everConnected = prev.everConnected || hasConnectionNow;
+        const reconnecting = prev.everConnected && !hasConnectionNow;
+        return {
+          connectedHosts: connectedHosts.length,
+          hosts,
+          onlineDevicesCount: onlineDevices.length,
+          totalDevicesCount: devices.length,
+          reconnecting,
+          everConnected,
+          lastCheckedAt: new Date().toISOString(),
+        };
+      });
+      return { hosts, devices, online };
+    } catch {
+      return null;
+    }
+  }, [apiBase, authToken]);
+
   const startAndroidPairingCode = useCallback(
     async (hostNameHint?: string) => {
       if (typeof window === 'undefined') return;
+      setPairingPhase('loading');
+      setPairingError(null);
       try {
         const res = await fetch(`${apiBase}/api/eren/android/hosts/pair`, {
           method: 'POST',
@@ -802,7 +1020,10 @@ export function ErenContextualPopupModal({
         });
         if (!res.ok) {
           const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-          setErrorMessage(errJson.error || 'Could not generate Android pairing code.');
+          const msg = errJson.error || 'Could not generate Android pairing code.';
+          setPairingPhase('error');
+          setPairingError(msg);
+          setErrorMessage(msg);
           return;
         }
         const data = (await res.json()) as {
@@ -814,23 +1035,46 @@ export function ErenContextualPopupModal({
           host?: { name?: string };
         };
         const code = data.pairingCode || data.code || '';
-        if (code) {
-          setPairingInfo({
-            pairingCode: code,
-            hostName: data.host?.name,
-            commandHint:
-              data.command ||
-              data.commandHint ||
-              `npx @cosmic-agent/android-host pair --code ${code}`,
-            expiresAt: data.expiresAt,
-          });
+        if (!code) {
+          const msg = 'Backend did not return a pairing code.';
+          setPairingPhase('error');
+          setPairingError(msg);
+          setErrorMessage(msg);
+          return;
         }
+        setPairingInfo({
+          pairingCode: code,
+          hostName: data.host?.name,
+          commandHint:
+            data.command ||
+            data.commandHint ||
+            `npx @cosmic-agent/android-host pair --code ${code}`,
+          expiresAt: data.expiresAt,
+        });
+        setPairingPhase('ready');
+        setErrorMessage(null);
       } catch {
-        setErrorMessage('Failed to contact Android Device Host pairing endpoint.');
+        const msg = 'Failed to contact Android Device Host pairing endpoint.';
+        setPairingPhase('error');
+        setPairingError(msg);
+        setErrorMessage(msg);
       }
     },
     [apiBase, authToken],
   );
+
+  const handleAndroidRetry = useCallback(async () => {
+    setPhase('idle');
+    setErrorMessage(null);
+    setStatusMessage('Retrying pairing code & checking device host connection…');
+    await Promise.all([
+      startAndroidPairingCode(
+        typeof values.hostNameHint === 'string' ? values.hostNameHint : undefined,
+      ),
+      pollAndroidHostsOnce(),
+    ]);
+    setStatusMessage(null);
+  }, [pollAndroidHostsOnce, startAndroidPairingCode, values.hostNameHint]);
 
   // Auto-load live diagnostics or initial Android pairing check when modal opens
   useEffect(() => {
@@ -850,43 +1094,17 @@ export function ErenContextualPopupModal({
       return;
     }
     let stopped = false;
-    const pollHosts = async () => {
-      try {
-        const res = await fetch(`${apiBase}/api/eren/android/hosts`, {
-          headers: buildPopupAuthHeaders(authToken),
-          credentials: 'include',
-          cache: 'no-store',
-        });
-        if (!res.ok || stopped) return;
-        const data = (await res.json()) as {
-          devices?: Array<{
-            id: string;
-            model: string;
-            serialMasked?: string;
-            connectionState?: string;
-          }>;
-        };
-        const online = (data.devices ?? []).find(
-          (d) => d.connectionState === 'online' || d.connectionState === 'busy',
-        );
-        if (online && !stopped) {
-          setDetectedOnlineDevice({
-            id: online.id,
-            model: online.model,
-            serialMasked: online.serialMasked,
-          });
-        }
-      } catch {
-        // ignore transient polling failure
-      }
+    const tick = async () => {
+      if (stopped) return;
+      await pollAndroidHostsOnce();
     };
-    void pollHosts();
-    const timer = window.setInterval(() => void pollHosts(), 2500);
+    void tick();
+    const timer = window.setInterval(() => void tick(), 1500);
     return () => {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [activePopup.popupType, apiBase, authToken]);
+  }, [activePopup.popupType, pollAndroidHostsOnce]);
 
   const validateFields = useCallback((): string | null => {
     for (const field of activePopup.requiredFields) {
@@ -937,9 +1155,20 @@ export function ErenContextualPopupModal({
       if (resolvedOnceRef.current) return;
       resolvedOnceRef.current = true;
       clearSensitiveFields();
-      await onResolve(resolution);
+      try {
+        await onResolve({
+          ...resolution,
+          requestId: resolution.requestId ?? activePopup.requestId ?? activePopup.popupId,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to submit popup response.';
+        if (!/already been resolved/i.test(msg)) {
+          resolvedOnceRef.current = false;
+        }
+        throw err;
+      }
     },
-    [clearSensitiveFields, onResolve],
+    [activePopup.popupId, activePopup.requestId, clearSensitiveFields, onResolve],
   );
 
   const handleCancel = useCallback(async () => {
@@ -965,22 +1194,90 @@ export function ErenContextualPopupModal({
       }
     }
 
-    await emitResolution({
-      popupId: activePopup.popupId,
-      popupType: activePopup.popupType,
-      status: 'cancelled',
-      verified: false,
-      summary: `User cancelled ${activePopup.title}.`,
-      unavailableReason: `${activePopup.title} was cancelled by user before completion; dependent actions remain unavailable until configured.`,
-      ...(activePopup.popupType === 'permission_approval'
-        ? { result: { approved: false, approvalId: activePopup.approvalId } }
-        : {}),
-    });
+    setPhase('verifying');
+    setErrorMessage(null);
+    setStatusMessage('Cancelled. Updating Eren task…');
+
+    try {
+      await emitResolution({
+        requestId: activePopup.requestId ?? activePopup.popupId,
+        popupId: activePopup.popupId,
+        popupType: activePopup.popupType,
+        status: 'cancelled',
+        verified: false,
+        summary: `User cancelled ${activePopup.title}.`,
+        unavailableReason: `${activePopup.title} was cancelled by user before completion.`,
+        ...(activePopup.popupType === 'permission_approval'
+          ? { result: { approved: false, approvalId: activePopup.approvalId } }
+          : {}),
+      });
+      setPhase('success');
+      setStatusMessage('Cancelled.');
+    } catch (err) {
+      setPhase('error');
+      setStatusMessage(null);
+      setErrorMessage(
+        redactClientErrorMessage(
+          err instanceof Error ? err.message : 'Could not cancel popup.',
+        ),
+      );
+    }
   }, [activePopup, apiBase, authToken, emitResolution, phase, submitting, values.decisionNote]);
+
+  const handleSkipQuestion = useCallback(async () => {
+    if (phase === 'verifying' || submitting) return;
+    if (isPopupExpired) {
+      setPhase('error');
+      setErrorMessage('This popup request has expired and cannot submit an answer.');
+      return;
+    }
+    if (activePopup.popupType !== 'question_popup' || !activePopup.questionPayload?.allow_skip) {
+      return;
+    }
+    setPhase('verifying');
+    setErrorMessage(null);
+    setStatusMessage('Skipping question…');
+    try {
+      await emitResolution({
+        requestId: activePopup.requestId ?? activePopup.popupId,
+        popupId: activePopup.popupId,
+        popupType: 'question_popup',
+        status: 'skipped',
+        verified: false,
+        summary: `User skipped ${activePopup.title}.`,
+        selected_option_id: null,
+        selected_value: null,
+      });
+    } catch (err) {
+      setPhase('error');
+      setStatusMessage(null);
+      setErrorMessage(
+        redactClientErrorMessage(err instanceof Error ? err.message : 'Failed to skip question.'),
+      );
+    }
+  }, [activePopup, emitResolution, isPopupExpired, phase, submitting]);
+
+  // Escape key closes/cancels modal cleanly when not processing
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && phase !== 'verifying' && !submitting) {
+        ev.preventDefault();
+        void handleCancel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleCancel, phase, submitting]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (phase === 'verifying' || submitting) return;
+    if (isPopupExpired) {
+      setPhase('error');
+      setErrorMessage('This popup request has expired and cannot submit an answer.');
+      return;
+    }
 
     const validationError = validateFields();
     if (validationError) {
@@ -992,6 +1289,7 @@ export function ErenContextualPopupModal({
     setPhase('verifying');
     setErrorMessage(null);
     setStatusMessage('Verifying with backend…');
+    void onLifecycleAck?.('SUBMITTED');
 
     try {
       const str = (key: string) =>
@@ -1619,6 +1917,126 @@ export function ErenContextualPopupModal({
           return;
         }
 
+        case 'question_popup': {
+          const qPayload = activePopup.questionPayload;
+          if (!qPayload) {
+            setPhase('error');
+            setErrorMessage('Question payload is missing from popup request.');
+            setStatusMessage(null);
+            return;
+          }
+          const cleanOther = otherText.trim();
+          if (qPayload.selection_mode === 'single') {
+            if (otherSelected) {
+              if (!cleanOther) {
+                setPhase('error');
+                setErrorMessage('Please enter your custom answer or pick an option.');
+                setStatusMessage(null);
+                return;
+              }
+              await emitResolution({
+                requestId: activePopup.requestId ?? qPayload.request_id,
+                popupId: activePopup.popupId,
+                popupType: 'question_popup',
+                status: 'submitted',
+                verified: true,
+                selected_option_id: '__other__',
+                other_text: cleanOther,
+                summary: `Selected custom response: ${cleanOther}`,
+              });
+              setPhase('success');
+              setStatusMessage('Response submitted.');
+              return;
+            }
+            const pickedId = selectedOptionIds[0];
+            if (!pickedId) {
+              setPhase('error');
+              setErrorMessage('Please choose one option to continue.');
+              setStatusMessage(null);
+              return;
+            }
+            const pickedOpt = qPayload.options.find((o) => o.id === pickedId);
+            await emitResolution({
+              requestId: activePopup.requestId ?? qPayload.request_id,
+              popupId: activePopup.popupId,
+              popupType: 'question_popup',
+              status: 'submitted',
+              verified: true,
+              selected_option_id: pickedId,
+              selected_value: pickedOpt?.value ?? pickedId,
+              summary: `Selected ${pickedOpt?.label ?? pickedId}`,
+            });
+            setPhase('success');
+            setStatusMessage('Selection submitted.');
+            return;
+          }
+
+          // multiple mode
+          if (otherSelected && !cleanOther) {
+            setPhase('error');
+            setErrorMessage('Please fill in the "Other" response or uncheck Other.');
+            setStatusMessage(null);
+            return;
+          }
+          if (selectedOptionIds.length === 0 && !(otherSelected && cleanOther)) {
+            setPhase('error');
+            setErrorMessage('Please select at least one option to continue.');
+            setStatusMessage(null);
+            return;
+          }
+          await emitResolution({
+            requestId: activePopup.requestId ?? qPayload.request_id,
+            popupId: activePopup.popupId,
+            popupType: 'question_popup',
+            status: 'submitted',
+            verified: true,
+            selected_option_id: selectedOptionIds[0] ?? '__other__',
+            selected_option_ids: selectedOptionIds,
+            ...(otherSelected && cleanOther ? { other_text: cleanOther } : {}),
+            summary: `Selected ${selectedOptionIds.length} option(s).`,
+          });
+          setPhase('success');
+          setStatusMessage('Selections submitted.');
+          return;
+        }
+
+        case 'visual_demo_popup': {
+          const vPayload = activePopup.visualDemoPayload;
+          if (!vPayload) {
+            setPhase('error');
+            setErrorMessage('Visual preview payload is missing from popup request.');
+            setStatusMessage(null);
+            return;
+          }
+          if (!selectedPreviewId) {
+            setPhase('error');
+            setErrorMessage('Please select one of the visual preview cards to continue.');
+            setStatusMessage(null);
+            return;
+          }
+          if (brokenPreviewIds[selectedPreviewId]) {
+            setPhase('error');
+            setErrorMessage(
+              'The selected preview asset failed to load and cannot be submitted. Choose a verified preview or cancel.',
+            );
+            setStatusMessage(null);
+            return;
+          }
+          const picked = vPayload.previews.find((p) => p.id === selectedPreviewId);
+          await emitResolution({
+            requestId: activePopup.requestId ?? vPayload.request_id,
+            popupId: activePopup.popupId,
+            popupType: 'visual_demo_popup',
+            status: 'submitted',
+            verified: true,
+            selected_preview_id: selectedPreviewId,
+            summary: `Selected preview: ${picked?.title ?? selectedPreviewId}`,
+          });
+          setPhase('success');
+          setStatusMessage('Visual selection submitted.');
+          return;
+        }
+
         case 'missing_parameters':
         case 'workflow_config':
         default: {
@@ -1680,16 +2098,75 @@ export function ErenContextualPopupModal({
     activePopup.validationRules?.cancelButtonLabel || 'Cancel';
   const isBusy = phase === 'verifying' || submitting;
 
+  const qPayload = activePopup.popupType === 'question_popup' ? activePopup.questionPayload : undefined;
+  const vPayload = activePopup.popupType === 'visual_demo_popup' ? activePopup.visualDemoPayload : undefined;
+
+  const toggleQuestionOption = (optId: string) => {
+    if (isBusy || isPopupExpired || !qPayload) return;
+    setErrorMessage(null);
+    if (qPayload.selection_mode === 'single') {
+      setOtherSelected(false);
+      setSelectedOptionIds([optId]);
+    } else {
+      setSelectedOptionIds((prev) =>
+        prev.includes(optId) ? prev.filter((id) => id !== optId) : [...prev, optId],
+      );
+    }
+  };
+
+  const toggleOtherOption = () => {
+    if (isBusy || isPopupExpired || !qPayload || !qPayload.allow_other) return;
+    setErrorMessage(null);
+    if (qPayload.selection_mode === 'single') {
+      setSelectedOptionIds([]);
+      setOtherSelected(true);
+    } else {
+      setOtherSelected((prev) => !prev);
+    }
+    window.setTimeout(() => otherInputRef.current?.focus(), 0);
+  };
+
+  const canSubmitQuestion = useMemo(() => {
+    if (!qPayload) return true;
+    const cleanOther = otherText.trim().length > 0;
+    if (qPayload.selection_mode === 'single') {
+      return otherSelected ? cleanOther : selectedOptionIds.length === 1;
+    }
+    return selectedOptionIds.length > 0 || (otherSelected && cleanOther);
+  }, [otherSelected, otherText, qPayload, selectedOptionIds]);
+
+  const canSubmitVisualDemo = useMemo(() => {
+    if (!vPayload) return true;
+    if (!selectedPreviewId) return false;
+    return !brokenPreviewIds[selectedPreviewId];
+  }, [brokenPreviewIds, selectedPreviewId, vPayload]);
+
+  const isSubmitDisabled =
+    isBusy ||
+    isPopupExpired ||
+    (activePopup.popupType === 'question_popup' && !canSubmitQuestion) ||
+    (activePopup.popupType === 'visual_demo_popup' && !canSubmitVisualDemo);
+
+  const modalWidthClass =
+    activePopup.popupType === 'visual_demo_popup' ? 'max-w-2xl' : 'max-w-lg';
+  const rawDescription = (activePopup.description || activePopup.explanation || '').trim();
+  const hasDistinctDescription = Boolean(
+    rawDescription && rawDescription !== activePopup.title.trim(),
+  );
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/55 p-3 sm:p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="eren-popup-title"
+      aria-describedby={hasDistinctDescription ? 'eren-popup-description' : undefined}
       data-testid={`modal-eren-popup-${activePopup.popupType}`}
     >
-      <div className="w-full max-w-lg rounded-xl border border-[var(--line)] bg-[var(--surface-1)] text-[var(--text)] shadow-2xl">
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--line)] px-5 py-4">
+      <div
+        className={`my-auto flex max-h-[90dvh] w-full ${modalWidthClass} flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface-1)] text-[var(--text)] shadow-2xl`}
+      >
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--line)] px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="min-w-0">
             <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] font-medium text-[var(--muted)]">
               <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-2)] px-2 py-0.5 text-[var(--text)]">
@@ -1704,6 +2181,14 @@ export function ErenContextualPopupModal({
                 />
                 <span>{securityBadge}</span>
               </span>
+              {isPopupExpired && (
+                <span
+                  data-testid="badge-eren-popup-expired"
+                  className="rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-400"
+                >
+                  Expired
+                </span>
+              )}
             </div>
             <h2
               id="eren-popup-title"
@@ -1719,8 +2204,9 @@ export function ErenContextualPopupModal({
                 onClick={onMinimize}
                 disabled={isBusy}
                 title="Minimize back to chat"
+                aria-label="Minimize popup"
                 data-testid="button-eren-popup-minimize"
-                className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded p-1.5 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
               >
                 <AppIcon name="chrome.chevronDown" size={14} />
               </button>
@@ -1731,17 +2217,272 @@ export function ErenContextualPopupModal({
               disabled={isBusy}
               aria-label="Close popup"
               data-testid="button-eren-popup-close"
-              className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded p-1.5 text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
             >
               <AppIcon name="chrome.close" size={14} />
             </button>
           </div>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4 px-5 py-4">
-          <p className="text-xs leading-relaxed text-[var(--muted)]">
-            {activePopup.explanation}
-          </p>
+        <form onSubmit={(e) => void handleSubmit(e)} className="flex min-h-0 flex-1 flex-col">
+          <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-4 py-3.5 sm:px-5 sm:py-4">
+          {hasDistinctDescription && (
+            <p id="eren-popup-description" className="text-xs leading-relaxed text-[var(--muted)]">
+              {rawDescription}
+            </p>
+          )}
+
+          {qPayload && (
+            <div className="flex flex-col gap-2.5">
+              <div
+                role={qPayload.selection_mode === 'single' ? 'radiogroup' : 'group'}
+                aria-label={qPayload.question}
+                data-testid="list-eren-question-options"
+                className="flex flex-col gap-2"
+              >
+                {qPayload.options.map((opt, idx) => {
+                  const isSelected = selectedOptionIds.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      ref={(el) => {
+                        optionButtonRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role={qPayload.selection_mode === 'single' ? 'radio' : 'checkbox'}
+                      aria-checked={isSelected}
+                      aria-label={opt.label}
+                      disabled={isBusy || isPopupExpired}
+                      data-testid={`option-question-${opt.id}`}
+                      onClick={() => toggleQuestionOption(opt.id)}
+                      onKeyDown={(ev) => {
+                        const total = qPayload.options.length + (qPayload.allow_other ? 1 : 0);
+                        if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
+                          ev.preventDefault();
+                          const nextIdx = (idx + 1) % total;
+                          optionButtonRefs.current[nextIdx]?.focus();
+                          if (qPayload.selection_mode === 'single' && nextIdx < qPayload.options.length) {
+                            toggleQuestionOption(qPayload.options[nextIdx].id);
+                          }
+                        } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
+                          ev.preventDefault();
+                          const prevIdx = (idx - 1 + total) % total;
+                          optionButtonRefs.current[prevIdx]?.focus();
+                          if (qPayload.selection_mode === 'single' && prevIdx < qPayload.options.length) {
+                            toggleQuestionOption(qPayload.options[prevIdx].id);
+                          }
+                        }
+                      }}
+                      className={`flex min-h-[44px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
+                        isSelected
+                          ? 'border-blue-500 bg-blue-500/15 text-[var(--text)] shadow-sm'
+                          : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--text)] hover:border-blue-500/50 hover:bg-[var(--surface-3)]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          aria-hidden="true"
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center border ${
+                            qPayload.selection_mode === 'single' ? 'rounded-full' : 'rounded'
+                          } ${
+                            isSelected
+                              ? 'border-blue-500 bg-blue-500 text-white'
+                              : 'border-[var(--muted)] bg-transparent'
+                          }`}
+                        >
+                          {isSelected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                        </span>
+                        <span className="font-medium leading-snug">{opt.label}</span>
+                      </span>
+                      {isSelected && (
+                        <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-blue-400">
+                          Selected
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+
+                {qPayload.allow_other && (
+                  <div className="flex flex-col gap-2">
+                    <button
+                      ref={(el) => {
+                        optionButtonRefs.current[qPayload.options.length] = el;
+                      }}
+                      type="button"
+                      role={qPayload.selection_mode === 'single' ? 'radio' : 'checkbox'}
+                      aria-checked={otherSelected}
+                      aria-label="Other custom answer"
+                      disabled={isBusy || isPopupExpired}
+                      data-testid="option-question-other"
+                      onClick={toggleOtherOption}
+                      onKeyDown={(ev) => {
+                        const total = qPayload.options.length + 1;
+                        if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
+                          ev.preventDefault();
+                          optionButtonRefs.current[0]?.focus();
+                          if (qPayload.selection_mode === 'single' && qPayload.options[0]) {
+                            toggleQuestionOption(qPayload.options[0].id);
+                          }
+                        } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
+                          ev.preventDefault();
+                          const prevIdx = (total - 2 + total) % total;
+                          optionButtonRefs.current[prevIdx]?.focus();
+                          if (qPayload.selection_mode === 'single' && qPayload.options[prevIdx]) {
+                            toggleQuestionOption(qPayload.options[prevIdx].id);
+                          }
+                        }
+                      }}
+                      className={`flex min-h-[44px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
+                        otherSelected
+                          ? 'border-blue-500 bg-blue-500/15 text-[var(--text)]'
+                          : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--text)] hover:border-blue-500/50'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <span
+                          aria-hidden="true"
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center border ${
+                            qPayload.selection_mode === 'single' ? 'rounded-full' : 'rounded'
+                          } ${
+                            otherSelected
+                              ? 'border-blue-500 bg-blue-500 text-white'
+                              : 'border-[var(--muted)] bg-transparent'
+                          }`}
+                        >
+                          {otherSelected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                        </span>
+                        <span className="font-medium">Other (custom response)</span>
+                      </span>
+                      {otherSelected && (
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-blue-400">
+                          Selected
+                        </span>
+                      )}
+                    </button>
+
+                    {otherSelected && (
+                      <input
+                        ref={otherInputRef}
+                        type="text"
+                        value={otherText}
+                        disabled={isBusy || isPopupExpired}
+                        onChange={(ev) => setOtherText(ev.target.value)}
+                        aria-label="Custom answer text"
+                        placeholder="Type your custom preference or instructions…"
+                        data-testid="input-question-other-text"
+                        className="min-h-[40px] w-full rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text)] outline-none focus:border-blue-500"
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {vPayload && (
+            <div
+              role="radiogroup"
+              aria-label={vPayload.title}
+              data-testid="grid-eren-visual-previews"
+              className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+            >
+              {vPayload.previews.map((item, idx) => {
+                const isSelected = selectedPreviewId === item.id;
+                const isBroken = Boolean(brokenPreviewIds[item.id]);
+                const imgSrc = item.resolved_src || item.image_url || '';
+
+                return (
+                  <button
+                    key={item.id}
+                    ref={(el) => {
+                      previewCardRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    aria-label={`${item.title}: ${item.description}`}
+                    disabled={isBusy || isPopupExpired}
+                    data-testid={`card-visual-preview-${item.id}`}
+                    onClick={() => {
+                      if (isBusy || isPopupExpired) return;
+                      setSelectedPreviewId(item.id);
+                      if (brokenPreviewIds[item.id]) {
+                        setErrorMessage(
+                          'The selected preview asset failed to load and cannot be submitted. Choose another verified preview or cancel.',
+                        );
+                      } else {
+                        setErrorMessage(null);
+                      }
+                    }}
+                    onKeyDown={(ev) => {
+                      const total = vPayload.previews.length;
+                      if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') {
+                        ev.preventDefault();
+                        const nextIdx = (idx + 1) % total;
+                        previewCardRefs.current[nextIdx]?.focus();
+                        setSelectedPreviewId(vPayload.previews[nextIdx].id);
+                      } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') {
+                        ev.preventDefault();
+                        const prevIdx = (idx - 1 + total) % total;
+                        previewCardRefs.current[prevIdx]?.focus();
+                        setSelectedPreviewId(vPayload.previews[prevIdx].id);
+                      }
+                    }}
+                    className={`group flex min-h-[160px] flex-col overflow-hidden rounded-xl border text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
+                      isSelected
+                        ? 'border-blue-500 bg-blue-500/10 ring-1 ring-blue-500'
+                        : 'border-[var(--line)] bg-[var(--surface-2)] hover:border-blue-500/50'
+                    }`}
+                  >
+                    <div className="relative h-36 w-full overflow-hidden border-b border-[var(--line)] bg-[var(--surface-1)]">
+                      {item.html_preview ? (
+                        <iframe
+                          title={`Preview: ${item.title}`}
+                          sandbox=""
+                          className="pointer-events-none h-full w-full border-0 bg-white"
+                          srcDoc={`<!doctype html><html><head><meta charset="utf-8" /><style>html,body{margin:0;padding:8px;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;}${item.html_preview.css ?? ''}</style></head><body>${item.html_preview.html}</body></html>`}
+                        />
+                      ) : isBroken || !imgSrc ? (
+                        <div
+                          data-testid={`error-visual-preview-${item.id}`}
+                          className="flex h-full w-full flex-col items-center justify-center gap-1 bg-rose-500/10 px-3 text-center text-[11px] text-rose-400"
+                        >
+                          <span className="font-semibold">Preview asset failed to load</span>
+                          <span>Missing or invalid asset reference.</span>
+                        </div>
+                      ) : (
+                        <img
+                          src={imgSrc}
+                          alt={item.title}
+                          loading="eager"
+                          data-testid={`img-visual-preview-${item.id}`}
+                          onError={() =>
+                            setBrokenPreviewIds((prev) => ({ ...prev, [item.id]: true }))
+                          }
+                          className="h-full w-full object-cover"
+                        />
+                      )}
+                      {isSelected && (
+                        <span
+                          data-testid={`badge-visual-preview-selected-${item.id}`}
+                          className="absolute right-2 top-2 rounded bg-blue-600 px-2 py-0.5 text-[10px] font-semibold text-white shadow"
+                        >
+                          Selected
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-1 flex-col gap-1 p-3">
+                      <div className="text-xs font-semibold text-[var(--text)]">{item.title}</div>
+                      <div className="line-clamp-2 text-[11px] leading-relaxed text-[var(--muted)]">
+                        {item.description}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {activePopup.popupType === 'permission_approval' && activePopup.actionSummary && (
             <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
@@ -1756,46 +2497,100 @@ export function ErenContextualPopupModal({
           )}
 
           {activePopup.popupType === 'android_device_pairing' && (
-            <div className="flex flex-col gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-col gap-2.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-[var(--text)]">Pairing Session</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void startAndroidPairingCode(
-                      typeof values.hostNameHint === 'string' ? values.hostNameHint : undefined,
-                    )
-                  }
-                  className="rounded border border-[var(--line)] px-2 py-0.5 text-[11px] hover:bg-[var(--surface-3)]"
-                >
-                  New Code
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleAndroidRetry()}
+                    disabled={isBusy || pairingPhase === 'loading'}
+                    data-testid="button-android-pairing-retry"
+                    className="rounded border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-50"
+                  >
+                    {pairingPhase === 'loading' ? 'Retrying…' : 'Retry'}
+                  </button>
+                </div>
               </div>
-              {pairingInfo ? (
+
+              {pairingPhase === 'loading' ? (
+                <span className="text-[var(--muted)]" data-testid="text-android-pairing-loading">
+                  Generating pairing code…
+                </span>
+              ) : pairingPhase === 'error' ? (
+                <div
+                  className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-400"
+                  data-testid="text-android-pairing-error"
+                >
+                  {pairingError || 'Could not generate pairing code. Click Retry to try again.'}
+                </div>
+              ) : pairingInfo ? (
                 <>
-                  <div className="flex items-center gap-2 font-mono text-sm font-bold tracking-widest text-[var(--text)]">
-                    <span data-testid="text-android-pairing-code">{pairingInfo.pairingCode}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-mono text-sm font-bold tracking-widest text-[var(--text)]">
+                      <span data-testid="text-android-pairing-code">{pairingInfo.pairingCode}</span>
+                    </div>
+                    {pairingInfo.expiresAt && (
+                      <span className="text-[10px] text-[var(--muted)]">
+                        Expires {new Date(pairingInfo.expiresAt).toLocaleTimeString()}
+                      </span>
+                    )}
                   </div>
                   {pairingInfo.commandHint && (
-                    <code className="block overflow-x-auto rounded bg-[var(--surface-1)] p-2 font-mono text-[11px] text-[var(--muted)]">
+                    <code
+                      data-testid="text-android-pairing-command"
+                      className="block overflow-x-auto rounded bg-[var(--surface-1)] p-2 font-mono text-[11px] text-[var(--muted)]"
+                    >
                       {pairingInfo.commandHint}
                     </code>
                   )}
                 </>
-              ) : (
-                <span className="text-[var(--muted)]">Generating pairing code…</span>
-              )}
-              <div className="text-[11px]">
-                {detectedOnlineDevice ? (
-                  <span className="font-medium text-emerald-500" data-testid="text-android-device-online">
-                    Online device detected: {detectedOnlineDevice.model}
-                    {detectedOnlineDevice.serialMasked ? ` (${detectedOnlineDevice.serialMasked})` : ''}
+              ) : null}
+
+              <ol
+                data-testid="list-android-pairing-instructions"
+                className="list-inside list-decimal space-y-1 rounded bg-[var(--surface-1)] px-2.5 py-2 text-[11px] text-[var(--muted)]"
+              >
+                <li>Run the pairing command above on the computer attached to your Android phone.</li>
+                <li>Connect your phone via USB (USB Debugging enabled) or wireless ADB.</li>
+                <li>Wait for Host &amp; Device status below to turn green, then click Verify &amp; Complete Pairing.</li>
+              </ol>
+
+              <div className="flex flex-col gap-1 rounded border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-2 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--muted)]">Host Connection</span>
+                  <span
+                    data-testid="text-android-host-status"
+                    className={
+                      hostStatus.connectedHosts > 0
+                        ? 'font-medium text-emerald-500'
+                        : hostStatus.reconnecting
+                          ? 'font-medium text-amber-400'
+                          : 'text-[var(--muted)]'
+                    }
+                  >
+                    {hostStatus.connectedHosts > 0
+                      ? `Connected (${hostStatus.connectedHosts} host${hostStatus.connectedHosts === 1 ? '' : 's'} online)`
+                      : hostStatus.reconnecting
+                        ? 'Reconnecting to Android Device Host…'
+                        : 'Disconnected (0 hosts online)'}
                   </span>
-                ) : (
-                  <span className="text-[var(--muted)]">
-                    Waiting for Android Device Host + ADB device to connect…
-                  </span>
-                )}
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--muted)]">Device Presence</span>
+                  {detectedOnlineDevice ? (
+                    <span className="font-medium text-emerald-500" data-testid="text-android-device-online">
+                      Online: {detectedOnlineDevice.model}
+                      {detectedOnlineDevice.serialMasked ? ` (${detectedOnlineDevice.serialMasked})` : ''}
+                    </span>
+                  ) : (
+                    <span className="text-[var(--muted)]" data-testid="text-android-device-offline">
+                      {hostStatus.reconnecting
+                        ? 'Waiting for device reconnection…'
+                        : 'Waiting for ADB device…'}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1968,23 +2763,35 @@ export function ErenContextualPopupModal({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-[var(--line)] bg-[var(--surface-1)] px-4 py-3 sm:px-5">
+            {qPayload?.allow_skip && (
+              <button
+                type="button"
+                onClick={() => void handleSkipQuestion()}
+                disabled={isBusy || isPopupExpired}
+                data-testid="button-eren-popup-skip"
+                className="mr-auto min-h-[40px] rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--muted)] hover:bg-[var(--surface-3)] hover:text-[var(--text)] disabled:opacity-50"
+              >
+                Skip
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void handleCancel()}
               disabled={isBusy}
               data-testid="button-eren-popup-cancel"
-              className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-50"
+              className="min-h-[40px] rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-50"
             >
               {cancelLabel}
             </button>
             <button
               type="submit"
-              disabled={isBusy}
+              disabled={isSubmitDisabled}
               data-testid="button-eren-popup-submit"
-              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+              className="min-h-[40px] rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {isBusy ? 'Verifying…' : confirmLabel}
+              {isBusy ? 'Submitting…' : isPopupExpired ? 'Expired' : confirmLabel}
             </button>
           </div>
         </form>

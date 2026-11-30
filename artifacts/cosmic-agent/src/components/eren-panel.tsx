@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatedIcon, AppIcon, resolveToolSemanticIcon } from '../icons';
+import { getStoredSessionToken } from '@/lib/session-token';
 import { DiffView, type DiffFile, type ToolCall } from './agent-ui-foundation';
 import { MarkdownRenderer } from './markdown-renderer';
 import {
@@ -8,15 +9,17 @@ import {
   type NarrativeRunData,
 } from './narrative-run';
 import { ErenLoadingAnimation, ErenThemeLogo } from './eren-branding';
+import { SpeechMessageActions } from './speech-actions';
 import {
   ErenContextualPopupModal,
   buildClientPopupRequest,
+  type ErenPopupLifecycleStage,
   type ErenPopupRequest,
   type ErenPopupResolution,
   type ErenPopupType,
 } from './eren-popup-manager';
 
-export type { ErenPopupRequest, ErenPopupResolution, ErenPopupType };
+export type { ErenPopupLifecycleStage, ErenPopupRequest, ErenPopupResolution, ErenPopupType };
 
 export interface ErenUsageMetrics {
   inputTokens: number;
@@ -334,7 +337,9 @@ export interface ErenEvent {
     | 'usage_recorded'
     | 'intent_classified'
     | 'environment_selected'
+    | 'UI_POPUP_REQUEST'
     | 'popup_requested'
+    | 'popup_lifecycle'
     | 'popup_resolved';
   turn?: number;
   text?: string;
@@ -344,6 +349,8 @@ export interface ErenEvent {
   toolName?: string;
   tool?: string;
   toolCallId?: string;
+  requestId?: string;
+  lifecycleStage?: ErenPopupLifecycleStage;
   toolArgs?: Record<string, unknown>;
   input?: Record<string, unknown>;
   output?: unknown;
@@ -979,6 +986,26 @@ export interface BuildErenTranscriptOptions {
   revertedFileCount?: number | null;
   undoPending?: boolean;
   onUndo?: () => void;
+}
+
+export function extractErenSpeakableText(trace: ErenTraceData): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const rawEvent of trace.events ?? []) {
+    const event = rawEvent as unknown as { type?: string; status?: string; text?: string; message?: string; summary?: string };
+    if (event.type === 'narration' && event.status !== 'thinking') {
+      const text = (event.text ?? event.message ?? event.summary ?? '').trim();
+      if (text && !seen.has(text)) {
+        seen.add(text);
+        parts.push(text);
+      }
+    }
+  }
+  const finalSummary = (trace.summary ?? '').trim();
+  if (finalSummary && !seen.has(finalSummary)) {
+    parts.push(finalSummary);
+  }
+  return parts.join('\n\n');
 }
 
 export function buildErenNarrativeRun(
@@ -2272,12 +2299,18 @@ export interface ErenTranscriptViewProps {
   resumePending?: boolean;
   answerPending?: boolean;
   popupPending?: boolean;
+  suppressPopupModal?: boolean;
   onUndo?: () => void;
   onPause?: () => void;
   onStop?: () => void;
   onResume?: () => void;
   onAnswerQuestion?: (answer: string) => Promise<void> | void;
   onResolvePopup?: (resolution: ErenPopupResolution) => Promise<void> | void;
+  onLifecycleAck?: (
+    popup: ErenPopupRequest,
+    stage: 'RECEIVED' | 'RENDERED' | 'RENDER_FAILED' | 'SUBMITTED',
+    error?: string,
+  ) => Promise<void> | void;
   onOpenPopup?: (popupType: ErenPopupType) => void;
   onSteer?: (instruction: string) => void;
   onOpenPreview?: (files: ErenChangedFile[]) => void;
@@ -2298,12 +2331,14 @@ export function ErenTranscriptView({
   resumePending = false,
   answerPending = false,
   popupPending = false,
+  suppressPopupModal = false,
   onUndo,
   onPause,
   onStop,
   onResume,
   onAnswerQuestion,
   onResolvePopup,
+  onLifecycleAck,
   onOpenPopup,
   onSteer,
   onOpenPreview,
@@ -2386,8 +2421,25 @@ export function ErenTranscriptView({
   const isWaitingForUser = trace.status === 'waiting_for_user' && Boolean(trace.pendingQuestion);
   const [showDiffs, setShowDiffs] = useState(false);
   const [minimizedPopupId, setMinimizedPopupId] = useState<string | null>(null);
+  const lastPopupIdRef = useRef<string | null>(null);
+  const receivedPopupAckRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const pid = trace.pendingPopup?.requestId || trace.pendingPopup?.popupId || null;
+    if (pid !== lastPopupIdRef.current) {
+      lastPopupIdRef.current = pid;
+      setMinimizedPopupId(null);
+    }
+    if (trace.pendingPopup && pid && receivedPopupAckRef.current !== pid) {
+      receivedPopupAckRef.current = pid;
+      void onLifecycleAck?.(trace.pendingPopup, 'RECEIVED');
+    }
+  }, [onLifecycleAck, trace.pendingPopup]);
+
   const isPopupModalVisible = Boolean(
-    trace.pendingPopup && minimizedPopupId !== trace.pendingPopup.popupId,
+    trace.pendingPopup &&
+      !suppressPopupModal &&
+      minimizedPopupId !== (trace.pendingPopup.requestId || trace.pendingPopup.popupId),
   );
 
   const diffFiles: DiffFile[] = useMemo(() => {
@@ -2472,11 +2524,20 @@ export function ErenTranscriptView({
           className="eren-ask-user-card"
           data-testid="card-eren-popup-pending"
           role="region"
-          aria-label="Configuration popup required"
+          aria-label={
+            trace.pendingPopup.popupType === 'question_popup'
+              ? 'Question popup waiting for answer'
+              : trace.pendingPopup.popupType === 'visual_demo_popup'
+                ? 'Visual preview selection waiting for choice'
+                : 'Configuration popup required'
+          }
         >
           <div className="eren-ask-user-header">
             <span className="eren-ask-user-title">
-              <AppIcon name="chrome.key" size={14} />
+              <AppIcon
+                name={trace.pendingPopup.popupType === 'question_popup' ? 'tools.ask' : 'chrome.key'}
+                size={14}
+              />
               <span>{trace.pendingPopup.title}</span>
             </span>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -2487,7 +2548,13 @@ export function ErenTranscriptView({
                 disabled={popupPending}
                 data-testid="button-eren-open-pending-popup"
               >
-                {popupPending ? 'Resuming…' : 'Open Popup'}
+                {popupPending
+                  ? 'Resuming…'
+                  : trace.pendingPopup.popupType === 'question_popup'
+                    ? 'Open Question'
+                    : trace.pendingPopup.popupType === 'visual_demo_popup'
+                      ? 'Open Previews'
+                      : 'Open Popup'}
               </button>
               {onStop && (
                 <button
@@ -2503,9 +2570,24 @@ export function ErenTranscriptView({
               )}
             </div>
           </div>
-          <p className="eren-ask-user-question" data-testid="text-eren-popup-pending-explanation">
-            {trace.pendingPopup.explanation}
-          </p>
+          {(() => {
+            const pendingDesc = (
+              trace.pendingPopup.description ||
+              trace.pendingPopup.explanation ||
+              ''
+            ).trim();
+            if (!pendingDesc || pendingDesc === trace.pendingPopup.title.trim()) return null;
+            return (
+              <p className="eren-ask-user-question" data-testid="text-eren-popup-pending-explanation">
+                {pendingDesc}
+              </p>
+            );
+          })()}
+          {trace.pendingPopup.renderError && (
+            <p className="mt-1.5 text-xs text-rose-400" data-testid="text-eren-popup-render-error">
+              Popup render failed: {trace.pendingPopup.renderError}
+            </p>
+          )}
         </div>
       ) : isWaitingForUser && trace.pendingQuestion ? (
         <div className="eren-ask-user-card" data-testid="card-eren-ask-user" role="region" aria-label="Question from Eren">
@@ -2797,17 +2879,24 @@ export function ErenTranscriptView({
                 )}
               </div>
             </details>
-            {hasPreviewableChanges && onOpenPreview && (
-              <button
-                type="button"
-                className="eren-open-preview-button"
-                onClick={() => onOpenPreview(trace.changedFiles)}
-                data-testid="button-eren-open-preview"
-              >
-                <AppIcon name="chrome.external" size={12} />
-                <span>Open preview</span>
-              </button>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <SpeechMessageActions
+                messageId={`eren-${trace.sessionId}`}
+                text={extractErenSpeakableText(trace)}
+                showCopy
+              />
+              {hasPreviewableChanges && onOpenPreview && (
+                <button
+                  type="button"
+                  className="eren-open-preview-button"
+                  onClick={() => onOpenPreview(trace.changedFiles)}
+                  data-testid="button-eren-open-preview"
+                >
+                  <AppIcon name="chrome.external" size={12} />
+                  <span>Open preview</span>
+                </button>
+              )}
+            </div>
           </div>
           {diffFiles.length > 0 && revertedFileCount === null && (
             <div className="eren-diff-summary-row" data-testid="row-eren-diff-summary" style={{ marginTop: '6px', width: '100%' }}>
@@ -2951,23 +3040,23 @@ export function ErenTranscriptView({
           authToken={authToken}
           submitting={popupPending}
           onResolve={onResolvePopup}
-          onMinimize={() => setMinimizedPopupId(trace.pendingPopup?.popupId ?? null)}
+          onLifecycleAck={(stage, error) =>
+            onLifecycleAck?.(trace.pendingPopup!, stage, error)
+          }
+          onMinimize={() =>
+            setMinimizedPopupId(
+              trace.pendingPopup?.requestId || trace.pendingPopup?.popupId || null,
+            )
+          }
         />
       )}
     </>
   );
 }
 
-const COSMIC_SESSION_STORAGE_KEY = 'cosmic_session_token';
-
 function readStoredCosmicSessionToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const token = window.localStorage.getItem(COSMIC_SESSION_STORAGE_KEY);
-    return token && token.trim() ? token.trim() : null;
-  } catch {
-    return null;
-  }
+  const token = getStoredSessionToken();
+  return token && token.trim() ? token.trim() : null;
 }
 
 export function buildErenAuthHeaders(
@@ -3035,6 +3124,7 @@ export function ErenPanel({
   // when fetched via trace, streamed via SSE, or replayed after an SSE
   // reconnect (Last-Event-ID) or React StrictMode double mount.
   const seenErenEventKeys = useRef<Set<string>>(new Set());
+  const sentPopupAcksRef = useRef<Set<string>>(new Set());
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
   const onChangedFilesRef = useRef(onChangedFiles);
@@ -3197,6 +3287,7 @@ export function ErenPanel({
     setAnswerPending(false);
     lastEventIdRef.current = 0;
     seenErenEventKeys.current.clear();
+    sentPopupAcksRef.current.clear();
   }, [sessionId]);
 
   useEffect(() => {
@@ -3306,22 +3397,110 @@ export function ErenPanel({
           } else {
             nextChangedFiles.push(entry);
           }
-        } else if (incoming.type === 'popup_requested') {
+        } else if (incoming.type === 'UI_POPUP_REQUEST' || incoming.type === 'popup_requested') {
           const outObj =
             incoming.output && typeof incoming.output === 'object' && !Array.isArray(incoming.output)
               ? (incoming.output as Record<string, unknown>)
               : undefined;
-          const popupCandidate =
+          const nestedPopup =
             outObj?.popupRequest &&
             typeof outObj.popupRequest === 'object' &&
             !Array.isArray(outObj.popupRequest)
               ? (outObj.popupRequest as ErenPopupRequest)
               : undefined;
+          const flatPopup: ErenPopupRequest | undefined =
+            !nestedPopup && outObj && typeof outObj.popupType === 'string' && typeof outObj.popupId === 'string'
+              ? {
+                  requestId:
+                    typeof outObj.requestId === 'string'
+                      ? outObj.requestId
+                      : typeof incoming.requestId === 'string'
+                        ? incoming.requestId
+                        : String(outObj.popupId),
+                  popupId: String(outObj.popupId),
+                  popupType: outObj.popupType as ErenPopupType,
+                  title: String(outObj.title ?? 'Action Required'),
+                  description:
+                    typeof outObj.description === 'string'
+                      ? outObj.description
+                      : String(incoming.text ?? incoming.message ?? ''),
+                  explanation:
+                    typeof outObj.description === 'string'
+                      ? outObj.description
+                      : String(incoming.text ?? incoming.message ?? ''),
+                  requiredFields: Array.isArray(outObj.requiredFields)
+                    ? (outObj.requiredFields as ErenPopupRequest['requiredFields'])
+                    : [],
+                  securityClassification:
+                    (outObj.securityClassification as ErenPopupRequest['securityClassification']) ??
+                    'standard_input',
+                  relatedCapability:
+                    typeof outObj.relatedCapability === 'string' ? outObj.relatedCapability : undefined,
+                  originalTaskId:
+                    typeof outObj.originalTaskId === 'string' ? outObj.originalTaskId : sessionId,
+                  expiresAt: typeof outObj.expiresAt === 'string' ? outObj.expiresAt : undefined,
+                  cancelledAt: typeof outObj.cancelledAt === 'string' ? outObj.cancelledAt : undefined,
+                  lifecycleState:
+                    (outObj.lifecycleState as ErenPopupLifecycleStage) ?? 'EMITTED',
+                  requestedAt: incoming.timestamp || new Date().toISOString(),
+                  ...(outObj.questionPayload &&
+                  typeof outObj.questionPayload === 'object' &&
+                  !Array.isArray(outObj.questionPayload)
+                    ? { questionPayload: outObj.questionPayload as ErenPopupRequest['questionPayload'] }
+                    : {}),
+                  ...(outObj.visualDemoPayload &&
+                  typeof outObj.visualDemoPayload === 'object' &&
+                  !Array.isArray(outObj.visualDemoPayload)
+                    ? {
+                        visualDemoPayload:
+                          outObj.visualDemoPayload as ErenPopupRequest['visualDemoPayload'],
+                      }
+                    : {}),
+                }
+              : undefined;
+          const popupCandidate = nestedPopup ?? flatPopup;
           if (popupCandidate) {
-            nextPendingPopup = popupCandidate;
+            nextPendingPopup = {
+              ...popupCandidate,
+              requestId: popupCandidate.requestId ?? popupCandidate.popupId,
+              lifecycleState: popupCandidate.lifecycleState ?? 'EMITTED',
+            };
           }
           if (nextStatus !== 'paused') {
             nextStatus = 'waiting_for_user';
+          }
+        } else if (incoming.type === 'popup_lifecycle') {
+          const outObj =
+            incoming.output && typeof incoming.output === 'object' && !Array.isArray(incoming.output)
+              ? (incoming.output as Record<string, unknown>)
+              : undefined;
+          const stage =
+            (outObj?.lifecycleState as ErenPopupLifecycleStage | undefined) ??
+            incoming.lifecycleStage;
+          const targetId =
+            (typeof outObj?.popupId === 'string' ? outObj.popupId : undefined) ??
+            (typeof outObj?.requestId === 'string' ? outObj.requestId : undefined) ??
+            incoming.requestId;
+          if (
+            nextPendingPopup &&
+            stage &&
+            (!targetId ||
+              nextPendingPopup.popupId === targetId ||
+              nextPendingPopup.requestId === targetId)
+          ) {
+            nextPendingPopup = {
+              ...nextPendingPopup,
+              lifecycleState: stage,
+              ...(outObj?.lifecycleTimestamps &&
+              typeof outObj.lifecycleTimestamps === 'object' &&
+              !Array.isArray(outObj.lifecycleTimestamps)
+                ? {
+                    lifecycleTimestamps:
+                      outObj.lifecycleTimestamps as ErenPopupRequest['lifecycleTimestamps'],
+                  }
+                : {}),
+              ...(typeof outObj?.error === 'string' ? { renderError: outObj.error } : {}),
+            };
           }
         } else if (incoming.type === 'popup_resolved') {
           nextPendingPopup = undefined;
@@ -3475,11 +3654,13 @@ export function ErenPanel({
     void (async () => {
       const initial = await fetchTrace(sessionId);
       if (cancelled) return;
-      if (!initial || initial.status === 'running') {
+      const isStreamableStatus = (st?: ErenTraceData['status'] | string) =>
+        !st || st === 'running' || st === 'waiting_for_user' || st === 'queued';
+      if (!initial || isStreamableStatus(initial.status)) {
         void connectSse();
         pollTimer = window.setInterval(async () => {
           const latest = await fetchTrace(sessionId);
-          if (latest && latest.status !== 'running' && pollTimer !== null) {
+          if (latest && !isStreamableStatus(latest.status) && pollTimer !== null) {
             window.clearInterval(pollTimer);
             pollTimer = null;
           }
@@ -3597,6 +3778,53 @@ export function ErenPanel({
     }
   }, [sessionId, answerPending, apiBase, authToken, fetchTrace]);
 
+  const handlePopupLifecycleAck = useCallback(
+    async (
+      popup: ErenPopupRequest,
+      stage: 'RECEIVED' | 'RENDERED' | 'RENDER_FAILED' | 'SUBMITTED',
+      error?: string,
+    ) => {
+      if (!sessionId) return;
+      const pid = popup.popupId;
+      const reqId = popup.requestId || popup.popupId;
+      if (!pid && !reqId) return;
+      const dedupeKey = `${sessionId}:${reqId}:${stage}`;
+      if (stage !== 'RENDER_FAILED' && sentPopupAcksRef.current.has(dedupeKey)) return;
+      sentPopupAcksRef.current.add(dedupeKey);
+      try {
+        const res = await fetch(
+          `${apiBase}/api/eren/sessions/${encodeURIComponent(sessionId)}/popup-ack`,
+          {
+            method: 'POST',
+            headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
+            credentials: 'include',
+            body: JSON.stringify({
+              popupId: pid,
+              requestId: reqId,
+              stage,
+              ...(error ? { error } : {}),
+            }),
+          },
+        );
+        if (res.ok) {
+          const ackData = (await res.json().catch(() => ({}))) as {
+            pendingPopup?: ErenPopupRequest | null;
+          };
+          if (ackData.pendingPopup) {
+            setTrace((prev) =>
+              prev && prev.sessionId === sessionId
+                ? { ...prev, pendingPopup: ackData.pendingPopup ?? undefined }
+                : prev,
+            );
+          }
+        }
+      } catch {
+        sentPopupAcksRef.current.delete(dedupeKey);
+      }
+    },
+    [apiBase, authToken, sessionId],
+  );
+
   const handleResolveSessionPopup = useCallback(
     async (resolution: ErenPopupResolution) => {
       if (!sessionId || popupPending) return;
@@ -3611,10 +3839,31 @@ export function ErenPanel({
             body: JSON.stringify(resolution),
           },
         );
-        if (response.ok) {
-          await fetchTrace(sessionId);
-          setStreamNonce((n) => n + 1);
+        const payload = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          code?: string;
+          pendingPopup?: ErenPopupRequest | null;
+          status?: ErenTraceData['status'];
+        };
+        if (!response.ok) {
+          if (response.status === 409) {
+            await fetchTrace(sessionId);
+          }
+          throw new Error(
+            payload.error || `Popup submission failed (HTTP ${response.status}).`,
+          );
         }
+        setTrace((prev) =>
+          prev && prev.sessionId === sessionId
+            ? {
+                ...prev,
+                status: payload.status ?? prev.status,
+                pendingPopup: payload.pendingPopup ?? undefined,
+              }
+            : prev,
+        );
+        await fetchTrace(sessionId);
+        setStreamNonce((n) => n + 1);
       } finally {
         setPopupPending(false);
       }
@@ -3693,6 +3942,7 @@ export function ErenPanel({
         onResume={handleResume}
         onAnswerQuestion={handleAnswerQuestion}
         onResolvePopup={handleResolveSessionPopup}
+        onLifecycleAck={handlePopupLifecycleAck}
         onOpenPopup={handleOpenManualPopup}
         onOpenPreview={onOpenPreview}
         onOpenFile={onOpenFile}
@@ -4039,8 +4289,44 @@ export function ErenMultiTurnThread({
     }
   }, [allChangedFiles, onOpenPreview]);
 
+  const sentThreadPopupAcksRef = useRef<Set<string>>(new Set());
+
+  const handleThreadPopupLifecycleAck = useCallback(
+    async (
+      sid: string,
+      popup: ErenPopupRequest,
+      stage: 'RECEIVED' | 'RENDERED' | 'RENDER_FAILED' | 'SUBMITTED',
+      error?: string,
+    ) => {
+      if (!sid) return;
+      const reqId = popup.requestId || popup.popupId;
+      const dedupeKey = `${sid}:${reqId}:${stage}`;
+      if (stage !== 'RENDER_FAILED' && sentThreadPopupAcksRef.current.has(dedupeKey)) return;
+      sentThreadPopupAcksRef.current.add(dedupeKey);
+      try {
+        await fetch(
+          `${apiBase}/api/eren/sessions/${encodeURIComponent(sid)}/popup-ack`,
+          {
+            method: 'POST',
+            headers: buildErenAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
+            credentials: 'include',
+            body: JSON.stringify({
+              popupId: popup.popupId,
+              requestId: reqId,
+              stage,
+              ...(error ? { error } : {}),
+            }),
+          },
+        );
+      } catch {
+        sentThreadPopupAcksRef.current.delete(dedupeKey);
+      }
+    },
+    [apiBase, authToken],
+  );
+
   const handleResolvePopup = async (sid: string, resolution: ErenPopupResolution) => {
-    if (!sid) return;
+    if (!sid || popupResolvingIds[sid]) return;
     setPopupResolvingIds((prev) => ({ ...prev, [sid]: true }));
     try {
       const res = await fetch(
@@ -4052,9 +4338,14 @@ export function ErenMultiTurnThread({
           body: JSON.stringify(resolution),
         },
       );
-      if (res.ok) {
-        await loadConversation();
+      const payload = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        if (res.status === 409) {
+          await loadConversation();
+        }
+        throw new Error(payload.error || `Popup submission failed (HTTP ${res.status}).`);
       }
+      await loadConversation();
     } finally {
       setPopupResolvingIds((prev) => ({ ...prev, [sid]: false }));
     }
@@ -4081,6 +4372,15 @@ export function ErenMultiTurnThread({
   const completedOrInactiveTurns = resolvedActiveSessionId
     ? turns.filter((t) => resolveErenTurnSessionId(t) !== resolvedActiveSessionId)
     : turns;
+  const fallbackModalTurnSid = useMemo(() => {
+    if (resolvedActiveSessionId) return '';
+    for (let i = completedOrInactiveTurns.length - 1; i >= 0; i -= 1) {
+      if (completedOrInactiveTurns[i]?.pendingPopup) {
+        return resolveErenTurnSessionId(completedOrInactiveTurns[i]);
+      }
+    }
+    return '';
+  }, [completedOrInactiveTurns, resolvedActiveSessionId]);
 
   // Render the optimistic placeholder ONLY while waiting for POST /api/eren/sessions
   // to return a sessionId and ONLY if no stored turn already replaced it.
@@ -4118,12 +4418,16 @@ export function ErenMultiTurnThread({
               resumePending={Boolean(resumingIds[sid])}
               answerPending={Boolean(answeringIds[sid])}
               popupPending={Boolean(popupResolvingIds[sid])}
+              suppressPopupModal={Boolean(resolvedActiveSessionId) || sid !== fallbackModalTurnSid}
               onUndo={() => void handleUndo(sid)}
               onPause={() => void handlePause(sid)}
               onStop={() => void handleStop(sid)}
               onResume={() => void handleResume(sid)}
               onAnswerQuestion={(ans) => handleAnswerQuestion(sid, ans)}
               onResolvePopup={(res) => handleResolvePopup(sid, res)}
+              onLifecycleAck={(popup, stage, err) =>
+                handleThreadPopupLifecycleAck(sid, popup, stage, err)
+              }
               onOpenPopup={handleOpenManualPopup}
               onOpenPreview={handleOpenPreviewAll}
               onOpenFile={onOpenFile}
