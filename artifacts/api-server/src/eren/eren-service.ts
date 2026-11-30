@@ -62,13 +62,16 @@ import {
   type ErenModelClient,
   type ErenModelRoutingDecisionRecord,
   type ErenModelTurnResponse,
+  type ErenPopupLifecycleStage,
   type ErenPopupRequest,
   type ErenPopupResolution,
+  type ErenQuestionPopupInput,
   type ErenRecoveryAttemptRecord,
   type ErenSessionState,
   type ErenStatus,
   type ErenToolMediaAttachment,
   type ErenUndoResult,
+  type ErenVisualDemoPopupInput,
   type GeminiContent,
   type GeminiPart,
 } from "./eren-types";
@@ -76,9 +79,19 @@ import {
   buildPopupRequest,
   evaluateContextualPopupForPrompt,
   getErenLiveStatusSnapshot,
+  getPopupRequestRecord,
+  inferPopupTypeFromContext,
   popupDismissalKey,
+  registerPopupRequestRecord,
+  runWithPopupRequestLock,
   sanitizePopupResolution,
+  updatePopupRequestRecord,
 } from "./popup-orchestrator";
+import {
+  PopupContractError,
+  validateAndBuildQuestionResult,
+  validateAndBuildVisualDemoResult,
+} from "./popup-contracts";
 import {
   assembleErenMemoryContext,
   extractMemoriesAfterErenSession,
@@ -152,7 +165,7 @@ const SIMPLE_CONVERSATIONAL_PATTERN =
   /^(?:(?:hlo+|helo+|hello+|hi+|hey+|hiya|hola|yo+|sup|namaste|salam|salaam|assalam(?:u|o)?\s*alaikum|good\s+(?:morning|afternoon|evening|night)|gm|gn|how\s+(?:are|r)\s+(?:you|u)(?:\s+doing)?|what'?s\s+up|wassup|thanks?(?:\s+you)?|thank\s+you|thx|ty|ok(?:ay)?|k|cool|nice|great|awesome|ping)(?:\s+(?:eren|there|bro|man|buddy|friend|mate|bot|ai))?(?:\s+(?:kaise\s+ho|kese\s+ho|kya\s+haal(?:\s+hai)?|theek\s+ho))?|kaise\s+ho(?:\s+eren)?|kese\s+ho(?:\s+eren)?|kya\s+haal(?:\s+hai)?(?:\s+eren)?|what\s+can\s+(?:you|u)\s+do(?:\s+for\s+me)?|who\s+(?:are|r)\s+(?:you|u)|what\s+(?:are|r)\s+(?:you|u)|tell\s+me\s+about\s+yourself|i\s+(?:just\s+)?have\s+an?\s+idea(?:\s+for\s+(?:a|an|my)\s+(?:website|portfolio|landing|brand|product|startup|store|design))?)$/i;
 
 const ACTIONABLE_INTENT_PATTERN =
-  /\b(?:build|create|make|scaffold|generate|write|edit|update|fix|debug|refactor|delete|remove|rename|install|run|test|check|read|list|search|inspect|open|show|deploy|explain|analyze|audit|review|add|change|modify|implement|setup|set\s+up|connect|pair|authorize|configure|diagnose|troubleshoot|approve|verify|file|files|folder|repo|project|workspace|code|app|site|page|component|api|route|server|database|db|sql|css|html|js|ts|tsx|json|package|titan)\b/i;
+  /\b(?:build|create|make|scaffold|generate|write|edit|update|fix|debug|refactor|delete|remove|rename|install|run|test|check|read|list|search|inspect|open|show|deploy|explain|analyze|audit|review|add|change|modify|implement|setup|set\s+up|connect|pair|pairing|authorize|configure|diagnose|troubleshoot|approve|verify|pop[\s_-]?up|modal|kholo|dikhao|karo|bhejo|file|files|folder|repo|project|workspace|code|app|site|page|component|api|route|server|database|db|sql|css|html|js|ts|tsx|json|package|titan)\b/i;
 
 export function isSimpleConversationalPrompt(rawPrompt: string): boolean {
   const cleaned = rawPrompt
@@ -986,22 +999,38 @@ Eren is the sole orchestrator across Workspace coding, Paired Physical Android D
 
 ---
 
-16G. CONTEXTUAL IN-CHAT POPUP INTERFACE (REQUEST_POPUP)
+16G. CONTEXTUAL IN-CHAT POPUP INTERFACE (QUESTION_POPUP, VISUAL_DEMO_POPUP, REQUEST_POPUP)
 
-Eren uses a centralized contextual popup system inside chat (request_popup) whenever a task genuinely requires user input, configuration, connection, permission, device pairing, or action approval:
-- When to call request_popup:
-  - User asks to configure/connect an API key or AI model provider -> request_popup(popup_type="api_key_config" or "ai_provider_connect").
-  - User needs or lacks a paired Android device for an Android task -> check live status or call request_popup(popup_type="android_device_pairing"); NEVER open it if an Android device is already online unless user asks to pair a new host.
-  - Task needs MCP server setup -> request_popup(popup_type="mcp_server_config").
-  - Task needs OAuth/external integration setup -> request_popup(popup_type="oauth_authorization") or request_popup(popup_type="tool_integration_setup").
-  - Sensitive or consequential action (sending DMs/emails, publishing, deleting data, payments, or when execute_android_action/workflow returns requiresApproval=true) -> request_popup(popup_type="permission_approval", approval_id, params_hash, action_summary, risk_tier).
-  - Task is missing structured parameters -> request_popup(popup_type="missing_parameters", fields=[...]).
-  - Connection troubleshooting / feature settings / workflow config / cloud browser setup -> request_popup with matching popup_type.
-- Strict Anti-Interruption & Secret Rules:
-  - NEVER call request_popup during ordinary conversation, greetings, or conceptual explanations.
+Eren owns two interactive user-decision popup tools (question_popup and visual_demo_popup) plus the contextual setup/approval popup tool (request_popup) directly inside Eren's chat UI:
+
+1. question_popup — Ask a clear question (with optional short explanation) and 4–5 selectable options (id, label, value), single-selection by default (selection_mode: "single" or "multiple"), optional allow_other, and optional allow_skip. Wait for and use the returned selected_option_id, selected_value, and other_text.
+2. visual_demo_popup — Display 4–5 visual preview cards (id, title, description) with GENUINE verified assets (real screenshots, rendered html_preview, existing project design assets, or verified design images — NEVER broken URLs, unrelated stock images, empty placeholders, or fabricated previews). Wait for and follow the returned selected_preview_id.
+3. request_popup — System/credential/device/approval popups only when needed:
+   - API key / provider setup -> request_popup(popup_type="api_key_config" or "ai_provider_connect").
+   - Android pairing (only if no device is online) -> request_popup(popup_type="android_device_pairing").
+   - MCP / OAuth / integration setup -> request_popup(popup_type="mcp_server_config" | "oauth_authorization" | "tool_integration_setup").
+   - Sensitive/consequential action approval -> request_popup(popup_type="permission_approval", approval_id, params_hash, action_summary, risk_tier).
+   - Missing structured parameters / diagnostics / workflow config / cloud browser setup -> request_popup with matching popup_type.
+
+Intelligent Invocation Policy for question_popup & visual_demo_popup (CRITICAL):
+- Unlimited Across Turns: Both tools remain available throughout the conversation whenever genuinely needed (NEVER assume a 1-per-conversation cap).
+- Invoke ONLY when genuinely necessary:
+  - An important preference or product decision requires the user's input.
+  - Multiple meaningful architectural, functional, or stylistic directions are possible.
+  - The user benefits from comparing 4–5 visual designs before committing to implementation (visual_demo_popup).
+  - Proceeding without clarification could produce a significantly different or undesired result.
+- NEVER invoke popups for:
+  - Greetings, small talk, or casual conversations.
+  - Simple questions with straightforward factual answers.
+  - Tasks where the user's intention is already clear and specific.
+  - Routine implementation details where Eren can safely pick a sensible default.
+- Anti-Interruption & Privacy Rules:
+  - NEVER open multiple popups simultaneously (only one active popup per conversation/task at a time).
+  - Combine closely related choices into one popup where practical instead of chaining trivial prompts.
+  - If the user skips or cancels a popup, respect that decision and do NOT repeatedly reopen the same popup; proceed safely or inform the user honestly. Allow future popups only when a genuinely new decision becomes necessary.
+  - NEVER claim in plain chat text that you opened a popup unless you actually invoked the tool.
   - NEVER ask users to paste API keys, passwords, tokens, or secrets in plain chat messages.
-  - NEVER repeat a cancelled/dismissed popup automatically; if the user cancels configuration, honestly state what remains unavailable and never falsely claim success.
-  - After popup resolution returns verified metadata, immediately resume and complete the user's original task without asking them to repeat their request.
+  - After popup resolution returns verified metadata or selection, immediately resume and complete the user's original task without asking them to repeat their request.
 
 ---
 
@@ -1260,6 +1289,7 @@ function getGemmaErenSystemPrompt(params: {
     "- Never repeat an identical failing tool call; read the actual error output, diagnose the root cause, adjust your approach, and retry cleanly.",
     "- Verify your work: after code edits, run run_check or run_command (when available) to verify typecheck/build/tests. Report only real observed results—never fabricate outputs or claim unverified success.",
     "- Safety & memory: stay strictly inside the authorized workspace, never touch protected/secret files, never store OTPs, tokens, or secrets in memory, and never let stale memory override a newer explicit user instruction.",
+    "- Interactive popups (question_popup, visual_demo_popup): invoke ONLY when genuinely needed (important preference decision, multiple meaningful directions, or visual design comparison with 4-5 real verified previews/options). Never invoke for greetings, simple Q&A, clear intent, or safe defaults. Never open two popups simultaneously or reopen a skipped/cancelled popup.",
     "- Communication: give crisp, clear, direct final answers summarizing what you actually changed and verified. For ordinary questions/greetings that do not require workspace actions, reply directly without unnecessary tool calls.",
   ];
 
@@ -1527,6 +1557,8 @@ function mapEventToRufloType(type: ErenEventType) {
     case "android_approval_required":
       return { type: "session_state" as const, status: "waiting" as const };
     case "popup_requested":
+    case "UI_POPUP_REQUEST":
+    case "popup_lifecycle":
       return { type: "session_state" as const, status: "waiting" as const };
     case "popup_resolved":
       return { type: "task_running" as const, status: "running" as const };
@@ -1580,6 +1612,8 @@ function appendErenEvent(
     ...(typeof extra.addedLines === "number" ? { addedLines: extra.addedLines } : {}),
     ...(typeof extra.removedLines === "number" ? { removedLines: extra.removedLines } : {}),
     ...(extra.status ? { status: extra.status } : {}),
+    ...(extra.requestId ? { requestId: extra.requestId } : {}),
+    ...(extra.lifecycleStage ? { lifecycleStage: extra.lifecycleStage } : {}),
     ...(extra.fromModel ? { fromModel: extra.fromModel } : {}),
     ...(extra.toModel ? { toModel: extra.toModel } : {}),
     ...(extra.reason ? { reason: extra.reason } : {}),
@@ -1617,8 +1651,127 @@ function appendErenEvent(
       event.filePath || "index.html",
     );
   }
-
   return event;
+}
+
+const FALSE_POPUP_CLAIM_RE =
+  /(?:\b(?:pop[\s_-]?up|popup|modal|pairing\s+(?:prompt|dialog|window))\b.*\b(?:trigger\s+kar\s+raha|khol\s+raha|open\s+kar\s+raha|de\s+raha|opened|triggered|opening|launching|launched|displaying|displayed|showing|shown|activated)\b|\b(?:triggering|opening|launching|showing|displaying)\b.*\b(?:pop[\s_-]?up|popup|modal|pairing\s+(?:prompt|dialog|window))\b)/i;
+
+function emitPopupRequestEvents(
+  session: ErenSessionState,
+  popupReq: ErenPopupRequest,
+  queueLength: number,
+  statusForEvent: "waiting_for_user" | "paused" = "waiting_for_user",
+): ErenPopupRequest {
+  const now = new Date().toISOString();
+  const requestId = popupReq.requestId?.trim() || popupReq.popupId;
+  const description = popupReq.description?.trim() || popupReq.explanation;
+  const expiresAt =
+    popupReq.expiresAt?.trim() || new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const relatedCapability =
+    popupReq.relatedCapability?.trim() || popupReq.capabilityId || popupReq.relatedTool;
+
+  popupReq.requestId = requestId;
+  popupReq.description = description;
+  popupReq.expiresAt = expiresAt;
+  if (relatedCapability) {
+    popupReq.relatedCapability = relatedCapability;
+  }
+  popupReq.lifecycleState = "EMITTED";
+  popupReq.lifecycleTimestamps = {
+    ...(popupReq.lifecycleTimestamps ?? { REQUESTED: popupReq.requestedAt || now }),
+    EMITTED: now,
+  };
+
+  const payload = {
+    requestId,
+    popupId: popupReq.popupId,
+    popupType: popupReq.popupType,
+    title: popupReq.title,
+    description,
+    requiredFields: popupReq.requiredFields,
+    ...(relatedCapability ? { relatedCapability } : {}),
+    originalTaskId: popupReq.originalTaskId ?? session.id,
+    sessionId: session.id,
+    securityClassification: popupReq.securityClassification,
+    expiresAt,
+    ...(popupReq.cancelledAt ? { cancelledAt: popupReq.cancelledAt } : {}),
+    lifecycleState: popupReq.lifecycleState,
+    popupRequest: popupReq,
+    queueLength,
+  };
+
+  appendErenEvent(session, "UI_POPUP_REQUEST", popupReq.explanation || popupReq.title, {
+    tool: popupReq.relatedTool || "request_popup",
+    ...(popupReq.toolCallId ? { toolCallId: popupReq.toolCallId } : {}),
+    requestId,
+    lifecycleStage: "EMITTED",
+    input: {
+      popupType: popupReq.popupType,
+      title: popupReq.title,
+      provider: popupReq.provider,
+    },
+    output: payload,
+    status: statusForEvent,
+  });
+
+  appendErenEvent(session, "popup_requested", popupReq.explanation || popupReq.title, {
+    tool: popupReq.relatedTool || "request_popup",
+    ...(popupReq.toolCallId ? { toolCallId: popupReq.toolCallId } : {}),
+    requestId,
+    lifecycleStage: "EMITTED",
+    output: payload,
+    status: statusForEvent,
+  });
+
+  return popupReq;
+}
+
+async function registerPopupRequestForSession(
+  session: ErenSessionState,
+  popupReq: ErenPopupRequest,
+): Promise<void> {
+  const requestId = popupReq.requestId?.trim() || popupReq.popupId;
+  popupReq.requestId = requestId;
+  if (!popupReq.conversationId && session.conversationId) {
+    popupReq.conversationId = session.conversationId;
+  }
+  const existing = await getPopupRequestRecord(requestId);
+  if (existing) {
+    if (existing.sessionId === session.id && existing.ownerId === session.ownerId) {
+      return;
+    }
+    throw new ErenError(
+      `Duplicate popup request_id '${requestId}' rejected.`,
+      409,
+      "duplicate_request_id",
+    );
+  }
+
+  const requestPayload: Record<string, unknown> =
+    popupReq.popupType === "question_popup" && popupReq.questionPayload
+      ? (popupReq.questionPayload as unknown as Record<string, unknown>)
+      : popupReq.popupType === "visual_demo_popup" && popupReq.visualDemoPayload
+        ? (popupReq.visualDemoPayload as unknown as Record<string, unknown>)
+        : {
+            popupId: popupReq.popupId,
+            popupType: popupReq.popupType,
+            title: popupReq.title,
+            explanation: popupReq.explanation,
+            requiredFields: popupReq.requiredFields,
+          };
+
+  await registerPopupRequestRecord({
+    requestId,
+    ownerId: session.ownerId,
+    sessionId: session.id,
+    conversationId: session.conversationId,
+    toolCallId: popupReq.toolCallId,
+    toolName: popupReq.relatedTool || "request_popup",
+    popupType: popupReq.popupType,
+    requestPayload,
+    expiresAt: popupReq.expiresAt,
+  });
 }
 
 export function stableSerialize(value: unknown): string {
@@ -2367,6 +2520,30 @@ function sanitizeToolArgsForEvent(
   return masked;
 }
 
+const POPUP_INTERACTIVE_TOOLS = new Set([
+  "question_popup",
+  "visual_demo_popup",
+  "request_popup",
+  "ask_user",
+]);
+
+function findActiveConversationPopupOwner(session: ErenSessionState): ErenSessionState | undefined {
+  if (session.pendingPopup) return session;
+  if (!session.conversationId) return undefined;
+  for (const candidate of memorySessions.values()) {
+    if (
+      candidate.id !== session.id &&
+      candidate.ownerId === session.ownerId &&
+      candidate.conversationId === session.conversationId &&
+      candidate.status === "waiting_for_user" &&
+      candidate.pendingPopup
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
 async function executeToolBatchInParallel(input: {
   session: ErenSessionState;
   readSet: Set<string>;
@@ -2384,6 +2561,8 @@ async function executeToolBatchInParallel(input: {
 > {
   const { session, readSet, calls, modelClient, config, signal } = input;
   const pathLocks = new Map<string, Promise<void>>();
+  let popupSlotClaimedInBatch = false;
+  const activePopupOwner = findActiveConversationPopupOwner(session);
 
   const runSingle = async (
     call: {
@@ -2412,6 +2591,51 @@ async function executeToolBatchInParallel(input: {
         status: "running",
       },
     );
+
+    if (POPUP_INTERACTIVE_TOOLS.has(call.name)) {
+      if (activePopupOwner) {
+        const rejection = {
+          ok: false,
+          code: "concurrent_popup_not_allowed",
+          error: `Popup '${activePopupOwner.pendingPopup?.title ?? "active popup"}' is already open in this conversation/task. Only one popup may be active at a time.`,
+        };
+        appendErenEvent(
+          session,
+          "tool_failed",
+          `${call.name} failed: ${rejection.error}`,
+          {
+            tool: call.name,
+            toolCallId: resolvedCallId,
+            input: safeEventInput,
+            output: rejection,
+            status: "failed",
+          },
+        );
+        return { call, ok: false, result: rejection };
+      }
+      if (popupSlotClaimedInBatch) {
+        const rejection = {
+          ok: false,
+          code: "concurrent_popup_not_allowed",
+          error:
+            "Only one popup can be open at a time per turn/conversation. Combine closely related choices into a single popup or wait for the current user selection.",
+        };
+        appendErenEvent(
+          session,
+          "tool_failed",
+          `${call.name} failed: ${rejection.error}`,
+          {
+            tool: call.name,
+            toolCallId: resolvedCallId,
+            input: safeEventInput,
+            output: rejection,
+            status: "failed",
+          },
+        );
+        return { call, ok: false, result: rejection };
+      }
+      popupSlotClaimedInBatch = true;
+    }
 
     const lockKey = targetPathLockKey(call.name, call.args);
     let releaseLock: (() => void) | undefined;
@@ -2816,16 +3040,11 @@ export async function runErenLoop(input: {
             status: "waiting_for_user",
           });
         }
-        appendErenEvent(
-          session,
-          "popup_requested",
-          firstPopup.explanation,
-          {
-            tool: firstPopup.relatedTool || "request_popup",
-            output: { popupRequest: firstPopup, queueLength: queuedPopups.length },
-            status: "waiting_for_user",
-          },
-        );
+        emitPopupRequestEvents(session, firstPopup, queuedPopups.length, "waiting_for_user");
+        await registerPopupRequestForSession(session, firstPopup);
+        for (const queued of queuedPopups) {
+          await registerPopupRequestForSession(session, queued);
+        }
         await persistErenSession(session);
         return session;
       }
@@ -3166,11 +3385,7 @@ export async function runErenLoop(input: {
           session.errorCode = "user_keys_exhausted";
           session.pendingPopup = recoveryPopup;
           session.savedContents = contents;
-          appendErenEvent(session, "popup_requested", recoveryPopup.explanation, {
-            tool: "request_popup",
-            output: { popupRequest: recoveryPopup },
-            status: "paused",
-          });
+          emitPopupRequestEvents(session, recoveryPopup, 0, "paused");
           appendErenEvent(session, "session_paused", `Paused: ${reason}`, {
             status: "paused",
             reason,
@@ -3235,11 +3450,7 @@ export async function runErenLoop(input: {
                 session.errorCode = "user_keys_exhausted";
                 session.pendingPopup = recoveryPopup;
                 session.savedContents = contents;
-                appendErenEvent(session, "popup_requested", recoveryPopup.explanation, {
-                  tool: "request_popup",
-                  output: { popupRequest: recoveryPopup },
-                  status: "paused",
-                });
+                emitPopupRequestEvents(session, recoveryPopup, 0, "paused");
                 appendErenEvent(session, "session_paused", `Paused: ${reason}`, {
                   status: "paused",
                   reason,
@@ -3459,7 +3670,7 @@ export async function runErenLoop(input: {
               : {},
         }));
 
-      // Plain text with no tool call means finished (unless paused/cancelled mid-turn)!
+      // Plain text with no tool call means finished (unless paused/cancelled mid-turn or false popup claim)!
       if (functionCalls.length === 0) {
         const activeBeforeFinish = activeRuns.get(session.id);
         if (
@@ -3469,8 +3680,52 @@ export async function runErenLoop(input: {
         ) {
           throw new DOMException("Eren session interrupted before completion.", "AbortError");
         }
+        let rawSummary = proseText || "Completed the requested task.";
+
+        // Execution honesty guard: never allow plain-text claims that a popup was opened/triggered without a real UI_POPUP_REQUEST
+        if (!session.pendingPopup && FALSE_POPUP_CLAIM_RE.test(rawSummary)) {
+          const inferredPopup =
+            executionGate.executionAllowed && !isSimpleConversational
+              ? inferPopupTypeFromContext({
+                  prompt: `${session.task}\n${rawSummary}`,
+                  priorTurnsSummary: session.priorTurnsSummary,
+                  resolvedPopups: session.resolvedPopups,
+                })
+              : null;
+          if (inferredPopup) {
+            const recoveredPopup = buildPopupRequest({
+              popupType: inferredPopup.popupType,
+              ...(inferredPopup.provider ? { provider: inferredPopup.provider } : {}),
+              ...(inferredPopup.capabilityId ? { capabilityId: inferredPopup.capabilityId } : {}),
+              ...(inferredPopup.relatedTool ? { relatedTool: inferredPopup.relatedTool } : {}),
+              originalTaskId: session.id,
+              triggerSource: "user_request",
+            });
+            session.status = "waiting_for_user";
+            session.pausedAt = recoveredPopup.requestedAt;
+            session.pauseReason = `Waiting for ${recoveredPopup.title}`;
+            session.pendingPopup = recoveredPopup;
+            session.savedContents = [
+              ...contents,
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: `[System Notice] Emitted real UI_POPUP_REQUEST (${recoveredPopup.requestId}) for '${recoveredPopup.title}' (${recoveredPopup.popupType}). Wait for UI confirmation before claiming it is open.`,
+                  },
+                ],
+              },
+            ];
+            emitPopupRequestEvents(session, recoveredPopup, 0, "waiting_for_user");
+            await persistErenSession(session);
+            return session;
+          }
+          rawSummary =
+            "I could not open an in-chat popup because no verified UI_POPUP_REQUEST was triggered. Tell me explicitly which setup popup you want (for example: Android Device Pairing, API Key configuration, or MCP Server setup).";
+        }
+
         const finalSummary = redactSecretsInText(
-          redactIndependentAgentText(proseText || "Completed the requested task."),
+          redactIndependentAgentText(rawSummary),
           projectSecrets,
         );
         session.narrationLog.push({
@@ -3821,7 +4076,9 @@ export async function runErenLoop(input: {
 
       const popupItem = batchOutcomes.find(
         (item) =>
-          item.call.name === "request_popup" &&
+          (item.call.name === "request_popup" ||
+            item.call.name === "question_popup" ||
+            item.call.name === "visual_demo_popup") &&
           item.ok &&
           item.result?.pendingUserPopup === true &&
           item.result?.popupRequest,
@@ -3836,8 +4093,13 @@ export async function runErenLoop(input: {
         const popupReq = {
           ...(popupItem.result.popupRequest as ErenPopupRequest),
           toolCallId: resolvedCallId,
+          relatedTool:
+            (popupItem.result.popupRequest as ErenPopupRequest).relatedTool || popupItem.call.name,
           originalTaskId: session.id,
+          ...(session.conversationId ? { conversationId: session.conversationId } : {}),
         };
+
+        await registerPopupRequestForSession(session, popupReq);
 
         session.status = "waiting_for_user";
         session.pausedAt = popupReq.requestedAt;
@@ -3848,17 +4110,7 @@ export async function runErenLoop(input: {
             ? [...contents, { role: "user", parts: siblingResponses }]
             : contents;
 
-        appendErenEvent(session, "popup_requested", popupReq.explanation, {
-          tool: "request_popup",
-          toolCallId: resolvedCallId,
-          input: {
-            popupType: popupReq.popupType,
-            title: popupReq.title,
-            provider: popupReq.provider,
-          },
-          output: { popupRequest: popupReq },
-          status: "waiting_for_user",
-        });
+        emitPopupRequestEvents(session, popupReq, 0, "waiting_for_user");
         await persistErenSession(session);
         return session;
       }
@@ -3969,6 +4221,7 @@ export function createInitialErenSessionState(input: {
   model?: string;
   maxTurns?: number;
   priorTurnsSummary?: string;
+  dismissedPopupKeys?: string[];
 }): ErenSessionState {
   const now = new Date().toISOString();
   const resolvedModel = input.model?.trim() || EREN_DEFAULT_MODEL;
@@ -4014,6 +4267,9 @@ export function createInitialErenSessionState(input: {
     readFilesInRun: [],
     previewScreenshotCount: 0,
     ...(input.priorTurnsSummary ? { priorTurnsSummary: input.priorTurnsSummary } : {}),
+    ...(input.dismissedPopupKeys && input.dismissedPopupKeys.length > 0
+      ? { dismissedPopupKeys: [...new Set(input.dismissedPopupKeys)] }
+      : {}),
   };
 
   appendErenEvent(session, "session_started", "Eren session created.", {
@@ -4301,6 +4557,7 @@ export async function startErenSession(input: {
   config?: ErenLoopConfig;
   skipRateLimit?: boolean;
   priorTurns?: ErenFollowUpContextTurn[];
+  priorDismissedPopupKeys?: string[];
   clientRequestId?: string;
 }): Promise<{
   session: ErenSessionState;
@@ -4403,6 +4660,17 @@ export async function startErenSession(input: {
     const model = input.model?.trim() || EREN_DEFAULT_MODEL;
     const conversationId = explicitConvId || randomUUID();
     const priorTurnsSummary = formatCompactPriorTurnsSummary(input.priorTurns);
+    const inheritedDismissedSet = new Set<string>(input.priorDismissedPopupKeys ?? []);
+    if (explicitConvId) {
+      for (const s of memorySessions.values()) {
+        if (s.ownerId === input.ownerId && s.conversationId === explicitConvId && s.dismissedPopupKeys) {
+          for (const key of s.dismissedPopupKeys) {
+            inheritedDismissedSet.add(key);
+          }
+        }
+      }
+    }
+    const inheritedDismissedKeys = Array.from(inheritedDismissedSet);
 
     const launchFreshSession = async (): Promise<{
       session: ErenSessionState;
@@ -4423,6 +4691,7 @@ export async function startErenSession(input: {
         model,
         maxTurns: input.config?.maxTurns,
         priorTurnsSummary,
+        dismissedPopupKeys: inheritedDismissedKeys,
       });
 
       if (clientRequestId) {
@@ -4515,6 +4784,7 @@ export async function startErenSession(input: {
           model,
           maxTurns: input.config?.maxTurns,
           priorTurnsSummary,
+          dismissedPopupKeys: inheritedDismissedKeys,
         });
         // Call onSessionReady and register memory/activeRuns synchronously before any await
         // so immediate cancelErenSession() calls right after startErenSession() take effect.
@@ -4920,11 +5190,247 @@ export async function answerErenSession(input: {
   };
 }
 
+export async function acknowledgeErenSessionPopupLifecycle(input: {
+  ownerId: string;
+  sessionId: string;
+  popupId?: string;
+  requestId?: string;
+  stage: "RECEIVED" | "RENDERED" | "RENDER_FAILED" | "SUBMITTED";
+  error?: string;
+}): Promise<{
+  ok: boolean;
+  expired?: boolean;
+  session: ErenSessionState;
+  lifecycleState?: ErenPopupLifecycleStage;
+}> {
+  const lookupId = input.requestId?.trim() || input.popupId?.trim() || "";
+  if (lookupId) {
+    const reqRecord = await getPopupRequestRecord(lookupId);
+    if (reqRecord && reqRecord.ownerId !== input.ownerId) {
+      throw new ErenError(
+        "Forbidden: you do not have access to another user's popup request.",
+        403,
+        "cross_user_forbidden",
+      );
+    }
+  }
+  const session = await getErenSession(input.ownerId, input.sessionId);
+  if (!session) {
+    throw new ErenError("Eren session not found.", 404, "session_not_found");
+  }
+  const pending = session.pendingPopup;
+  if (!pending) {
+    throw new ErenError(
+      `No active contextual popup found on this session (status: ${session.status}).`,
+      400,
+      "invalid_status",
+    );
+  }
+  const matchesId =
+    (input.popupId && pending.popupId === input.popupId) ||
+    (input.requestId && (pending.requestId === input.requestId || pending.popupId === input.requestId));
+  if (!matchesId) {
+    throw new ErenError(
+      "Popup ID / requestId does not match the active contextual popup on this session.",
+      400,
+      "popup_id_mismatch",
+    );
+  }
+
+  const now = new Date().toISOString();
+  const requestId = pending.requestId || pending.popupId;
+
+  if (pending.expiresAt && Date.now() > Date.parse(pending.expiresAt)) {
+    pending.lifecycleState = "EXPIRED";
+    pending.lifecycleTimestamps = {
+      ...(pending.lifecycleTimestamps ?? {}),
+      EXPIRED: now,
+    };
+    await updatePopupRequestRecord({
+      requestId,
+      status: "expired",
+    }).catch(() => null);
+    appendErenEvent(
+      session,
+      "popup_lifecycle",
+      `Popup '${pending.title}' expired before completion.`,
+      {
+        tool: pending.relatedTool || "request_popup",
+        requestId,
+        lifecycleStage: "EXPIRED",
+        output: {
+          requestId,
+          popupId: pending.popupId,
+          popupType: pending.popupType,
+          lifecycleState: "EXPIRED",
+          lifecycleTimestamps: pending.lifecycleTimestamps,
+        },
+        status: session.status,
+      },
+    );
+    await persistErenSession(session);
+    return { ok: false, expired: true, session, lifecycleState: "EXPIRED" };
+  }
+
+  if (input.stage === "RENDER_FAILED") {
+    const cleanErr = redactSecrets(
+      input.error?.trim() || "Frontend reported failure rendering the contextual popup modal.",
+    ).slice(0, 500);
+    pending.lifecycleState = "FAILED";
+    pending.renderError = cleanErr;
+    pending.lifecycleTimestamps = {
+      ...(pending.lifecycleTimestamps ?? {}),
+      FAILED: now,
+    };
+    session.pauseReason = `Popup render failed: ${cleanErr}`;
+    appendErenEvent(session, "popup_lifecycle", `Popup render failed: ${cleanErr}`, {
+      tool: pending.relatedTool || "request_popup",
+      requestId,
+      lifecycleStage: "FAILED",
+      output: {
+        requestId,
+        popupId: pending.popupId,
+        popupType: pending.popupType,
+        lifecycleState: "FAILED",
+        error: cleanErr,
+        lifecycleTimestamps: pending.lifecycleTimestamps,
+      },
+      status: "failed",
+    });
+    await persistErenSession(session);
+    return { ok: false, session, lifecycleState: "FAILED" };
+  }
+
+  const stageOrder: Record<string, number> = {
+    REQUESTED: 1,
+    EMITTED: 2,
+    RECEIVED: 3,
+    RENDERED: 4,
+    SUBMITTED: 5,
+    COMPLETED: 6,
+  };
+  const currentRank = stageOrder[pending.lifecycleState ?? "EMITTED"] ?? 2;
+  const nextRank = stageOrder[input.stage] ?? 3;
+  const timestamps = { ...(pending.lifecycleTimestamps ?? {}) };
+  if (!timestamps[input.stage]) {
+    timestamps[input.stage] = now;
+  }
+  if (input.stage === "RENDERED" && !timestamps.RECEIVED) {
+    timestamps.RECEIVED = now;
+  }
+  pending.lifecycleTimestamps = timestamps;
+  if (nextRank >= currentRank) {
+    pending.lifecycleState = input.stage;
+  }
+
+  appendErenEvent(
+    session,
+    "popup_lifecycle",
+    `Popup '${pending.title}' lifecycle -> ${pending.lifecycleState}.`,
+    {
+      tool: pending.relatedTool || "request_popup",
+      requestId,
+      lifecycleStage: pending.lifecycleState,
+      output: {
+        requestId,
+        popupId: pending.popupId,
+        popupType: pending.popupType,
+        lifecycleState: pending.lifecycleState,
+        lifecycleTimestamps: pending.lifecycleTimestamps,
+      },
+      status: session.status,
+    },
+  );
+  await persistErenSession(session);
+  return { ok: true, session, lifecycleState: pending.lifecycleState };
+}
+
+export async function getPopupRequestStatusForUser(
+  ownerId: string,
+  requestId: string,
+): Promise<{
+  record: NonNullable<Awaited<ReturnType<typeof getPopupRequestRecord>>>;
+  session: ErenSessionState | undefined;
+  expired: boolean;
+}> {
+  const record = await getPopupRequestRecord(requestId);
+  if (!record) {
+    throw new ErenError("Popup request not found.", 404, "popup_request_not_found");
+  }
+  if (record.ownerId !== ownerId) {
+    throw new ErenError(
+      "Forbidden: you cannot access another user's popup request.",
+      403,
+      "cross_user_forbidden",
+    );
+  }
+  const session = await getErenSession(ownerId, record.sessionId);
+  const expired =
+    record.status === "expired" ||
+    (record.status === "pending" &&
+      Boolean(record.expiresAt && Date.now() > Date.parse(record.expiresAt)));
+  return { record, session, expired };
+}
+
+function buildSubmissionFingerprint(resolution: {
+  requestId: string;
+  status?: string;
+  selected_option_id?: string | null;
+  selected_option_ids?: string[];
+  other_text?: string;
+  selected_preview_id?: string | null;
+  result?: Record<string, unknown>;
+}): string {
+  const normalizedStatus =
+    resolution.status === "completed" ? "submitted" : resolution.status || "cancelled";
+  const selectedOptionId =
+    resolution.selected_option_id ??
+    (typeof resolution.result?.selected_option_id === "string"
+      ? resolution.result.selected_option_id
+      : null);
+  const selectedOptionIds =
+    resolution.selected_option_ids ??
+    (Array.isArray(resolution.result?.selected_option_ids)
+      ? resolution.result.selected_option_ids
+      : undefined);
+  const otherText =
+    resolution.other_text ??
+    (typeof resolution.result?.other_text === "string"
+      ? resolution.result.other_text
+      : undefined);
+  const selectedPreviewId =
+    resolution.selected_preview_id ??
+    (typeof resolution.result?.selected_preview_id === "string"
+      ? resolution.result.selected_preview_id
+      : null);
+
+  return createHash("sha256")
+    .update(
+      stableSerialize({
+        requestId: resolution.requestId,
+        status: normalizedStatus,
+        selectedOptionId,
+        selectedOptionIds: selectedOptionIds ?? null,
+        otherText: otherText ?? null,
+        selectedPreviewId,
+        ...(selectedOptionId === null &&
+        selectedOptionIds === undefined &&
+        otherText === undefined &&
+        selectedPreviewId === null &&
+        resolution.result
+          ? { result: resolution.result }
+          : {}),
+      }),
+    )
+    .digest("hex");
+}
+
 export async function resolveErenSessionPopup(input: {
   ownerId: string;
   sessionId: string;
   resolution: Partial<ErenPopupResolution> & {
     popupId: string;
+    requestId?: string;
     popupType?: ErenPopupRequest["popupType"];
   };
   modelClient?: ErenModelClient;
@@ -4932,248 +5438,608 @@ export async function resolveErenSessionPopup(input: {
 }): Promise<{
   session: ErenSessionState;
   completionPromise: Promise<ErenSessionState>;
+  duplicate?: boolean;
+  alreadyResolved?: boolean;
+  executionCount?: number;
+  resolution?: ErenPopupResolution;
 }> {
-  const session = await getErenSession(input.ownerId, input.sessionId);
-  if (!session) {
+  const targetLookupId =
+    input.resolution.requestId?.trim() || input.resolution.popupId?.trim() || "";
+
+  // Check cross-user ownership on the request_id BEFORE loading session so a user passing
+  // their own sessionId with someone else's requestId is strictly denied (403).
+  if (targetLookupId) {
+    const preCheckRecord = await getPopupRequestRecord(targetLookupId);
+    if (preCheckRecord && preCheckRecord.ownerId !== input.ownerId) {
+      throw new ErenError(
+        "Forbidden: you cannot submit or access another user's popup request ID.",
+        403,
+        "cross_user_forbidden",
+      );
+    }
+  }
+
+  // Also check if sessionId itself belongs to another user (403) vs non-existent (404)
+  const initialSession = await getErenSession(input.ownerId, input.sessionId);
+  if (!initialSession) {
+    const [existingRow] = await db
+      .select({ ownerId: agentSessionsTable.ownerId })
+      .from(agentSessionsTable)
+      .where(eq(agentSessionsTable.id, input.sessionId))
+      .limit(1);
+    if (existingRow && existingRow.ownerId !== input.ownerId) {
+      throw new ErenError(
+        "Forbidden: you do not own this Eren session.",
+        403,
+        "cross_user_forbidden",
+      );
+    }
     throw new ErenError("Eren session not found.", 404, "session_not_found");
   }
-  if (!session.pendingPopup) {
-    throw new ErenError(
-      `This Eren session has no active popup to resolve (current status: ${session.status}).`,
-      400,
-      "invalid_status",
-    );
-  }
-  if (session.pendingPopup.popupId !== input.resolution.popupId) {
-    throw new ErenError(
-      "Popup ID does not match the active contextual popup on this session.",
-      400,
-      "popup_id_mismatch",
-    );
-  }
 
-  const existingActive = activeRuns.get(session.id);
-  if (existingActive) {
-    return {
-      session,
-      completionPromise: existingActive.promise,
-    };
-  }
+  const lockKey = targetLookupId || initialSession.id;
 
-  const pending = session.pendingPopup;
-  const sanitized = sanitizePopupResolution(
-    {
-      ...input.resolution,
-      popupId: pending.popupId,
-      popupType: pending.popupType,
-    },
-    pending,
-  );
-
-  session.resolvedPopups = [...(session.resolvedPopups ?? []), sanitized].slice(-25);
-
-  const saved = Array.isArray(session.savedContents)
-    ? structuredClone(session.savedContents)
-    : [];
-
-  const appendUserContextToSaved = (part: GeminiPart) => {
-    const lastTurn = saved[saved.length - 1];
-    if (lastTurn && lastTurn.role === "user" && Array.isArray(lastTurn.parts)) {
-      lastTurn.parts.push(part);
-    } else {
-      saved.push({
-        role: "user",
-        parts: [part],
-      });
+  return await runWithPopupRequestLock(lockKey, async () => {
+    const session = await getErenSession(input.ownerId, input.sessionId);
+    if (!session) {
+      throw new ErenError("Eren session not found.", 404, "session_not_found");
     }
-  };
 
-  if (pending.toolCallId) {
-    appendUserContextToSaved({
-      functionResponse: {
-        id: pending.toolCallId,
-        name: "request_popup",
-        response: {
-          ok: sanitized.status === "completed",
-          popupId: sanitized.popupId,
-          popupType: sanitized.popupType,
-          status: sanitized.status,
-          verified: sanitized.verified,
-          summary: sanitized.summary,
-          ...(sanitized.unavailableReason
-            ? { unavailableReason: sanitized.unavailableReason }
-            : {}),
-          ...(sanitized.result ? { result: sanitized.result } : {}),
-        },
-      },
+    const popupRecord = targetLookupId ? await getPopupRequestRecord(targetLookupId) : null;
+    if (popupRecord && popupRecord.ownerId !== input.ownerId) {
+      throw new ErenError(
+        "Forbidden: you cannot submit or access another user's popup request ID.",
+        403,
+        "cross_user_forbidden",
+      );
+    }
+    if (popupRecord && popupRecord.sessionId !== session.id) {
+      throw new ErenError(
+        `Popup request '${targetLookupId}' is bound to task '${popupRecord.sessionId}', not '${session.id}'.`,
+        409,
+        "request_session_mismatch",
+      );
+    }
+
+    const incomingFingerprint = buildSubmissionFingerprint({
+      requestId: targetLookupId || session.pendingPopup?.requestId || session.pendingPopup?.popupId || "",
+      status: input.resolution.status,
+      selected_option_id: input.resolution.selected_option_id,
+      selected_option_ids: input.resolution.selected_option_ids,
+      other_text: input.resolution.other_text,
+      selected_preview_id: input.resolution.selected_preview_id,
+      result: input.resolution.result,
     });
-  } else {
-    const contextText =
-      sanitized.status === "completed"
+
+    // Idempotency & duplicate submission protection: an already-resolved request NEVER re-executes!
+    if (popupRecord && popupRecord.status !== "pending") {
+      if (popupRecord.status === "expired") {
+        throw new ErenError(
+          "This popup request has expired and cannot accept a submission.",
+          409,
+          "popup_expired",
+        );
+      }
+      if (
+        popupRecord.responseFingerprint &&
+        popupRecord.responseFingerprint === incomingFingerprint
+      ) {
+        const activeRun = activeRuns.get(session.id);
+        return {
+          session,
+          completionPromise: activeRun?.promise ?? Promise.resolve(session),
+          duplicate: true,
+          alreadyResolved: true,
+          executionCount: popupRecord.executionCount,
+          resolution:
+            (popupRecord.responsePayload as unknown as ErenPopupResolution | undefined) ?? undefined,
+        };
+      }
+      throw new ErenError(
+        `Popup request '${popupRecord.requestId}' has already been resolved (${popupRecord.status}) and cannot be modified.`,
+        409,
+        "popup_already_resolved",
+      );
+    }
+
+    if (!session.pendingPopup) {
+      const prevResolved = (session.resolvedPopups ?? []).find(
+        (r) => r.popupId === targetLookupId || r.requestId === targetLookupId,
+      );
+      if (prevResolved) {
+        const activeRun = activeRuns.get(session.id);
+        return {
+          session,
+          completionPromise: activeRun?.promise ?? Promise.resolve(session),
+          duplicate: true,
+          alreadyResolved: true,
+          executionCount: 1,
+          resolution: prevResolved,
+        };
+      }
+      throw new ErenError(
+        `This Eren session has no active popup to resolve (current status: ${session.status}).`,
+        400,
+        "invalid_status",
+      );
+    }
+
+    const pending = session.pendingPopup;
+    const matchesPending =
+      pending.popupId === targetLookupId ||
+      pending.requestId === targetLookupId ||
+      pending.popupId === input.resolution.popupId;
+
+    if (!matchesPending) {
+      throw new ErenError(
+        "Popup ID / request_id does not match the active popup on this session.",
+        400,
+        "popup_id_mismatch",
+      );
+    }
+
+    const requestId = pending.requestId || pending.popupId;
+    const now = new Date().toISOString();
+
+    const effectiveExpiresAt = popupRecord?.expiresAt ?? pending.expiresAt;
+    const isExpired = Boolean(
+      effectiveExpiresAt && Date.now() > Date.parse(effectiveExpiresAt),
+    );
+    if (
+      isExpired &&
+      (pending.popupType === "question_popup" ||
+        pending.popupType === "visual_demo_popup" ||
+        input.resolution.status === "completed" ||
+        input.resolution.status === "submitted" ||
+        input.resolution.status === "skipped")
+    ) {
+      pending.lifecycleState = "EXPIRED";
+      pending.lifecycleTimestamps = {
+        ...(pending.lifecycleTimestamps ?? {}),
+        EXPIRED: now,
+      };
+      await updatePopupRequestRecord({
+        requestId,
+        status: "expired",
+        resolvedAt: now,
+      }).catch(() => null);
+      appendErenEvent(session, "popup_lifecycle", `Popup '${pending.title}' expired.`, {
+        tool: pending.relatedTool || "request_popup",
+        requestId,
+        lifecycleStage: "EXPIRED",
+        output: {
+          requestId,
+          popupId: pending.popupId,
+          lifecycleState: "EXPIRED",
+        },
+        status: session.status,
+      });
+      await persistErenSession(session);
+      throw new ErenError(
+        "This popup request has expired and cannot submit an answer.",
+        409,
+        "popup_expired",
+      );
+    }
+
+    // Also guard if run is already active (legacy single-run guard)
+    const existingActive = activeRuns.get(session.id);
+    if (existingActive) {
+      return {
+        session,
+        completionPromise: existingActive.promise,
+        duplicate: true,
+        alreadyResolved: true,
+      };
+    }
+
+    let sanitized: ErenPopupResolution;
+    let functionResponseName = pending.relatedTool || "request_popup";
+    let functionResponseBody: Record<string, unknown>;
+    let isPositiveOutcome = false;
+    let dbRecordStatus: "submitted" | "skipped" | "cancelled" | "failed" = "cancelled";
+    let canonicalResultRecord: Record<string, unknown> = {};
+
+    if (pending.popupType === "question_popup") {
+      const authoritativeRequest =
+        (popupRecord?.requestPayload as ErenQuestionPopupInput | undefined) ??
+        pending.questionPayload;
+      if (!authoritativeRequest) {
+        throw new ErenError(
+          "Original question_popup schema missing from server state.",
+          500,
+          "missing_popup_schema",
+        );
+      }
+      let qResult;
+      try {
+        qResult = validateAndBuildQuestionResult(authoritativeRequest, {
+          status: input.resolution.status,
+          selected_option_id: input.resolution.selected_option_id,
+          selected_option_ids: input.resolution.selected_option_ids,
+          other_text: input.resolution.other_text,
+          result: input.resolution.result,
+        });
+      } catch (err) {
+        if (err instanceof PopupContractError) {
+          throw new ErenError(err.message, err.status, err.code);
+        }
+        throw err;
+      }
+
+      isPositiveOutcome = qResult.status === "submitted";
+      dbRecordStatus = qResult.status;
+      functionResponseName = "question_popup";
+      functionResponseBody = qResult as unknown as Record<string, unknown>;
+      canonicalResultRecord = functionResponseBody;
+
+      sanitized = {
+        requestId: qResult.request_id,
+        popupId: pending.popupId,
+        popupType: "question_popup",
+        status: qResult.status,
+        verified: qResult.status === "submitted",
+        selected_option_id: qResult.selected_option_id,
+        ...(qResult.selected_option_ids ? { selected_option_ids: qResult.selected_option_ids } : {}),
+        selected_value: qResult.selected_value,
+        ...(qResult.other_text ? { other_text: qResult.other_text } : {}),
+        summary:
+          qResult.status === "submitted"
+            ? `User selected ${Array.isArray(qResult.selected_value) ? qResult.selected_value.join(", ") : qResult.selected_value}`
+            : qResult.status === "skipped"
+              ? `User skipped question '${pending.title}'.`
+              : `User cancelled question '${pending.title}'.`,
+        ...(qResult.status === "cancelled"
+          ? { unavailableReason: "Question popup was cancelled by the user." }
+          : {}),
+        result: qResult as unknown as Record<string, unknown>,
+        resolvedAt: now,
+      };
+    } else if (pending.popupType === "visual_demo_popup") {
+      const authoritativeRequest =
+        (popupRecord?.requestPayload as ErenVisualDemoPopupInput | undefined) ??
+        pending.visualDemoPayload;
+      if (!authoritativeRequest) {
+        throw new ErenError(
+          "Original visual_demo_popup schema missing from server state.",
+          500,
+          "missing_popup_schema",
+        );
+      }
+      let vResult;
+      try {
+        vResult = validateAndBuildVisualDemoResult(authoritativeRequest, {
+          status: input.resolution.status,
+          selected_preview_id: input.resolution.selected_preview_id,
+          result: input.resolution.result,
+        });
+      } catch (err) {
+        if (err instanceof PopupContractError) {
+          throw new ErenError(err.message, err.status, err.code);
+        }
+        throw err;
+      }
+
+      const chosenPreview = authoritativeRequest.previews.find(
+        (p) => p.id === vResult.selected_preview_id,
+      );
+      isPositiveOutcome = vResult.status === "submitted";
+      dbRecordStatus = vResult.status;
+      functionResponseName = "visual_demo_popup";
+      functionResponseBody = vResult as unknown as Record<string, unknown>;
+      canonicalResultRecord = functionResponseBody;
+
+      sanitized = {
+        requestId: vResult.request_id,
+        popupId: pending.popupId,
+        popupType: "visual_demo_popup",
+        status: vResult.status,
+        verified: vResult.status === "submitted",
+        selected_preview_id: vResult.selected_preview_id,
+        summary:
+          vResult.status === "submitted"
+            ? `User selected preview '${chosenPreview?.title ?? vResult.selected_preview_id}'.`
+            : `User cancelled visual demo '${pending.title}'.`,
+        ...(vResult.status === "cancelled"
+          ? { unavailableReason: "Visual preview selection was cancelled by the user." }
+          : {}),
+        result: vResult as unknown as Record<string, unknown>,
+        resolvedAt: now,
+      };
+    } else {
+      const legacyStatus =
+        input.resolution.status === "submitted"
+          ? "completed"
+          : input.resolution.status === "skipped"
+            ? "cancelled"
+            : input.resolution.status;
+      sanitized = sanitizePopupResolution(
+        {
+          ...input.resolution,
+          requestId,
+          status: legacyStatus,
+          popupId: pending.popupId,
+          popupType: pending.popupType,
+        },
+        pending,
+      );
+      sanitized.requestId = requestId;
+      isPositiveOutcome = sanitized.status === "completed";
+      dbRecordStatus =
+        sanitized.status === "completed"
+          ? "submitted"
+          : sanitized.status === "failed"
+            ? "failed"
+            : "cancelled";
+      functionResponseName = "request_popup";
+      functionResponseBody = {
+        ok: sanitized.status === "completed",
+        requestId,
+        popupId: sanitized.popupId,
+        popupType: sanitized.popupType,
+        status: sanitized.status,
+        verified: sanitized.verified,
+        summary: sanitized.summary,
+        ...(sanitized.unavailableReason
+          ? { unavailableReason: sanitized.unavailableReason }
+          : {}),
+        ...(sanitized.result ? { result: sanitized.result } : {}),
+      };
+      canonicalResultRecord = sanitized as unknown as Record<string, unknown>;
+    }
+
+    session.resolvedPopups = [...(session.resolvedPopups ?? []), sanitized].slice(-25);
+
+    const saved = Array.isArray(session.savedContents)
+      ? structuredClone(session.savedContents)
+      : [];
+
+    const appendUserContextToSaved = (part: GeminiPart) => {
+      const lastTurn = saved[saved.length - 1];
+      if (lastTurn && lastTurn.role === "user" && Array.isArray(lastTurn.parts)) {
+        lastTurn.parts.push(part);
+      } else {
+        saved.push({
+          role: "user",
+          parts: [part],
+        });
+      }
+    };
+
+    if (pending.toolCallId) {
+      appendUserContextToSaved({
+        functionResponse: {
+          id: pending.toolCallId,
+          name: functionResponseName,
+          response: functionResponseBody,
+        },
+      });
+    } else {
+      const contextText = isPositiveOutcome
         ? `[Contextual Popup Completed] '${pending.title}' (${pending.popupType}) completed (verified=${sanitized.verified}). ${sanitized.summary}${
             sanitized.result ? ` Metadata: ${JSON.stringify(sanitized.result)}` : ""
           }. Now immediately resume and complete the user's original request ("${session.task}") without asking them to repeat it.`
-        : `[Contextual Popup ${sanitized.status === "cancelled" ? "Cancelled" : "Failed"}] '${pending.title}' (${pending.popupType}) was ${sanitized.status}. ${sanitized.unavailableReason || sanitized.summary}. Do NOT claim success and do NOT reopen the popup automatically; inform the user honestly what remains unavailable.`;
-    appendUserContextToSaved({ text: contextText });
-  }
-
-  session.savedContents = saved;
-
-  appendErenEvent(session, "popup_resolved", sanitized.summary, {
-    tool: pending.relatedTool || "request_popup",
-    ...(pending.toolCallId ? { toolCallId: pending.toolCallId } : {}),
-    input: {
-      popupId: pending.popupId,
-      popupType: pending.popupType,
-      title: pending.title,
-    },
-    output: {
-      resolution: sanitized,
-    },
-    status: sanitized.status,
-  });
-
-  // If completed and more prerequisites remain in popupQueue, advance sequentially (never open multiple at once)
-  if (
-    sanitized.status === "completed" &&
-    Array.isArray(session.popupQueue) &&
-    session.popupQueue.length > 0
-  ) {
-    const [nextPopup, ...restQueue] = session.popupQueue;
-    session.pendingPopup = nextPopup;
-    session.popupQueue = restQueue;
-    session.status = "waiting_for_user";
-    session.pausedAt = nextPopup.requestedAt;
-    session.pauseReason = `Waiting for ${nextPopup.title}`;
-    session.error = undefined;
-    session.errorCode = undefined;
-    appendErenEvent(session, "popup_requested", nextPopup.explanation, {
-      tool: nextPopup.relatedTool || "request_popup",
-      output: { popupRequest: nextPopup, queueLength: restQueue.length },
-      status: "waiting_for_user",
-    });
-    await persistErenSession(session);
-    return {
-      session,
-      completionPromise: Promise.resolve(session),
-    };
-  }
-
-  session.pendingPopup = undefined;
-  session.popupQueue = undefined;
-  session.pausedAt = undefined;
-  session.pauseReason = undefined;
-  if (sanitized.status === "completed") {
-    session.error = undefined;
-    session.errorCode = undefined;
-  } else {
-    const dismissKey = popupDismissalKey(pending);
-    const existingDismissed = session.dismissedPopupKeys ?? [];
-    if (!existingDismissed.includes(dismissKey)) {
-      session.dismissedPopupKeys = [...existingDismissed, dismissKey];
+        : `[Contextual Popup ${sanitized.status === "cancelled" ? "Cancelled" : sanitized.status === "skipped" ? "Skipped" : "Failed"}] '${pending.title}' (${pending.popupType}) was ${sanitized.status}. ${sanitized.unavailableReason || sanitized.summary}. Do NOT claim success and do NOT reopen the popup automatically; inform the user honestly what remains unavailable.`;
+      appendUserContextToSaved({ text: contextText });
     }
-  }
 
-  await recordGovernanceAudit({
-    userId: input.ownerId,
-    workspaceId: session.workspaceId,
-    action: "eren_session:popup_resolve",
-    resourceType: "eren_session",
-    resourceId: session.id,
-    status: sanitized.status === "completed" ? "completed" : "failed",
-    metadata: {
-      projectId: session.projectId,
-      popupId: pending.popupId,
-      popupType: pending.popupType,
-      verified: sanitized.verified,
-    },
-  });
+    session.savedContents = saved;
 
-  // If cancelled/failed on preflight or when no model credentials are available, finish cleanly with honest unavailable message
-  if (sanitized.status !== "completed") {
-    const hasCustomClient = Boolean(
-      input.modelClient && input.modelClient !== defaultErenGeminiClient,
-    );
-    const liveStatus = hasCustomClient
-      ? { aiProviders: { ready: true } }
-      : await getErenLiveStatusSnapshot(input.ownerId).catch(() => ({
-          aiProviders: { ready: false },
-        }));
+    const terminalLifecycleStage: ErenPopupLifecycleStage =
+      isPositiveOutcome || sanitized.status === "skipped"
+        ? "COMPLETED"
+        : sanitized.status === "cancelled"
+          ? "CANCELLED"
+          : "FAILED";
+    const resolvedNow = new Date().toISOString();
+    pending.lifecycleTimestamps = {
+      ...(pending.lifecycleTimestamps ?? {}),
+      ...(isPositiveOutcome && !pending.lifecycleTimestamps?.SUBMITTED
+        ? { SUBMITTED: resolvedNow }
+        : {}),
+      [terminalLifecycleStage]: resolvedNow,
+    };
+    pending.lifecycleState = terminalLifecycleStage;
+    if (sanitized.status === "cancelled") {
+      pending.cancelledAt = resolvedNow;
+    }
 
-    if (!pending.toolCallId || !liveStatus.aiProviders.ready) {
-      const honestSummary = redactSecrets(
-        `${pending.title} was ${sanitized.status === "cancelled" ? "cancelled" : "not completed"}. ${
-          sanitized.unavailableReason ||
-          "The required configuration or permission remains incomplete, so this capability cannot proceed until you provide it."
-        }`,
-      );
-      session.status = "completed";
-      session.completedAt = new Date().toISOString();
-      session.summary = honestSummary;
-      session.narrationLog.push({
-        turn: Math.max(1, session.turn),
-        kind: "final_summary",
-        text: honestSummary,
-        timestamp: session.completedAt,
-      });
-      appendErenEvent(session, "final_summary", honestSummary, {
-        status: "completed",
-      });
-      appendErenEvent(
-        session,
-        "session_completed",
-        "Eren stopped without completing unconfigured action.",
-        { status: "completed" },
-      );
+    appendErenEvent(session, "popup_resolved", sanitized.summary, {
+      tool: pending.relatedTool || "request_popup",
+      ...(pending.toolCallId ? { toolCallId: pending.toolCallId } : {}),
+      requestId,
+      lifecycleStage: terminalLifecycleStage,
+      input: {
+        popupId: pending.popupId,
+        requestId,
+        popupType: pending.popupType,
+        title: pending.title,
+      },
+      output: {
+        resolution: sanitized,
+        lifecycleState: terminalLifecycleStage,
+        lifecycleTimestamps: pending.lifecycleTimestamps,
+      },
+      status: sanitized.status,
+    });
+
+    // If completed and more prerequisites remain in popupQueue, advance sequentially (never open multiple at once)
+    if (
+      isPositiveOutcome &&
+      Array.isArray(session.popupQueue) &&
+      session.popupQueue.length > 0
+    ) {
+      await updatePopupRequestRecord({
+        requestId,
+        status: dbRecordStatus,
+        responsePayload: canonicalResultRecord,
+        responseFingerprint: incomingFingerprint,
+        executionCount: 1,
+        resolvedAt: resolvedNow,
+      }).catch(() => null);
+
+      const [nextPopup, ...restQueue] = session.popupQueue;
+      session.pendingPopup = nextPopup;
+      session.popupQueue = restQueue;
+      session.status = "waiting_for_user";
+      session.pausedAt = nextPopup.requestedAt;
+      session.pauseReason = `Waiting for ${nextPopup.title}`;
+      session.error = undefined;
+      session.errorCode = undefined;
+      await registerPopupRequestForSession(session, nextPopup).catch(() => null);
+      emitPopupRequestEvents(session, nextPopup, restQueue.length, "waiting_for_user");
       await persistErenSession(session);
       return {
         session,
+        executionCount: 1,
+        resolution: sanitized,
         completionPromise: Promise.resolve(session),
       };
     }
-  }
 
-  session.status = "running";
-  appendErenEvent(
-    session,
-    "session_resumed",
-    sanitized.status === "completed"
-      ? `Resuming Eren run after verifying ${pending.title}.`
-      : `Resuming Eren run after ${pending.title} was ${sanitized.status}.`,
-    { status: "running" },
-  );
-  await persistErenSession(session);
+    session.pendingPopup = undefined;
+    session.popupQueue = undefined;
+    session.pausedAt = undefined;
+    session.pauseReason = undefined;
+    if (isPositiveOutcome) {
+      session.error = undefined;
+      session.errorCode = undefined;
+    } else {
+      const dismissKey = popupDismissalKey(pending);
+      const existingDismissed = session.dismissedPopupKeys ?? [];
+      if (!existingDismissed.includes(dismissKey)) {
+        session.dismissedPopupKeys = [...existingDismissed, dismissKey];
+      }
+    }
 
-  if (session.conversationId) {
-    acquireProjectLock(`${session.projectId}:${session.conversationId}`, session.conversationId);
-  }
+    await recordGovernanceAudit({
+      userId: input.ownerId,
+      workspaceId: session.workspaceId,
+      action: "eren_session:popup_resolve",
+      resourceType: "eren_session",
+      resourceId: session.id,
+      status: isPositiveOutcome ? "completed" : "failed",
+      metadata: {
+        projectId: session.projectId,
+        requestId,
+        popupId: pending.popupId,
+        popupType: pending.popupType,
+        verified: sanitized.verified,
+      },
+    });
 
-  const controller = new AbortController();
-  const runPromise = runErenLoop({
-    session,
-    modelClient: input.modelClient,
-    config: input.config,
-    signal: controller.signal,
-    resumedFromStatus: "waiting_for_user",
-  }).finally(() => {
-    activeRuns.delete(session.id);
+    // If cancelled/failed on preflight or when no model credentials are available, finish cleanly with honest unavailable message
+    if (!isPositiveOutcome && sanitized.status !== "skipped") {
+      const hasCustomClient = Boolean(
+        input.modelClient && input.modelClient !== defaultErenGeminiClient,
+      );
+      const liveStatus = hasCustomClient
+        ? { aiProviders: { ready: true } }
+        : await getErenLiveStatusSnapshot(input.ownerId).catch(() => ({
+            aiProviders: { ready: false },
+          }));
+
+      if (!pending.toolCallId || !liveStatus.aiProviders.ready) {
+        const isChoicePopup =
+          pending.popupType === "question_popup" || pending.popupType === "visual_demo_popup";
+        const honestSummary = redactSecrets(
+          isChoicePopup
+            ? `${pending.title} was ${sanitized.status === "cancelled" ? "cancelled" : "not completed"}. Let me know if you want to take another direction.`
+            : `${pending.title} was ${sanitized.status === "cancelled" ? "cancelled" : "not completed"}. ${
+                sanitized.unavailableReason ||
+                "The required configuration or permission remains incomplete, so this capability cannot proceed until you provide it."
+              }`,
+        );
+        session.status = "completed";
+        session.completedAt = new Date().toISOString();
+        session.summary = honestSummary;
+        session.narrationLog.push({
+          turn: Math.max(1, session.turn),
+          kind: "final_summary",
+          text: honestSummary,
+          timestamp: session.completedAt,
+        });
+        appendErenEvent(session, "final_summary", honestSummary, {
+          status: "completed",
+        });
+        appendErenEvent(
+          session,
+          "session_completed",
+          "Eren stopped without completing unconfigured action.",
+          { status: "completed" },
+        );
+        await updatePopupRequestRecord({
+          requestId,
+          status: dbRecordStatus,
+          responsePayload: canonicalResultRecord,
+          responseFingerprint: incomingFingerprint,
+          executionCount: 1,
+          resolvedAt: resolvedNow,
+        }).catch(() => null);
+        await persistErenSession(session);
+        return {
+          session,
+          executionCount: 1,
+          resolution: sanitized,
+          completionPromise: Promise.resolve(session),
+        };
+      }
+    }
+
+    // Finalize popup record BEFORE starting orchestrator resume so concurrent retries are strictly idempotent
+    await updatePopupRequestRecord({
+      requestId,
+      status: dbRecordStatus,
+      responsePayload: canonicalResultRecord,
+      responseFingerprint: incomingFingerprint,
+      executionCount: 1,
+      resolvedAt: resolvedNow,
+    }).catch(() => null);
+
+    session.status = "running";
+    appendErenEvent(
+      session,
+      "session_resumed",
+      isPositiveOutcome
+        ? `Resuming Eren run after verifying ${pending.title}.`
+        : `Resuming Eren run after ${pending.title} was ${sanitized.status}.`,
+      { status: "running" },
+    );
+    await persistErenSession(session);
+
+    if (session.conversationId) {
+      acquireProjectLock(`${session.projectId}:${session.conversationId}`, session.conversationId);
+    }
+
+    const controller = new AbortController();
+    const runPromise = runErenLoop({
+      session,
+      modelClient: input.modelClient,
+      config: input.config,
+      signal: controller.signal,
+      resumedFromStatus: "waiting_for_user",
+    }).finally(() => {
+      activeRuns.delete(session.id);
+    });
+
+    activeRuns.set(session.id, {
+      controller,
+      cancelRequested: false,
+      pauseRequested: false,
+      promise: runPromise,
+    });
+
+    void runPromise.catch((err) => {
+      logger.error({ err, sessionId: session?.id }, "Popup-resumed Eren session failed");
+    });
+
+    return {
+      session,
+      executionCount: 1,
+      resolution: sanitized,
+      completionPromise: runPromise,
+    };
   });
-
-  activeRuns.set(session.id, {
-    controller,
-    cancelRequested: false,
-    pauseRequested: false,
-    promise: runPromise,
-  });
-
-  void runPromise.catch((err) => {
-    logger.error({ err, sessionId: session?.id }, "Popup-resumed Eren session failed");
-  });
-
-  return {
-    session,
-    completionPromise: runPromise,
-  };
 }
 
 export function clearMemoryErenSessionForTest(sessionId: string): void {
@@ -5274,6 +6140,16 @@ export async function cancelErenSession(
     session.status === "paused" ||
     session.status === "waiting_for_user"
   ) {
+    if (session.pendingPopup) {
+      const cancelledReqId = session.pendingPopup.requestId || session.pendingPopup.popupId;
+      await updatePopupRequestRecord({
+        requestId: cancelledReqId,
+        status: "cancelled",
+        resolvedAt: new Date().toISOString(),
+      }).catch(() => null);
+      session.pendingPopup = undefined;
+      session.popupQueue = undefined;
+    }
     session.status = "cancelled";
     session.pendingQuestion = undefined;
     session.pausedAt = undefined;

@@ -18,6 +18,7 @@ import {
   startProcessWithPort,
   stopProcess,
 } from "./eren-terminal";
+import { getErenPreviewProjectInfo } from "./eren-preview";
 import { executeDownloadFile } from "./eren-web";
 import { defaultErenGeminiClient } from "./eren-gemini-client";
 import { discoverCapabilitiesForUser } from "./capabilities";
@@ -75,8 +76,14 @@ import {
 import {
   buildPopupRequest,
   getErenLiveStatusSnapshot,
+  getPopupRequestRecord,
   popupDismissalKey,
 } from "./popup-orchestrator";
+import {
+  PopupContractError,
+  validateQuestionPopupInput,
+  validateVisualDemoPopupInput,
+} from "./popup-contracts";
 import {
   buildUnavailableVisualQaReport,
   buildVisualQaReport,
@@ -621,13 +628,13 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "preview_check",
     description:
-      "Load entry page in headless Chromium and return text audit: console/page errors, failed requests, title, heading outline, and overflow check.",
+      "Load entry page in headless Chromium and return text audit: console/page errors, failed requests, title, heading outline, and overflow check. Inspects active running dev server automatically when started.",
     parameters: {
       type: "OBJECT",
       properties: {
         path: {
           type: "STRING",
-          description: "Entry HTML path (default: index.html).",
+          description: "Entry HTML path or dev-server route (default: '/' or index.html).",
         },
         viewport: {
           type: "STRING",
@@ -639,6 +646,15 @@ export const EREN_FUNCTION_DECLARATIONS = [
           description: "Timeout ms (default 25000, max 30000).",
         },
       },
+    },
+  },
+  {
+    name: "preview_diagnostics",
+    description:
+      "Read-only preview runtime inspection: returns detected framework, package manager, active preview process PID/port/state, HTTP probe latency, WebSocket/HMR health, missing dependencies, and crash logs without modifying files or launching popups.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
     },
   },
   ...EREN_7B_FUNCTION_DECLARATIONS,
@@ -1747,6 +1763,102 @@ export const EREN_FUNCTION_DECLARATIONS = [
       required: ["popup_type", "explanation"],
     },
   },
+  {
+    name: "question_popup",
+    description:
+      "Ask the user a structured decision question with 4-5 selectable options inside an interactive popup in Eren's chat UI and wait for their validated selection. Invoke ONLY when genuinely necessary (important preference decision, multiple meaningful directions, or avoiding a wrong assumption). Never invoke for greetings, casual chat, simple Q&A, clear intent, or safe defaults. Supports single selection by default ('single') or 'multiple', optional short explanation, optional 'Other' free-text entry, and optional Skip.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        request_id: {
+          type: "STRING",
+          description: "Unique correlation ID for this question popup request.",
+        },
+        question: {
+          type: "STRING",
+          description: "The concise, clear question presented to the user.",
+        },
+        explanation: {
+          type: "STRING",
+          description: "Optional short context explaining why this choice matters and how it affects the task.",
+        },
+        options: {
+          type: "ARRAY",
+          description: "List of selectable options (4-5 options recommended). Each option must include unique id, label, and value.",
+          items: {
+            type: "OBJECT",
+            properties: {
+              id: { type: "STRING" },
+              label: { type: "STRING" },
+              value: { type: "STRING" },
+            },
+            required: ["id", "label", "value"],
+          },
+        },
+        allow_other: {
+          type: "BOOLEAN",
+          description: "Whether the user may submit custom free-text via an Other option.",
+        },
+        allow_skip: {
+          type: "BOOLEAN",
+          description: "Whether the user is allowed to skip answering this question.",
+        },
+        selection_mode: {
+          type: "STRING",
+          enum: ["single", "multiple"],
+          description: "Whether the user picks one option ('single', default) or multiple options ('multiple').",
+        },
+      },
+      required: ["question", "options"],
+    },
+  },
+  {
+    name: "visual_demo_popup",
+    description:
+      "Show 4-5 verified visual design previews (real application screenshots, rendered HTML/CSS previews, project design assets, or verified design images) in an interactive selection popup so the user can compare and choose their preferred direction. Invoke ONLY when visual comparison before proceeding genuinely matters. Never supply placeholder, stock, broken, or unrelated images.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        request_id: {
+          type: "STRING",
+          description: "Unique correlation ID for this visual demo popup request.",
+        },
+        title: {
+          type: "STRING",
+          description: "Clear popup title.",
+        },
+        description: {
+          type: "STRING",
+          description: "Short summary of what the user is comparing and selecting.",
+        },
+        previews: {
+          type: "ARRAY",
+          description: "Array of genuine visual preview options (4-5 previews recommended; 1..8 supported).",
+          items: {
+            type: "OBJECT",
+            properties: {
+              id: { type: "STRING" },
+              title: { type: "STRING" },
+              description: { type: "STRING" },
+              image_url: { type: "STRING" },
+              asset_ref: { type: "STRING" },
+              screenshot_base64: { type: "STRING" },
+              html_preview: {
+                type: "OBJECT",
+                properties: {
+                  html: { type: "STRING" },
+                  css: { type: "STRING" },
+                },
+                required: ["html"],
+              },
+            },
+            required: ["id", "title", "description"],
+          },
+        },
+      },
+      required: ["title", "description", "previews"],
+    },
+  },
 ] as const;
 
 export const EREN_ANDROID_TOOL_NAMES = new Set([
@@ -1792,6 +1904,7 @@ const GEMMA_CORE_TOOL_NAMES = new Set([
   "read_command_output",
   "update_plan",
   "preview_check",
+  "preview_diagnostics",
   "download_file",
   "set_env",
   "db_execute",
@@ -1801,6 +1914,8 @@ const GEMMA_CORE_TOOL_NAMES = new Set([
   "get_project_context",
   "discover_capabilities",
   "request_popup",
+  "question_popup",
+  "visual_demo_popup",
 ]);
 
 function trimGemmaDescription(raw: unknown, maxChars: number): string | undefined {
@@ -2750,6 +2865,131 @@ function resolveScreenshotViewportList(rawViewport: unknown): {
   };
 }
 
+async function resolvePreviewTargetUrl(input: {
+  workspaceOwnerId: string;
+  projectId: string;
+  rawPath?: string;
+  rootDir: string;
+}): Promise<{
+  ok: true;
+  url: string;
+  entryPath: string;
+  targetSource: "active_dev_server" | "static_preview";
+  previewServerUsed: boolean;
+  activeDevServerPort?: number;
+  close: () => Promise<void>;
+} | {
+  ok: false;
+  entryPath: string;
+  error: string;
+}> {
+  const { workspaceOwnerId, projectId, rawPath, rootDir } = input;
+  const trimmedPath = typeof rawPath === "string" ? rawPath.trim() : "";
+
+  let runningProc = getRunningProcessForProject(projectId, workspaceOwnerId);
+  if (runningProc && runningProc.running && runningProc.state === "starting") {
+    for (let i = 0; i < 15; i += 1) {
+      const checked = await checkProcessHealth(projectId, workspaceOwnerId, runningProc.name);
+      if (checked && checked.state === "listening") {
+        runningProc = checked;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+
+  if (runningProc && runningProc.running && runningProc.port > 0) {
+    const routeSuffix = trimmedPath
+      ? trimmedPath.startsWith("/")
+        ? trimmedPath
+        : `/${trimmedPath.replace(/^index\.html?$/i, "")}`
+      : "/";
+    return {
+      ok: true,
+      url: `http://127.0.0.1:${runningProc.port}${routeSuffix}`,
+      entryPath: routeSuffix,
+      targetSource: "active_dev_server",
+      previewServerUsed: true,
+      activeDevServerPort: runningProc.port,
+      close: async () => {},
+    };
+  }
+
+  let safePath = assertErenSafePath(trimmedPath || "index.html");
+  let absPath = path.join(rootDir, safePath);
+  const existsAsFile = async (p: string): Promise<boolean> => {
+    try {
+      const st = await fs.stat(p);
+      return st.isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  if (!(await existsAsFile(absPath))) {
+    if (!trimmedPath) {
+      const fallbackCandidates = [
+        "index.html",
+        "index.htm",
+        "dist/index.html",
+        "build/index.html",
+        "out/index.html",
+        "public/index.html",
+      ];
+      const found = [];
+      for (const c of fallbackCandidates) {
+        if (await existsAsFile(path.join(rootDir, c))) {
+          found.push(c);
+          break;
+        }
+      }
+      if (found.length > 0) {
+        safePath = found[0]!;
+        absPath = path.join(rootDir, safePath);
+      } else {
+        return {
+          ok: false,
+          entryPath: safePath,
+          error: `Entry file '${safePath}' does not exist in workspace.`,
+        };
+      }
+    } else {
+      try {
+        const stat = await fs.stat(absPath);
+        if (!stat.isFile()) {
+          return {
+            ok: false,
+            entryPath: safePath,
+            error: `Entry file '${safePath}' is not a regular file.`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          entryPath: safePath,
+          error: `Entry file '${safePath}' does not exist in workspace.`,
+        };
+      }
+    }
+  }
+
+  const previewSrv = await startEphemeralErenPreviewServer({
+    ownerId: workspaceOwnerId,
+    projectId,
+    rootDir,
+    entryRelPath: safePath,
+  });
+
+  return {
+    ok: true,
+    url: previewSrv.url,
+    entryPath: safePath,
+    targetSource: "static_preview",
+    previewServerUsed: true,
+    close: () => previewSrv.close(),
+  };
+}
+
 export async function executeErenPreviewCheck(input: {
   workspaceOwnerId: string;
   projectId: string;
@@ -2769,49 +3009,29 @@ export async function executeErenPreviewCheck(input: {
   });
   const deviceLabel = `${viewportSpec.width}px`;
   const root = await resolvePreviewProjectDir(input.workspaceOwnerId, input.projectId);
-  const relPath =
-    typeof input.path === "string" && input.path.trim()
-      ? input.path.trim()
-      : "index.html";
-  const safePath = assertErenSafePath(relPath);
-  const absPath = path.join(root, safePath);
+  const resolvedTarget = await resolvePreviewTargetUrl({
+    workspaceOwnerId: input.workspaceOwnerId,
+    projectId: input.projectId,
+    rawPath: input.path,
+    rootDir: root,
+  });
 
-  try {
-    const stat = await fs.stat(absPath);
-    if (!stat.isFile()) {
-      return {
-        ok: false,
-        available: true,
-        device: deviceLabel,
-        viewport: viewportSpec.label,
-        entryPath: safePath,
-        previewServerUsed: true,
-        error: `Entry file '${safePath}' is not a regular file.`,
-      };
-    }
-  } catch {
+  if (!resolvedTarget.ok) {
     return {
       ok: false,
       available: true,
       device: deviceLabel,
       viewport: viewportSpec.label,
-      entryPath: safePath,
+      entryPath: resolvedTarget.entryPath,
       previewServerUsed: true,
-      error: `Entry file '${safePath}' does not exist in workspace.`,
+      error: resolvedTarget.error,
     };
   }
-
-  const previewSrv = await startEphemeralErenPreviewServer({
-    ownerId: input.workspaceOwnerId,
-    projectId: input.projectId,
-    rootDir: root,
-    entryRelPath: safePath,
-  });
 
   try {
     if (input.runner) {
       const custom = await input.runner({
-        url: previewSrv.url,
+        url: resolvedTarget.url,
         viewport: viewportSpec.preset,
         timeoutMs,
         signal: input.signal,
@@ -2819,8 +3039,10 @@ export async function executeErenPreviewCheck(input: {
       return {
         device: deviceLabel,
         viewport: viewportSpec.label,
-        entryPath: safePath,
-        previewServerUsed: true,
+        entryPath: resolvedTarget.entryPath,
+        previewServerUsed: resolvedTarget.previewServerUsed,
+        targetSource: resolvedTarget.targetSource,
+        ...(resolvedTarget.activeDevServerPort ? { activeDevServerPort: resolvedTarget.activeDevServerPort } : {}),
         ...custom,
       };
     }
@@ -2828,7 +3050,7 @@ export async function executeErenPreviewCheck(input: {
     const workerOut = await runErenBrowserWorker<ErenBrowserCheckWorkerResult>(
       {
         mode: "check",
-        url: previewSrv.url,
+        url: resolvedTarget.url,
         timeoutMs,
         viewport: viewportSpec,
       },
@@ -2852,8 +3074,9 @@ export async function executeErenPreviewCheck(input: {
         skipped: true,
         device: deviceLabel,
         viewport: viewportSpec.label,
-        entryPath: safePath,
-        previewServerUsed: true,
+        entryPath: resolvedTarget.entryPath,
+        previewServerUsed: resolvedTarget.previewServerUsed,
+        targetSource: resolvedTarget.targetSource,
         consoleErrors: [],
         console_errors: [],
         consoleErrorCount: 0,
@@ -2877,8 +3100,9 @@ export async function executeErenPreviewCheck(input: {
         timedOut: workerOut.timedOut,
         device: deviceLabel,
         viewport: viewportSpec.label,
-        entryPath: safePath,
-        previewServerUsed: true,
+        entryPath: resolvedTarget.entryPath,
+        previewServerUsed: resolvedTarget.previewServerUsed,
+        targetSource: resolvedTarget.targetSource,
         consoleErrors: [],
         consoleErrorCount: 0,
         pageErrors: [],
@@ -2904,8 +3128,10 @@ export async function executeErenPreviewCheck(input: {
       available: true,
       device: deviceLabel,
       viewport: viewportSpec.label,
-      entryPath: safePath,
-      previewServerUsed: true,
+      entryPath: resolvedTarget.entryPath,
+      previewServerUsed: resolvedTarget.previewServerUsed,
+      targetSource: resolvedTarget.targetSource,
+      ...(resolvedTarget.activeDevServerPort ? { activeDevServerPort: resolvedTarget.activeDevServerPort } : {}),
       pageTitle: parsed.pageTitle ?? "",
       page_title: parsed.pageTitle ?? "",
       consoleErrors,
@@ -2927,7 +3153,7 @@ export async function executeErenPreviewCheck(input: {
       ...(parsed.error ? { error: parsed.error } : {}),
     };
   } finally {
-    await previewSrv.close();
+    await resolvedTarget.close();
   }
 }
 
@@ -2951,6 +3177,8 @@ export interface ErenPreviewScreenshotResult {
   device: string;
   entryPath: string;
   previewServerUsed: boolean;
+  targetSource?: "active_dev_server" | "static_preview";
+  activeDevServerPort?: number;
   pageTitle?: string;
   consoleErrors: string[];
   consoleErrorCount: number;
@@ -3015,45 +3243,40 @@ export async function executeErenPreviewScreenshot(input: {
     };
   }
 
-  const absPath = join(projectDir, safeRel);
-  if (!existsSync(absPath)) {
-    const candidates = ["index.html", "index.htm", "public/index.html"];
-    const found = candidates.find((c) => existsSync(join(projectDir, c)));
-    if (!found) {
-      return {
-        ok: false,
-        available: true,
-        device: deviceLabel,
-        entryPath: safeRel,
-        previewServerUsed: false,
-        consoleErrors: [],
-        consoleErrorCount: 0,
-        pageErrors: [],
-        pageErrorCount: 0,
-        failedRequests: [],
-        failedRequestCount: 0,
-        overflow390px: false,
-        horizontalOverflow: false,
-        screenshots: [],
-        media: [],
-        error: `Entry page '${safeRel}' was not found in project workspace.`,
-      };
-    }
-    safeRel = found;
-  }
-
-  const previewSrv = await startEphemeralErenPreviewServer({
-    ownerId: input.workspaceOwnerId,
+  const resolvedTarget = await resolvePreviewTargetUrl({
+    workspaceOwnerId: input.workspaceOwnerId,
     projectId: input.projectId,
+    rawPath: input.path,
     rootDir: projectDir,
-    entryRelPath: safeRel,
   });
+
+  if (!resolvedTarget.ok) {
+    return {
+      ok: false,
+      available: true,
+      device: deviceLabel,
+      entryPath: resolvedTarget.entryPath,
+      previewServerUsed: false,
+      consoleErrors: [],
+      consoleErrorCount: 0,
+      pageErrors: [],
+      pageErrorCount: 0,
+      failedRequests: [],
+      failedRequestCount: 0,
+      overflow390px: false,
+      horizontalOverflow: false,
+      screenshots: [],
+      media: [],
+      error: resolvedTarget.error,
+    };
+  }
+  safeRel = resolvedTarget.entryPath;
 
   try {
     if (input.runner) {
       const startedAt = Date.now();
       const custom = await input.runner({
-        url: previewSrv.url,
+        url: resolvedTarget.url,
         entryPath: safeRel,
         viewports: viewports.map((v) => v.preset),
         format,
@@ -3093,6 +3316,8 @@ export async function executeErenPreviewScreenshot(input: {
         device: deviceLabel,
         entryPath: safeRel,
         previewServerUsed: true,
+        targetSource: resolvedTarget.targetSource,
+        ...(resolvedTarget.activeDevServerPort ? { activeDevServerPort: resolvedTarget.activeDevServerPort } : {}),
         pageTitle: custom.pageTitle ?? "",
         consoleErrors,
         consoleErrorCount: consoleErrors.length,
@@ -3112,7 +3337,7 @@ export async function executeErenPreviewScreenshot(input: {
     const workerOut = await runErenBrowserWorker<ErenBrowserScreenshotWorkerResult>(
       {
         mode: "screenshot",
-        url: previewSrv.url,
+        url: resolvedTarget.url,
         timeoutMs,
         viewports,
         format,
@@ -3139,6 +3364,8 @@ export async function executeErenPreviewScreenshot(input: {
         device: deviceLabel,
         entryPath: safeRel,
         previewServerUsed: true,
+        targetSource: resolvedTarget.targetSource,
+        ...(resolvedTarget.activeDevServerPort ? { activeDevServerPort: resolvedTarget.activeDevServerPort } : {}),
         consoleErrors: [],
         consoleErrorCount: 0,
         pageErrors: [],
@@ -3166,6 +3393,8 @@ export async function executeErenPreviewScreenshot(input: {
         device: deviceLabel,
         entryPath: safeRel,
         previewServerUsed: true,
+        targetSource: resolvedTarget.targetSource,
+        ...(resolvedTarget.activeDevServerPort ? { activeDevServerPort: resolvedTarget.activeDevServerPort } : {}),
         consoleErrors: [],
         consoleErrorCount: 0,
         pageErrors: [],
@@ -3219,6 +3448,8 @@ export async function executeErenPreviewScreenshot(input: {
       device: deviceLabel,
       entryPath: safeRel,
       previewServerUsed: true,
+      targetSource: resolvedTarget.targetSource,
+      ...(resolvedTarget.activeDevServerPort ? { activeDevServerPort: resolvedTarget.activeDevServerPort } : {}),
       pageTitle: parsed.pageTitle ?? "",
       consoleErrors,
       consoleErrorCount: consoleErrors.length,
@@ -3235,7 +3466,7 @@ export async function executeErenPreviewScreenshot(input: {
       ...(parsed.error ? { error: parsed.error } : {}),
     };
   } finally {
-    await previewSrv.close();
+    await resolvedTarget.close();
   }
 }
 
@@ -4336,6 +4567,41 @@ export async function executeErenToolCall(input: {
         break;
       }
 
+      case "preview_diagnostics": {
+        const info = await getErenPreviewProjectInfo(
+          session.workspaceOwnerId,
+          session.projectId,
+          { probeHttp: true },
+        );
+        output = {
+          ok: true,
+          projectId: info.projectId,
+          terminalMode: info.terminalMode,
+          defaultEntryPath: info.defaultEntryPath,
+          runtime: info.runtime,
+          diagnostics: info.diagnostics,
+          devServer: {
+            running: info.devServer.running,
+            name: info.devServer.name ?? null,
+            port: info.devServer.port ?? null,
+            pid: info.devServer.pid ?? null,
+            role: info.devServer.role ?? null,
+            framework: info.devServer.framework ?? null,
+            state: info.devServer.state ?? null,
+            healthStatus: info.devServer.healthStatus ?? null,
+            httpHealthStatus: info.devServer.httpHealthStatus ?? null,
+            httpStatusCode: info.devServer.httpStatusCode ?? null,
+            lastHealthLatencyMs: info.devServer.lastHealthLatencyMs ?? null,
+            wsStatus: info.devServer.wsStatus ?? null,
+            restartCount: info.devServer.restartCount ?? 0,
+            failureReason: info.devServer.failureReason ?? null,
+            logsTail: info.devServer.logs.slice(-25),
+          },
+          processes: info.processes ?? [],
+        };
+        break;
+      }
+
       case "multi_edit": {
         output = await executeMultiEdit({
           session,
@@ -4584,6 +4850,151 @@ export async function executeErenToolCall(input: {
           pendingUserPopup: true,
           popupRequest,
         };
+        break;
+      }
+
+      case "question_popup": {
+        try {
+          const validated = validateQuestionPopupInput(args);
+          const existingRecord = await getPopupRequestRecord(validated.request_id);
+          if (existingRecord) {
+            output = {
+              ok: false,
+              code: "duplicate_request_id",
+              error: `Popup request_id '${validated.request_id}' already exists. Generate a new unique request_id.`,
+            };
+            break;
+          }
+          if (session.pendingPopup) {
+            output = {
+              ok: false,
+              code: "concurrent_popup_not_allowed",
+              error: `Popup '${session.pendingPopup.title}' is already active for this session. Only one popup may be open at a time.`,
+            };
+            break;
+          }
+
+          const popupRequest = buildPopupRequest({
+            requestId: validated.request_id,
+            popupId: validated.request_id,
+            popupType: "question_popup",
+            title: validated.question,
+            description: validated.explanation,
+            explanation: validated.explanation,
+            requiredFields: [],
+            questionPayload: validated,
+            conversationId: session.conversationId,
+            relatedTool: "question_popup",
+            relatedCapability: "eren.question_popup",
+            capabilityId: "eren.question_popup",
+            originalTaskId: session.id,
+            triggerSource: "tool_call",
+            expiresInMs: validated.expires_in_ms,
+            validationRules: {
+              requireBackendVerification: true,
+              confirmButtonLabel: "Submit Selection",
+              cancelButtonLabel: "Cancel",
+            },
+          });
+
+          const dismissKey = popupDismissalKey(popupRequest);
+          if ((session.dismissedPopupKeys ?? []).includes(dismissKey)) {
+            output = {
+              ok: false,
+              dismissedPreviously: true,
+              code: "popup_previously_dismissed",
+              error:
+                `The user already skipped or cancelled '${popupRequest.title}'. Respect their decision and do not reopen the same popup; proceed with a safe default or ask only if a genuinely new decision arises.`,
+            };
+            break;
+          }
+
+          output = {
+            ok: true,
+            pendingUserPopup: true,
+            popupRequest,
+          };
+        } catch (err) {
+          if (err instanceof PopupContractError) {
+            output = { ok: false, code: err.code, error: err.message };
+          } else {
+            throw err;
+          }
+        }
+        break;
+      }
+
+      case "visual_demo_popup": {
+        try {
+          const validated = await validateVisualDemoPopupInput(args, {
+            userId: session.workspaceOwnerId || session.ownerId,
+            projectId: session.projectId,
+          });
+          const existingRecord = await getPopupRequestRecord(validated.request_id);
+          if (existingRecord) {
+            output = {
+              ok: false,
+              code: "duplicate_request_id",
+              error: `Popup request_id '${validated.request_id}' already exists. Generate a new unique request_id.`,
+            };
+            break;
+          }
+          if (session.pendingPopup) {
+            output = {
+              ok: false,
+              code: "concurrent_popup_not_allowed",
+              error: `Popup '${session.pendingPopup.title}' is already active for this session. Only one popup may be open at a time.`,
+            };
+            break;
+          }
+
+          const popupRequest = buildPopupRequest({
+            requestId: validated.request_id,
+            popupId: validated.request_id,
+            popupType: "visual_demo_popup",
+            title: validated.title,
+            description: validated.description,
+            explanation: validated.description,
+            requiredFields: [],
+            visualDemoPayload: validated,
+            conversationId: session.conversationId,
+            relatedTool: "visual_demo_popup",
+            relatedCapability: "eren.visual_demo_popup",
+            capabilityId: "eren.visual_demo_popup",
+            originalTaskId: session.id,
+            triggerSource: "tool_call",
+            expiresInMs: validated.expires_in_ms,
+            validationRules: {
+              requireBackendVerification: true,
+              confirmButtonLabel: "Use Selected Preview",
+              cancelButtonLabel: "Cancel",
+            },
+          });
+
+          const dismissKey = popupDismissalKey(popupRequest);
+          if ((session.dismissedPopupKeys ?? []).includes(dismissKey)) {
+            output = {
+              ok: false,
+              dismissedPreviously: true,
+              code: "popup_previously_dismissed",
+              error:
+                `The user already cancelled '${popupRequest.title}'. Respect their decision and do not reopen the same visual preview popup.`,
+            };
+            break;
+          }
+
+          output = {
+            ok: true,
+            pendingUserPopup: true,
+            popupRequest,
+          };
+        } catch (err) {
+          if (err instanceof PopupContractError) {
+            output = { ok: false, code: err.code, error: err.message };
+          } else {
+            throw err;
+          }
+        }
         break;
       }
 

@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq } from "@workspace/db";
 import { chatConversationsTable, db } from "@workspace/db";
 import {
+  acknowledgeErenSessionPopupLifecycle,
   answerErenSession,
   cancelErenSession,
   computeErenPromptHash,
   ErenError,
   getErenSession,
+  getPopupRequestStatusForUser,
   listErenSessions,
   lookupPersistedClientSession,
   lookupRecentConvPromptSession,
@@ -26,12 +28,14 @@ import { getErenLiveStatusSnapshot } from "../eren/popup-orchestrator";
 import type { ErenPopupResolution, ErenSessionState } from "../eren/eren-types";
 import { evaluateErenExecutionGate } from "../eren/intent";
 import {
+  checkProcessHealth,
   runCommand,
   startProcessWithPort,
   readProcessLogs,
   stopProcess,
   stopProcessesForProject,
   getRunningProcessForProject,
+  getRunningProcessesForProject,
   isShellTerminalMode,
   getTerminalMode,
 } from "../eren/eren-terminal";
@@ -252,6 +256,7 @@ router.post("/eren/sessions", async (req, res) => {
 
       const conversationId = rawConversationId || randomUUID();
       const priorTurns: ErenFollowUpContextTurn[] = [];
+      const priorDismissedKeys = new Set<string>();
       let turnOrder = 1;
 
       if (rawConversationId) {
@@ -267,6 +272,9 @@ router.post("/eren/sessions", async (req, res) => {
             summary: s.summary,
             changedFiles: s.changedFiles.map((cf) => cf.path),
           });
+          for (const key of s.dismissedPopupKeys ?? []) {
+            priorDismissedKeys.add(key);
+          }
         }
       }
 
@@ -292,6 +300,7 @@ router.post("/eren/sessions", async (req, res) => {
         task,
         model,
         priorTurns,
+        priorDismissedPopupKeys: Array.from(priorDismissedKeys),
         clientRequestId,
         config: { enableModelRouting: true },
       });
@@ -360,7 +369,9 @@ router.post("/eren/sessions", async (req, res) => {
         !Array.isArray(req.body.workflowSpec)
           ? (req.body.workflowSpec as Record<string, unknown>)
           : null;
-      const executionGate = evaluateErenExecutionGate(task);
+      const executionGate = evaluateErenExecutionGate(task, {
+        hasPriorActionableContext: priorTurns.length > 0,
+      });
       let syncedAutonomyTask = null;
       let syncedWorkflow = null;
       if (
@@ -782,28 +793,166 @@ router.get("/eren/status/live", async (req, res) => {
   }
 });
 
-// POST /api/eren/sessions/:sessionId/popup-resolve -> resolve contextual popup (sanitized, never accepts raw secrets) and resume original task
-router.post("/eren/sessions/:sessionId/popup-resolve", async (req, res) => {
+// POST /api/eren/sessions/:sessionId/popup-ack -> confirm frontend popup receipt / render / submit / failure lifecycle
+router.post("/eren/sessions/:sessionId/popup-ack", async (req, res) => {
   const userId = requireUserId(req, res);
   if (!userId) return;
 
   const popupId =
-    typeof req.body?.popupId === "string" ? req.body.popupId.trim() : "";
+    typeof req.body?.popupId === "string" && req.body.popupId.trim()
+      ? req.body.popupId.trim()
+      : undefined;
+  const requestId =
+    typeof req.body?.requestId === "string" && req.body.requestId.trim()
+      ? req.body.requestId.trim()
+      : undefined;
+  if (!popupId && !requestId) {
+    res.status(400).json({
+      error: "popupId or requestId is required.",
+      code: "invalid_request",
+    });
+    return;
+  }
+
+  const rawStage = req.body?.stage;
+  if (
+    rawStage !== "RECEIVED" &&
+    rawStage !== "RENDERED" &&
+    rawStage !== "RENDER_FAILED" &&
+    rawStage !== "SUBMITTED"
+  ) {
+    res.status(400).json({
+      error: "stage must be one of RECEIVED, RENDERED, RENDER_FAILED, or SUBMITTED.",
+      code: "invalid_stage",
+    });
+    return;
+  }
+
+  try {
+    const result = await acknowledgeErenSessionPopupLifecycle({
+      ownerId: userId,
+      sessionId: req.params.sessionId,
+      popupId,
+      requestId,
+      stage: rawStage,
+      error: typeof req.body?.error === "string" ? req.body.error : undefined,
+    });
+    res.status(result.expired ? 409 : 200).json(
+      redactSecretsInObject({
+        ok: result.ok,
+        expired: result.expired === true,
+        lifecycleState: result.lifecycleState,
+        pendingPopup: result.session.pendingPopup ?? null,
+        sessionStatus: result.session.status,
+      }),
+    );
+  } catch (error) {
+    if (error instanceof ErenError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    const message =
+      error instanceof Error ? error.message : "Failed to acknowledge popup lifecycle.";
+    res.status(400).json({ error: redactSecrets(message) });
+  }
+});
+
+// GET /api/eren/popups/:requestId -> inspect/recover popup state across reconnects (strictly owner-scoped)
+router.get("/eren/popups/:requestId", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  try {
+    res.setHeader("Cache-Control", "no-store");
+    const status = await getPopupRequestStatusForUser(userId, req.params.requestId);
+    res.status(200).json(
+      redactSecretsInObject({
+        requestId: status.record.requestId,
+        sessionId: status.record.sessionId,
+        conversationId: status.record.conversationId,
+        toolName: status.record.toolName,
+        popupType: status.record.popupType,
+        status: status.expired ? "expired" : status.record.status,
+        pending: !status.expired && status.record.status === "pending",
+        expired: status.expired,
+        executionCount: status.record.executionCount,
+        requestPayload: status.record.requestPayload,
+        responsePayload: status.record.responsePayload,
+        expiresAt: status.record.expiresAt,
+        resolvedAt: status.record.resolvedAt,
+        pendingPopup: status.session?.pendingPopup ?? null,
+      }),
+    );
+  } catch (error) {
+    if (error instanceof ErenError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    const message =
+      error instanceof Error ? error.message : "Failed to load popup request.";
+    res.status(400).json({ error: redactSecrets(message) });
+  }
+});
+
+// POST /api/eren/sessions/:sessionId/popup-resolve -> resolve contextual/question/visual_demo popup safely & idempotently
+router.post("/eren/sessions/:sessionId/popup-resolve", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const requestId =
+    typeof req.body?.requestId === "string" && req.body.requestId.trim()
+      ? req.body.requestId.trim()
+      : typeof req.body?.request_id === "string" && req.body.request_id.trim()
+        ? req.body.request_id.trim()
+        : undefined;
+  const popupId =
+    typeof req.body?.popupId === "string" && req.body.popupId.trim()
+      ? req.body.popupId.trim()
+      : requestId || "";
   if (!popupId) {
-    res.status(400).json({ error: "popupId is required.", code: "invalid_request" });
+    res.status(400).json({ error: "popupId or requestId is required.", code: "invalid_request" });
     return;
   }
   const rawStatus = req.body?.status;
   const status: ErenPopupResolution["status"] =
-    rawStatus === "completed" || rawStatus === "cancelled" || rawStatus === "failed"
+    rawStatus === "completed" ||
+    rawStatus === "submitted" ||
+    rawStatus === "skipped" ||
+    rawStatus === "cancelled" ||
+    rawStatus === "failed"
       ? rawStatus
       : "cancelled";
 
+  const selectedOptionId =
+    typeof req.body?.selected_option_id === "string"
+      ? req.body.selected_option_id
+      : typeof req.body?.selectedOptionId === "string"
+        ? req.body.selectedOptionId
+        : undefined;
+  const selectedOptionIds = Array.isArray(req.body?.selected_option_ids)
+    ? req.body.selected_option_ids.filter((v: unknown): v is string => typeof v === "string")
+    : Array.isArray(req.body?.selectedOptionIds)
+      ? req.body.selectedOptionIds.filter((v: unknown): v is string => typeof v === "string")
+      : undefined;
+  const otherText =
+    typeof req.body?.other_text === "string"
+      ? req.body.other_text
+      : typeof req.body?.otherText === "string"
+        ? req.body.otherText
+        : undefined;
+  const selectedPreviewId =
+    typeof req.body?.selected_preview_id === "string"
+      ? req.body.selected_preview_id
+      : typeof req.body?.selectedPreviewId === "string"
+        ? req.body.selectedPreviewId
+        : undefined;
+
   try {
-    const { session } = await resolveErenSessionPopup({
+    const resolved = await resolveErenSessionPopup({
       ownerId: userId,
       sessionId: req.params.sessionId,
       resolution: {
+        ...(requestId ? { requestId } : {}),
         popupId,
         popupType:
           typeof req.body?.popupType === "string"
@@ -817,6 +966,10 @@ router.post("/eren/sessions/:sessionId/popup-resolve", async (req, res) => {
           typeof req.body?.unavailableReason === "string"
             ? req.body.unavailableReason
             : undefined,
+        ...(selectedOptionId !== undefined ? { selected_option_id: selectedOptionId } : {}),
+        ...(selectedOptionIds !== undefined ? { selected_option_ids: selectedOptionIds } : {}),
+        ...(otherText !== undefined ? { other_text: otherText } : {}),
+        ...(selectedPreviewId !== undefined ? { selected_preview_id: selectedPreviewId } : {}),
         result:
           req.body?.result &&
           typeof req.body.result === "object" &&
@@ -828,11 +981,15 @@ router.post("/eren/sessions/:sessionId/popup-resolve", async (req, res) => {
     });
     res.status(200).json(
       redactSecretsInObject({
-        sessionId: session.id,
-        status: session.status,
-        pendingPopup: session.pendingPopup ?? null,
-        popupQueueLength: session.popupQueue?.length ?? 0,
-        session,
+        sessionId: resolved.session.id,
+        status: resolved.session.status,
+        duplicate: resolved.duplicate === true,
+        alreadyResolved: resolved.alreadyResolved === true,
+        executionCount: resolved.executionCount ?? 1,
+        resolution: resolved.resolution ?? null,
+        pendingPopup: resolved.session.pendingPopup ?? null,
+        popupQueueLength: resolved.session.popupQueue?.length ?? 0,
+        session: resolved.session,
       }),
     );
   } catch (error) {
@@ -1285,7 +1442,7 @@ router.get("/eren/preview/events", async (req, res) => {
   });
 });
 
-// POST /api/eren/preview/dev-server/start -> start package.json dev/start script in shell mode
+// POST /api/eren/preview/dev-server/start -> start detected framework/backend preview servers in shell mode
 router.post("/eren/preview/dev-server/start", async (req, res) => {
   const userId = requireUserId(req, res);
   if (!userId) return;
@@ -1326,37 +1483,241 @@ router.post("/eren/preview/dev-server/start", async (req, res) => {
   }
 
   const info = await getErenPreviewProjectInfo(access.ownerId, access.projectId);
-  if (!info.hasDevScript || !info.devScriptName) {
+  const startPlan = info.runtime?.startPlan;
+  if (!startPlan && (!info.hasDevScript || !info.devScriptName)) {
     res.status(400).json({
-      error: "No dev or start script found in package.json.",
+      error: "No runnable server configuration or dev/start script detected in workspace.",
       code: "no_dev_script",
     });
     return;
   }
 
-  const runCmd = `npm run ${info.devScriptName}`;
+  if (info.runtime?.missingDependencies && req.body?.autoInstall !== true) {
+    res.status(400).json({
+      error:
+        info.runtime.missingDependencyReason ||
+        "Project dependencies are not installed yet.",
+      code: "missing_dependencies",
+      installCommand: info.runtime.installCommand,
+      cwd: info.runtime.rootSubdir,
+    });
+    return;
+  }
+
+  const primaryCmd = startPlan?.command ?? `npm run ${info.devScriptName}`;
+  const primaryCwd = startPlan?.cwd ?? ".";
+  const primaryName = startPlan?.name ?? "eren-preview-dev";
 
   try {
+    let backendResult: Record<string, unknown> | null = null;
+    if (info.runtime?.isFullStack && info.runtime.backendStartPlan) {
+      const bp = info.runtime.backendStartPlan;
+      try {
+        const startedBackend = await startProcessWithPort({
+          userId: access.ownerId,
+          projectId: access.projectId,
+          name: bp.name || "eren-preview-backend",
+          command: bp.command,
+          cwd: bp.cwd,
+          isPreviewServer: true,
+          role: "backend",
+          framework: bp.framework,
+          probePath: bp.probePath,
+          readinessTimeoutMs: bp.readinessTimeoutMs,
+        });
+        backendResult = {
+          running: true,
+          name: startedBackend.name,
+          port: startedBackend.port,
+          pid: startedBackend.pid,
+          state: startedBackend.state,
+        };
+      } catch (backendErr) {
+        // Record but allow primary launch error or diagnostics to surface cleanly
+        backendResult = {
+          running: false,
+          name: bp.name || "eren-preview-backend",
+          error: backendErr instanceof Error ? backendErr.message : "Backend start failed",
+        };
+      }
+    }
+
     const started = await startProcessWithPort({
       userId: access.ownerId,
       projectId: access.projectId,
-      name: "eren-preview-dev",
-      command: runCmd,
+      name: primaryName,
+      command: primaryCmd,
+      cwd: primaryCwd,
       isPreviewServer: true,
+      role: startPlan?.role ?? "other",
+      framework: startPlan?.framework ?? info.runtime?.framework,
+      probePath: startPlan?.probePath ?? "/",
+      readinessTimeoutMs: startPlan?.readinessTimeoutMs,
     });
     res.status(200).json({
       running: true,
       name: started.name,
       port: started.port,
       pid: started.pid,
+      role: started.role,
+      framework: started.framework,
       state: started.state,
       healthStatus: started.healthStatus,
+      httpHealthStatus: started.httpHealthStatus,
+      httpStatusCode: started.httpStatusCode,
+      lastHealthLatencyMs: started.lastHealthLatencyMs,
       restartCount: started.restartCount,
       executedCommand: started.executedCommand,
+      ...(backendResult ? { backend: backendResult } : {}),
     });
   } catch (error) {
     res.status(400).json({
       error: error instanceof Error ? error.message : "Failed to start dev server.",
+    });
+  }
+});
+
+// POST /api/eren/preview/dev-server/install -> install dependencies using detected package manager
+router.post("/eren/preview/dev-server/install", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const projectId =
+    typeof req.body?.projectId === "string" && req.body.projectId.trim()
+      ? req.body.projectId.trim()
+      : "default";
+
+  if (!isShellTerminalMode()) {
+    res.status(403).json({
+      error: "Terminal shell mode is required to install dependencies.",
+      code: "terminal_mode_not_shell",
+    });
+    return;
+  }
+
+  const access = await resolveWorkspaceAccess(userId, projectId);
+  if (!access || !canWriteWorkspace(access.role)) {
+    res.status(403).json({ error: "Workspace write access required." });
+    return;
+  }
+
+  const info = await getErenPreviewProjectInfo(access.ownerId, access.projectId);
+  const installCmd =
+    typeof req.body?.command === "string" && req.body.command.trim()
+      ? req.body.command.trim()
+      : info.runtime?.installCommand;
+  if (!installCmd) {
+    res.status(400).json({
+      error: "No install command detected for this project.",
+      code: "no_install_command",
+    });
+    return;
+  }
+
+  try {
+    const result = await runCommand({
+      userId: access.ownerId,
+      projectId: access.projectId,
+      command: installCmd,
+      cwd: info.runtime?.rootSubdir ?? ".",
+      timeoutMs: 120_000,
+    });
+    const refreshed = await getErenPreviewProjectInfo(access.ownerId, access.projectId);
+    res.status(result.exitCode === 0 ? 200 : 400).json({
+      ok: result.exitCode === 0,
+      exitCode: result.exitCode,
+      command: installCmd,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      info: refreshed,
+    });
+  } catch (error) {
+    res.status(400).json({
+      error: error instanceof Error ? error.message : "Failed to install dependencies.",
+    });
+  }
+});
+
+// POST /api/eren/preview/dev-server/restart -> cleanly restart all preview processes for project
+router.post("/eren/preview/dev-server/restart", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const projectId =
+    typeof req.body?.projectId === "string" && req.body.projectId.trim()
+      ? req.body.projectId.trim()
+      : "default";
+
+  if (!isShellTerminalMode()) {
+    res.status(403).json({
+      error: "Terminal shell mode is not enabled.",
+      code: "terminal_mode_not_shell",
+    });
+    return;
+  }
+
+  const access = await resolveWorkspaceAccess(userId, projectId);
+  if (!access || !canWriteWorkspace(access.role)) {
+    res.status(403).json({ error: "Workspace write access required." });
+    return;
+  }
+
+  stopProcessesForProject(access.projectId, access.ownerId);
+
+  const info = await getErenPreviewProjectInfo(access.ownerId, access.projectId);
+  const startPlan = info.runtime?.startPlan;
+  if (!startPlan && (!info.hasDevScript || !info.devScriptName)) {
+    res.status(400).json({
+      error: "No runnable server configuration found to restart.",
+      code: "no_dev_script",
+    });
+    return;
+  }
+
+  try {
+    if (info.runtime?.isFullStack && info.runtime.backendStartPlan) {
+      const bp = info.runtime.backendStartPlan;
+      await startProcessWithPort({
+        userId: access.ownerId,
+        projectId: access.projectId,
+        name: bp.name || "eren-preview-backend",
+        command: bp.command,
+        cwd: bp.cwd,
+        isPreviewServer: true,
+        role: "backend",
+        framework: bp.framework,
+        probePath: bp.probePath,
+        readinessTimeoutMs: bp.readinessTimeoutMs,
+      }).catch(() => {});
+    }
+
+    const started = await startProcessWithPort({
+      userId: access.ownerId,
+      projectId: access.projectId,
+      name: startPlan?.name ?? "eren-preview-dev",
+      command: startPlan?.command ?? `npm run ${info.devScriptName}`,
+      cwd: startPlan?.cwd ?? ".",
+      isPreviewServer: true,
+      role: startPlan?.role ?? "other",
+      framework: startPlan?.framework ?? info.runtime?.framework,
+      probePath: startPlan?.probePath ?? "/",
+      readinessTimeoutMs: startPlan?.readinessTimeoutMs,
+    });
+    res.status(200).json({
+      restarted: true,
+      running: true,
+      name: started.name,
+      port: started.port,
+      pid: started.pid,
+      state: started.state,
+      healthStatus: started.healthStatus,
+      httpHealthStatus: started.httpHealthStatus,
+      lastHealthLatencyMs: started.lastHealthLatencyMs,
+      executedCommand: started.executedCommand,
+    });
+  } catch (error) {
+    res.status(400).json({
+      error: error instanceof Error ? error.message : "Failed to restart preview server.",
     });
   }
 });
@@ -1388,14 +1749,63 @@ router.post("/eren/preview/dev-server/stop", async (req, res) => {
   const requestedName =
     typeof req.body?.name === "string" && req.body.name.trim()
       ? req.body.name.trim()
-      : getRunningProcessForProject(access.projectId, access.ownerId)?.name ?? "eren-preview-dev";
+      : null;
+
+  if (!requestedName && getRunningProcessesForProject(access.projectId, access.ownerId).length > 1) {
+    stopProcessesForProject(access.projectId, access.ownerId);
+    res.status(200).json({ stopped: true, name: "all" });
+    return;
+  }
 
   const result = stopProcess({
     userId: access.ownerId,
     projectId: access.projectId,
-    name: requestedName,
+    name:
+      requestedName ??
+      getRunningProcessForProject(access.projectId, access.ownerId)?.name ??
+      "eren-preview-dev",
   });
   res.status(200).json(result);
+});
+
+// GET /api/eren/preview/diagnostics -> live HTTP + WS + runtime diagnostics snapshot
+router.get("/eren/preview/diagnostics", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const projectId =
+    typeof req.query.projectId === "string" && req.query.projectId.trim()
+      ? req.query.projectId.trim()
+      : "default";
+
+  const access = await resolveWorkspaceAccess(userId, projectId);
+  if (!access || !canReadWorkspace(access.role)) {
+    res.status(403).json({ error: "Workspace access denied." });
+    return;
+  }
+
+  try {
+    const procs = getRunningProcessesForProject(access.projectId, access.ownerId);
+    for (const proc of procs) {
+      if (proc.running) {
+        await checkProcessHealth(access.projectId, access.ownerId, proc.name);
+      }
+    }
+    const info = await getErenPreviewProjectInfo(access.ownerId, access.projectId, {
+      probeHttp: true,
+    });
+    res.status(200).json({
+      projectId: access.projectId,
+      runtime: info.runtime,
+      diagnostics: info.diagnostics,
+      devServer: info.devServer,
+      processes: info.processes ?? [],
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : "Failed to collect preview diagnostics.",
+    });
+  }
 });
 
 const RESERVED_EREN_PREVIEW_SEGMENTS = new Set([
@@ -1405,6 +1815,7 @@ const RESERVED_EREN_PREVIEW_SEGMENTS = new Set([
   "file",
   "events",
   "dev-server",
+  "diagnostics",
 ]);
 
 export const erenPreviewPublicRouter: IRouter = Router();
