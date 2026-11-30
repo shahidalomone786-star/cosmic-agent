@@ -13,6 +13,7 @@ import {
   captureSessionFromResponse,
   withSessionInit,
 } from '@/lib/session-token';
+import { safeStorage } from '@/lib/safe-storage';
 import {
   buildWebSessionCapabilitiesPayload,
   consumePendingShareTarget,
@@ -560,18 +561,14 @@ async function maFetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 function getOrCreateDeviceSessionId(): string {
   const key = 'cosmic:ma-web-session-id';
-  try {
-    const existing = localStorage.getItem(key);
-    if (existing) return existing;
-    const next =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? `ws_${crypto.randomUUID().slice(0, 12)}`
-        : `ws_${Date.now().toString(36)}`;
-    localStorage.setItem(key, next);
-    return next;
-  } catch {
-    return `ws_${Date.now().toString(36)}`;
-  }
+  const existing = safeStorage.get(key);
+  if (existing) return existing;
+  const next =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `ws_${crypto.randomUUID().slice(0, 12)}`
+      : `ws_${Date.now().toString(36)}`;
+  safeStorage.set(key, next);
+  return next;
 }
 
 function formatStatusLabel(status: MobileAutonomyTaskStatus): string {

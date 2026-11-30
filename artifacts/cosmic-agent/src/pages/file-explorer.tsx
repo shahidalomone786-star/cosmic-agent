@@ -25,6 +25,7 @@ import {
   PixStudioSidebarPanel,
 } from '../components/pix-studio/pix-studio-panels';
 import { captureSessionFromResponse, withSessionInit } from '@/lib/session-token';
+import { safeStorage } from '@/lib/safe-storage';
 import { Link } from 'wouter';
 
 type Source = 'workspace' | 'github';
@@ -94,7 +95,7 @@ async function explorerRequest<T>(url: string, options?: RequestInit): Promise<T
 function readRepository(userId: string): RepositoryRef | null {
   try {
     return JSON.parse(
-      localStorage.getItem(`cosmic:${userId}:repository`) ?? 'null',
+      safeStorage.get(`cosmic:${userId}:repository`) ?? 'null',
     ) as RepositoryRef | null;
   } catch {
     return null;

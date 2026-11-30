@@ -21,6 +21,7 @@ import {
   type ComposerGlassStyle,
 } from '@/lib/composer-appearance';
 import { ComposerGlassSurface, useComposerGlassPointer } from '@/components/composer-glass-surface';
+import { SpeechSettingsSection } from '@/components/speech-settings-section';
 
 const DISABLED_CLASSIFICATION = 'DISABLED — INTENTIONALLY RESTRICTED';
 
@@ -214,6 +215,8 @@ function Overview({
     </div>
 
     <TextBoxAppearanceSection notify={notify} />
+
+    <SpeechSettingsSection notify={notify} />
 
     <section className="control-section-block">
       <div className="control-block-heading"><div><span className="control-section-kicker"><AppIcon name="chrome.network" size={12} /> MODULE INVENTORY</span><h2>Bounded surfaces</h2></div><span className="control-count">{modules.length} modules</span></div>

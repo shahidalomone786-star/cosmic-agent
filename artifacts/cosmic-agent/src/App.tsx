@@ -14,6 +14,7 @@ import {
 import { ErrorBoundary } from '@/components/error-boundary';
 import { reportBrowserError } from '@/components/browser-error-overlay';
 import { captureSessionFromResponse, getStoredSessionToken, withSessionInit } from '@/lib/session-token';
+import { safeStorage } from '@/lib/safe-storage';
 import { useComposerAppearance } from '@/lib/composer-appearance';
 import { ComposerGlassSurface, useComposerGlassPointer } from '@/components/composer-glass-surface';
 import { useAndroidWebBridge } from '@/lib/android-web-bridge';
@@ -25,6 +26,8 @@ import NotFound from '@/pages/not-found';
 import { ChangeProposalReview } from '@/components/change-proposal-review';
 import { ControlCenter } from '@/components/control-center';
 import { CopyButton } from '@/components/motion-primitives';
+import { SpeechMessageActions } from '@/components/speech-actions';
+import { useErenSpeechState } from '@/lib/eren-speech-client';
 import AntigravityPanel from '@/components/antigravity-panel';
 import { ErenPanel, ErenMultiTurnThread, type ErenChangedFile } from '@/components/eren-panel';
 import {
@@ -211,7 +214,7 @@ function userStorageKey(userId: string, key: string) {
   return `cosmic:${userId}:${key}`;
 }
 function readConversations(storageKey: string): Conversation[] {
-  try { return JSON.parse(localStorage.getItem(storageKey) ?? '[]') as Conversation[]; } catch { return []; }
+  try { return JSON.parse(safeStorage.get(storageKey) ?? '[]') as Conversation[]; } catch { return []; }
 }
 type ThemeMode = 'dark' | 'light';
 function ThemeToggle({ theme, onToggle }: { theme: ThemeMode; onToggle: () => void }) {
@@ -450,7 +453,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [conversations, setConversations] = useState<Conversation[]>(() => readConversations(conversationsKey));
   const [activeId, setActiveId] = useState('');
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
-  const [projectId, setProjectId] = useState(() => localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default');
+  const [projectId, setProjectId] = useState(() => safeStorage.get(userStorageKey(user.id, 'project')) ?? 'default');
   const erenStorageKey = userStorageKey(user.id, `eren-session:${projectId}`);
   const [historyReady, setHistoryReady] = useState(false);
   const [selectedModelId, setSelectedModelId] = useState(fallbackModels[0].id);
@@ -461,12 +464,10 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [toast, setToast] = useState('');
   const [modelOpen, setModelOpen] = useState(false);
   const [composerMode, setComposerMode] = useState<ComposerMode>(() => {
-    try {
-      const saved = localStorage.getItem(composerModeKey);
-      if (saved === 'eren') {
-        return saved;
-      }
-    } catch { /* ignore */ }
+    const saved = safeStorage.get(composerModeKey);
+    if (saved === 'eren') {
+      return saved;
+    }
     return 'eren';
   });
   const [composerMenuOpen, setComposerMenuOpen] = useState(false);
@@ -504,19 +505,19 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [isStartingAntigravity, setIsStartingAntigravity] = useState(false);
   const [erenSessionId, setErenSessionId] = useState<string>(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(userStorageKey(user.id, `eren-session:${localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { sessionId?: string } | null;
+      const saved = JSON.parse(safeStorage.get(userStorageKey(user.id, `eren-session:${safeStorage.get(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { sessionId?: string } | null;
       return saved?.sessionId ?? '';
     } catch { return ''; }
   });
   const [erenTask, setErenTask] = useState<string>(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(userStorageKey(user.id, `eren-session:${localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { task?: string } | null;
+      const saved = JSON.parse(safeStorage.get(userStorageKey(user.id, `eren-session:${safeStorage.get(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { task?: string } | null;
       return saved?.task ?? '';
     } catch { return ''; }
   });
   const [erenConversationId, setErenConversationId] = useState<string>(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(userStorageKey(user.id, `eren-session:${localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { conversationId?: string } | null;
+      const saved = JSON.parse(safeStorage.get(userStorageKey(user.id, `eren-session:${safeStorage.get(userStorageKey(user.id, 'project')) ?? 'default'}`)) ?? 'null') as { conversationId?: string } | null;
       return saved?.conversationId ?? '';
     } catch { return ''; }
   });
@@ -525,13 +526,13 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const [isStartingEren, setIsStartingEren] = useState(false);
   const [erenChangedFiles, setErenChangedFiles] = useState<ErenChangedFile[]>([]);
   const [erenPreviewOpen, setErenPreviewOpen] = useState<boolean>(() =>
-    Boolean(loadPreviewPanelState(user.id, localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default').open),
+    Boolean(loadPreviewPanelState(user.id, safeStorage.get(userStorageKey(user.id, 'project')) ?? 'default').open),
   );
   const [erenPreviewDismissed, setErenPreviewDismissed] = useState<boolean>(() =>
-    Boolean(loadPreviewPanelState(user.id, localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default').dismissed),
+    Boolean(loadPreviewPanelState(user.id, safeStorage.get(userStorageKey(user.id, 'project')) ?? 'default').dismissed),
   );
   const [erenPreviewSplitPct, setErenPreviewSplitPct] = useState<number>(() =>
-    loadPreviewPanelState(user.id, localStorage.getItem(userStorageKey(user.id, 'project')) ?? 'default').splitWidthPct,
+    loadPreviewPanelState(user.id, safeStorage.get(userStorageKey(user.id, 'project')) ?? 'default').splitWidthPct,
   );
   const [erenPreviewTargetPath, setErenPreviewTargetPath] = useState<string | null>(null);
   const [erenPreviewDockTab, setErenPreviewDockTab] = useState<'app' | 'browser'>('app');
@@ -541,7 +542,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const chatAppRef = useRef<HTMLDivElement>(null);
   const [editingId, setEditingId] = useState('');
   const [repository, setRepository] = useState<RepositoryRef | null>(() => {
-    try { return JSON.parse(localStorage.getItem(repositoryKey) ?? 'null') as RepositoryRef | null; } catch { return null; }
+    try { return JSON.parse(safeStorage.get(repositoryKey) ?? 'null') as RepositoryRef | null; } catch { return null; }
   });
   const [contextPaths, setContextPaths] = useState<string[]>([]);
   const [repositoryOpen, setRepositoryOpen] = useState(false);
@@ -578,7 +579,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   >(null);
   const [workspaceDialogInput, setWorkspaceDialogInput] = useState('');
   const [workspaceDialogBusy, setWorkspaceDialogBusy] = useState(false);
-  const [previewProposalId, setPreviewProposalId] = useState(() => localStorage.getItem(previewProposalKey) ?? '');
+  const [previewProposalId, setPreviewProposalId] = useState(() => safeStorage.get(previewProposalKey) ?? '');
 
   useEffect(() => {
     const handleGlobalKbd = (e: globalThis.KeyboardEvent) => {
@@ -632,23 +633,21 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const activeProject = projects.find((item) => item.projectId === projectId);
 
   useEffect(() => {
-    try { localStorage.setItem(composerModeKey, composerMode); } catch { /* ignore */ }
+    safeStorage.set(composerModeKey, composerMode);
   }, [composerMode, composerModeKey]);
   useEffect(() => {
-    try {
-      if (erenConversationId || erenSessionId) {
-        localStorage.setItem(
-          erenStorageKey,
-          JSON.stringify({
-            conversationId: erenConversationId,
-            sessionId: erenSessionId,
-            task: erenTask,
-          }),
-        );
-      } else {
-        localStorage.removeItem(erenStorageKey);
-      }
-    } catch { /* ignore */ }
+    if (erenConversationId || erenSessionId) {
+      safeStorage.set(
+        erenStorageKey,
+        JSON.stringify({
+          conversationId: erenConversationId,
+          sessionId: erenSessionId,
+          task: erenTask,
+        }),
+      );
+    } else {
+      safeStorage.remove(erenStorageKey);
+    }
   }, [erenConversationId, erenSessionId, erenTask, erenStorageKey]);
 
   useEffect(() => {
@@ -774,7 +773,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
       })
       .catch((error) => notify(error instanceof Error ? error.message : 'Projects could not be loaded.'));
   }, [user.id]);
-  useEffect(() => { localStorage.setItem(userStorageKey(user.id, 'project'), projectId); }, [projectId, user.id]);
+  useEffect(() => { safeStorage.set(userStorageKey(user.id, 'project'), projectId); }, [projectId, user.id]);
 
   const loadVisualAttachments = async (targetProjectId: string) => {
     try {
@@ -1120,8 +1119,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
      };
    }, [rufloSession?.id]);
 
-  useEffect(() => { if (repository) localStorage.setItem(repositoryKey, JSON.stringify(repository)); else localStorage.removeItem(repositoryKey); }, [repository, repositoryKey]);
-  useEffect(() => { if (previewProposalId) localStorage.setItem(previewProposalKey, previewProposalId); else localStorage.removeItem(previewProposalKey); }, [previewProposalId, previewProposalKey]);
+  useEffect(() => { if (repository) safeStorage.set(repositoryKey, JSON.stringify(repository)); else safeStorage.remove(repositoryKey); }, [repository, repositoryKey]);
+  useEffect(() => { if (previewProposalId) safeStorage.set(previewProposalKey, previewProposalId); else safeStorage.remove(previewProposalKey); }, [previewProposalId, previewProposalKey]);
    useEffect(() => {
      let cancelled = false;
      const loadHistory = async () => {
@@ -1158,11 +1157,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
          serverConversationIdsRef.current = new Set(loaded.map((conversation) => conversation.id));
          setConversations(loaded);
          setActiveId(loaded[0]?.id ?? '');
-          try {
-            localStorage.setItem(conversationsKey, JSON.stringify(loaded));
-          } catch {
-            // The server response remains authoritative when storage is unavailable.
-          }
+         safeStorage.set(conversationsKey, JSON.stringify(loaded));
        } catch (error) {
          if (!cancelled) {
            setToast(error instanceof Error ? `Conversation history could not be loaded: ${error.message}` : 'Conversation history could not be loaded.');
@@ -1179,11 +1174,7 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     }, [conversationsKey, projectId]);
    useEffect(() => {
      if (!historyReady) return;
-     try {
-       localStorage.setItem(conversationsKey, JSON.stringify(conversations));
-     } catch {
-       // Local storage is only a recovery cache; server persistence is required.
-     }
+     safeStorage.set(conversationsKey, JSON.stringify(conversations));
    }, [conversations, conversationsKey, historyReady]);
   useEffect(() => {
     if (!active) return;
@@ -2711,7 +2702,9 @@ function NormalAgentNarrative({ session, model, onRetry, children }: {
 }
 function MessageBubble({ message, onRetry, onEdit, userEmail }: { message: ChatMessage; onRetry: () => void; onEdit: (text: string) => void; userEmail?: string }) {
   const userInitials = (userEmail?.slice(0, 2) || 'AR').toUpperCase();
-  return <article className={`message ${message.role} ${message.error ? 'error' : ''}`}>
+  const speechState = useErenSpeechState();
+  const isListening = message.role === 'assistant' && speechState.activeMessageId === message.id && speechState.status !== 'idle';
+  return <article className={`message ${message.role} ${message.error ? 'error' : ''} ${isListening ? 'is-listening' : ''}`}>
     <div className="message-avatar">
       {message.role === 'assistant' ? <span className="brand-mark brand-mark-sm"><CosmicBrandMark size={18} /></span> : userInitials}
     </div>
@@ -2750,6 +2743,9 @@ function MessageBubble({ message, onRetry, onEdit, userEmail }: { message: ChatM
       {!message.streaming && (
         <div className="message-actions">
           <CopyButton text={message.content} />
+          {message.role === 'assistant' && !message.error && (
+            <SpeechMessageActions messageId={message.id} text={message.content} />
+          )}
           {message.role === 'assistant' ? (
             <button onClick={onRetry} title="Regenerate response"><AppIcon name="chrome.refresh" size={13} /> Regenerate</button>
           ) : (
@@ -2783,33 +2779,53 @@ function Router({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; o
 }
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    try { return localStorage.getItem('cosmic:theme') === 'light' ? 'light' : 'dark'; } catch { return 'dark'; }
-  });
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    safeStorage.get('cosmic:theme') === 'light' ? 'light' : 'dark',
+  );
   const [checking, setChecking] = useState(true);
   const [authCheckError, setAuthCheckError] = useState('');
+  const authAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#ffffff' : '#09090b');
-    try { localStorage.setItem('cosmic:theme', theme); } catch { /* private preference may be unavailable */ }
+    safeStorage.set('cosmic:theme', theme);
   }, [theme]);
   const checkAuthentication = () => {
+    authAbortRef.current?.abort();
+    const controller = new AbortController();
+    authAbortRef.current = controller;
     setChecking(true);
     setAuthCheckError('');
-    void apiJson<{ user: SessionUser }>('/api/auth/me')
-      .then((result) => setUser(result.user))
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+    void apiJson<{ user: SessionUser }>('/api/auth/me', { signal: controller.signal })
+      .then((result) => {
+        if (!controller.signal.aborted) {
+          setUser(result.user);
+        }
+      })
       .catch((cause) => {
         if (cause instanceof ApiHttpError && cause.status === 401) {
           setUser(null);
           return;
         }
+        if (controller !== authAbortRef.current) return;
         setUser(null);
         setAuthCheckError('We could not verify your session. Check your connection and try again.');
       })
-      .finally(() => setChecking(false));
+      .finally(() => {
+        window.clearTimeout(timeoutId);
+        if (controller === authAbortRef.current) {
+          setChecking(false);
+        }
+      });
   };
-  useEffect(() => { checkAuthentication(); }, []);
+  useEffect(() => {
+    checkAuthentication();
+    return () => {
+      authAbortRef.current?.abort();
+    };
+  }, []);
   const logout = () => { setUser(null); queryClient.clear(); };
   const toggleTheme = () => {
     document.documentElement.classList.add('theme-switching');

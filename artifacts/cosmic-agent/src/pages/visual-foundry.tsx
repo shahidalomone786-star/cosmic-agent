@@ -10,6 +10,7 @@ import { Link, useLocation } from 'wouter';
 import { AnimatedIcon, AppIcon } from '../icons';
 import { LottiePlayer, type LottieJsonShape } from '../icons/lottie-player';
 import { captureSessionFromResponse, withSessionInit } from '@/lib/session-token';
+import { safeStorage } from '@/lib/safe-storage';
 
 export interface VisualFoundryUser {
   id: string;
@@ -473,7 +474,7 @@ export default function VisualFoundryPage({ user }: { user: VisualFoundryUser })
   const [projectId] = useState<string>(
     () =>
       initialParams.get('projectId') ||
-      localStorage.getItem(`cosmic:${user.id}:project`) ||
+      safeStorage.get(`cosmic:${user.id}:project`) ||
       'default',
   );
   const [isLightTheme, setIsLightTheme] = useState<boolean>(
