@@ -91,7 +91,20 @@ export type ErenEventType =
   | "android_action"
   | "android_approval_required"
   | "popup_requested"
-  | "popup_resolved";
+  | "popup_resolved"
+  | "UI_POPUP_REQUEST"
+  | "popup_lifecycle";
+
+export type ErenPopupLifecycleStage =
+  | "REQUESTED"
+  | "EMITTED"
+  | "RECEIVED"
+  | "RENDERED"
+  | "SUBMITTED"
+  | "COMPLETED"
+  | "CANCELLED"
+  | "FAILED"
+  | "EXPIRED";
 
 export type ErenPopupType =
   | "api_key_config"
@@ -106,7 +119,75 @@ export type ErenPopupType =
   | "workflow_config"
   | "connection_diagnostics"
   | "error_resolution"
-  | "feature_settings";
+  | "feature_settings"
+  | "question_popup"
+  | "visual_demo_popup";
+
+export type ErenQuestionSelectionMode = "single" | "multiple";
+
+export interface ErenQuestionOption {
+  id: string;
+  label: string;
+  value: string;
+}
+
+export interface ErenQuestionPopupInput {
+  request_id: string;
+  question: string;
+  explanation: string;
+  options: ErenQuestionOption[];
+  allow_other: boolean;
+  allow_skip: boolean;
+  selection_mode: ErenQuestionSelectionMode;
+  expires_in_ms?: number;
+}
+
+export interface ErenQuestionPopupResult {
+  request_id: string;
+  status: "submitted" | "skipped" | "cancelled";
+  selected_option_id: string | null;
+  selected_value: string | string[] | null;
+  selected_option_ids?: string[];
+  other_text?: string;
+}
+
+export type ErenVisualPreviewAssetKind =
+  | "screenshot"
+  | "html_preview"
+  | "project_asset"
+  | "verified_url"
+  | "generated_design";
+
+export interface ErenVisualDemoPreviewItem {
+  id: string;
+  title: string;
+  description: string;
+  image_url?: string;
+  asset_ref?: string;
+  asset_kind?: ErenVisualPreviewAssetKind;
+  html_preview?: {
+    html: string;
+    css?: string;
+  };
+  resolved_src?: string;
+  verified_hash?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface ErenVisualDemoPopupInput {
+  request_id: string;
+  title: string;
+  description: string;
+  previews: ErenVisualDemoPreviewItem[];
+  expires_in_ms?: number;
+}
+
+export interface ErenVisualDemoPopupResult {
+  request_id: string;
+  status: "submitted" | "cancelled";
+  selected_preview_id: string | null;
+}
 
 export type ErenPopupSecurityClassification =
   | "secret_credential"
@@ -139,11 +220,16 @@ export interface ErenPopupField {
 }
 
 export interface ErenPopupRequest {
+  requestId?: string;
   popupId: string;
   popupType: ErenPopupType;
   title: string;
+  description?: string;
   explanation: string;
   requiredFields: ErenPopupField[];
+  questionPayload?: ErenQuestionPopupInput;
+  visualDemoPayload?: ErenVisualDemoPopupInput;
+  conversationId?: string;
   validationRules?: {
     requireBackendVerification?: boolean;
     requireExplicitConsent?: boolean;
@@ -151,6 +237,7 @@ export interface ErenPopupRequest {
     cancelButtonLabel?: string;
   };
   securityClassification: ErenPopupSecurityClassification;
+  relatedCapability?: string;
   relatedTool?: string;
   capabilityId?: string;
   provider?: string;
@@ -166,15 +253,29 @@ export interface ErenPopupRequest {
   triggerSource?: "preflight" | "tool_call" | "approval_gate" | "error_recovery" | "user_request";
   metadata?: Record<string, unknown>;
   requestedAt: string;
+  expiresAt?: string;
+  cancelledAt?: string;
+  lifecycleState?: ErenPopupLifecycleStage;
+  lifecycleTimestamps?: Partial<Record<ErenPopupLifecycleStage, string>>;
+  renderError?: string;
 }
 
 export interface ErenPopupResolution {
+  requestId?: string;
   popupId: string;
   popupType: ErenPopupType;
-  status: "completed" | "cancelled" | "failed";
+  status: "completed" | "submitted" | "skipped" | "cancelled" | "failed";
   verified: boolean;
   summary: string;
   unavailableReason?: string;
+  selected_option_id?: string | null;
+  selected_option_ids?: string[];
+  selected_value?: string | string[] | null;
+  other_text?: string;
+  selected_preview_id?: string | null;
+  duplicate?: boolean;
+  alreadyResolved?: boolean;
+  executionCount?: number;
   result?: Record<string, unknown>;
   resolvedAt?: string;
 }
@@ -276,6 +377,8 @@ export interface ErenEvent {
   addedLines?: number;
   removedLines?: number;
   status?: string;
+  requestId?: string;
+  lifecycleStage?: ErenPopupLifecycleStage;
   fromModel?: string;
   toModel?: string;
   reason?: string;

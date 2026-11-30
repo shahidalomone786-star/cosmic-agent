@@ -5,6 +5,7 @@ export * from "./eren-code-intel";
 export * from "./eren-undo";
 export * from "./eren-terminal";
 export * from "./eren-preview";
+export * from "./preview-runtime-detector";
 export * from "./eren-preview-url";
 export * from "./eren-safe-storage";
 export * from "./eren-browser";
@@ -18,6 +19,7 @@ export * from "./eren-gemini-client";
 export * from "./model-router";
 export * from "./eren-service";
 export * from "./popup-orchestrator";
+export * from "./popup-contracts";
 export * from "./eren-benchmark";
 export {
   DURABLE_UNDO_PROJECT_ID,
