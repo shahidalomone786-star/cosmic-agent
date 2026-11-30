@@ -59,6 +59,10 @@ function enforceRateLimit(res: Response, userId: string): boolean {
 }
 
 function csrfGuard(req: Request, res: Response, next: NextFunction): void {
+  if (!req.path.startsWith("/eren/android")) {
+    next();
+    return;
+  }
   const m = req.method;
   if (m !== "POST" && m !== "PUT" && m !== "PATCH" && m !== "DELETE") {
     next();
