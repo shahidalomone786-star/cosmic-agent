@@ -625,3 +625,48 @@ export const erenClientRequestsTable = pgTable(
   }),
 );
 
+export const erenPopupRequestsTable = pgTable(
+  "eren_popup_requests",
+  {
+    id: text("id").primaryKey(),
+    requestId: text("request_id").notNull(),
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => usersTable.id, { onDelete: "cascade" }),
+    sessionId: text("session_id").notNull(),
+    conversationId: text("conversation_id"),
+    toolCallId: text("tool_call_id"),
+    toolName: text("tool_name").notNull(),
+    popupType: text("popup_type").notNull(),
+    status: text("status").notNull().default("pending"),
+    requestPayload: jsonb("request_payload").notNull(),
+    responsePayload: jsonb("response_payload"),
+    responseFingerprint: text("response_fingerprint"),
+    executionCount: integer("execution_count").notNull().default(0),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => ({
+    requestIdUnique: uniqueIndex("eren_popup_requests_request_id_unique").on(
+      table.requestId,
+    ),
+    ownerSessionIdx: index("eren_popup_requests_owner_session_idx").on(
+      table.ownerId,
+      table.sessionId,
+      table.createdAt,
+    ),
+    ownerStatusIdx: index("eren_popup_requests_owner_status_idx").on(
+      table.ownerId,
+      table.status,
+      table.createdAt,
+    ),
+  }),
+);
+
+

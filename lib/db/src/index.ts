@@ -529,6 +529,16 @@ function createMockDb(): NodePgDatabase<typeof schema> {
               throw err;
             }
           }
+          if (tableName === "eren_popup_requests") {
+            const dup = rows.find((r) => r.requestId === item.requestId);
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_popup_requests_request_id_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
           if (tableName === "user_api_keys") {
             const dup = rows.find(
               (r) =>
@@ -653,6 +663,9 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 item.toolName &&
                 r.serverId === item.serverId &&
                 r.toolName === item.toolName) ||
+              (tableName === "eren_popup_requests" &&
+                item.requestId &&
+                r.requestId === item.requestId) ||
               (tableName === "android_pairing_codes" &&
                 item.codeHash &&
                 r.codeHash === item.codeHash) ||
@@ -801,6 +814,7 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 "eren_mcp_audit_logs",
                 "eren_mcp_tools",
                 "eren_mcp_servers",
+                "eren_popup_requests",
                 "android_observations",
                 "android_devices",
                 "android_device_hosts",
