@@ -474,15 +474,16 @@ test("STEP 3: Four Hard Walls (1: path traversal, symlink escape, other user's p
     assert.equal(spoofAttempt.ok, false);
     assert.match(spoofAttempt.result.error, /Workspace access denied/);
 
-    // Wall 2: Protected paths (.env, credential-like, auth files) are untouchable for read/write/edit/delete/rename
+    // Wall 2: Protected secret/credential/key paths are untouchable, while legitimate user-owned auth source files inside the authorized workspace are inspectable & editable
     for (const protectedPath of [
       ".env",
       ".env.local",
       "config/credentials.json",
       "keys/server.pem",
-      "src/authStore.ts",
-      "src/AuthContext.tsx",
-      "src/auth-middleware.ts",
+      "secrets.json",
+      "auth-secret.json",
+      ".npmrc",
+      "id_rsa",
     ]) {
       assert.throws(() => assertErenSafePath(protectedPath), /Protected path/);
       const readAttempt = await executeErenToolCall({
@@ -502,6 +503,54 @@ test("STEP 3: Four Hard Walls (1: path traversal, symlink escape, other user's p
       });
       assert.equal(writeAttempt.ok, false);
       assert.match(writeAttempt.result.error, /Protected path/);
+    }
+
+    // Legitimate user-owned authentication/session/security source files inside ownerA workspace MUST succeed
+    for (const userAuthSource of [
+      "auth.mjs",
+      "src/authStore.ts",
+      "src/AuthContext.tsx",
+      "src/auth-middleware.ts",
+      "src/session.ts",
+      "src/login.ts",
+      "src/security.ts",
+    ]) {
+      assert.doesNotThrow(() => assertErenSafePath(userAuthSource));
+      const writeUserAuth = await executeErenToolCall({
+        session: sessionA,
+        readSet,
+        toolName: "write_file",
+        args: { path: userAuthSource, content: `export const file = ${JSON.stringify(userAuthSource)};\n` },
+      });
+      assert.equal(writeUserAuth.ok, true, `Expected write_file on user source ${userAuthSource} to succeed`);
+      const readUserAuth = await executeErenToolCall({
+        session: sessionA,
+        readSet,
+        toolName: "read_file",
+        args: { path: userAuthSource },
+      });
+      assert.equal(readUserAuth.ok, true, `Expected read_file on user source ${userAuthSource} to succeed`);
+      const editUserAuth = await executeErenToolCall({
+        session: sessionA,
+        readSet,
+        toolName: "edit_file",
+        args: {
+          path: userAuthSource,
+          old_string: `export const file = ${JSON.stringify(userAuthSource)};`,
+          new_string: `export const updatedFile = ${JSON.stringify(userAuthSource)};`,
+        },
+      });
+      assert.equal(editUserAuth.ok, true, `Expected edit_file on user source ${userAuthSource} to succeed`);
+
+      // Cross-user spoofed access to user auth source MUST still be denied
+      const crossUserAuthAttempt = await executeErenToolCall({
+        session: sessionSpoofed,
+        readSet,
+        toolName: "read_file",
+        args: { path: userAuthSource },
+      });
+      assert.equal(crossUserAuthAttempt.ok, false);
+      assert.match(crossUserAuthAttempt.result.error, /Workspace access denied/);
     }
 
     // Wall 3: Eren has no git commit/push tool and (in checks mode) hides shell tools
