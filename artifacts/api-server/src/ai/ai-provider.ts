@@ -1,6 +1,37 @@
 export type AiMessageRole = "user" | "assistant" | "system" | "tool";
 export type AiRequestRole = "manager" | "frontend" | "backend" | "reviewer" | "validator";
 
+export type AiProviderId =
+  | "groq"
+  | "gemini"
+  | "nvidia"
+  | "openai"
+  | "anthropic"
+  | "antigravity"
+  | "freellmapi"
+  | "omniroute";
+
+export type ProviderCompatibilityMode =
+  | "native"
+  | "openai_compatible"
+  | "anthropic_compatible";
+
+export type AiMessageContentPart =
+  | {
+      type: "text";
+      text: string;
+    }
+  | {
+      type: "image_base64";
+      mimeType: string;
+      data: string;
+    }
+  | {
+      type: "image_url";
+      imageUrl: string;
+      mimeType?: string;
+    };
+
 export type AiToolCall = {
   id: string;
   type: "function";
@@ -29,6 +60,7 @@ export type AiToolChoice =
 export interface AiChatMessage {
   role: AiMessageRole;
   content: string;
+  parts?: AiMessageContentPart[];
   name?: string;
   toolCallId?: string;
   toolCalls?: AiToolCall[];
@@ -39,20 +71,41 @@ export type AiStructuredOutput = {
   schema?: Record<string, unknown>;
 };
 
+export type AiModality = "text" | "image" | "audio" | "video" | "document";
+
+export type AiModelAvailability =
+  | "verified_available"
+  | "configured"
+  | "requires_key"
+  | "rate_limited"
+  | "degraded"
+  | "unavailable";
+
+export interface AiModelPricing {
+  inputPerMillionUsd: number | null;
+  outputPerMillionUsd: number | null;
+  currency?: "USD";
+  source?: string;
+}
+
 export interface AiModel {
   id: string;
   apiModelId?: string;
   displayName: string;
-  provider: "groq" | "gemini" | "antigravity" | "freellmapi" | "omniroute";
+  provider: AiProviderId;
+  endpoint?: string;
   family?: string;
   releaseStage: "stable" | "preview";
   capabilities: string[];
+  workloadTags?: string[];
   contextWindow: number | null;
   /**
    * Optional provider-documented generation ceiling. Absence is deliberate:
    * the server must not infer a provider maximum from the context window.
    */
-  maxOutputTokens?: number;
+  maxOutputTokens?: number | null;
+  inputModalities?: AiModality[];
+  outputModalities?: AiModality[];
   capabilityClasses?: Array<"light" | "medium" | "heavy">;
   strength?: number;
   costTier?: "low" | "medium" | "high";
@@ -65,8 +118,16 @@ export interface AiModel {
   tpm?: number;
   rpd?: number;
   supportsTools?: boolean;
+  supportsParallelTools?: boolean;
   supportsVision?: boolean;
   supportsThinking?: boolean;
+  supportsReasoning?: boolean;
+  supportsStructuredOutput?: boolean;
+  supportsStreaming?: boolean;
+  availability?: AiModelAvailability;
+  pricing?: AiModelPricing | null;
+  verifiedAt?: string;
+  capabilitiesVerified?: boolean;
   recommendedFor?: string;
 }
 
@@ -95,6 +156,11 @@ export interface AiChatRequest {
    * Authenticated owner ID for resolving per-user API Key Vault pools.
    */
   ownerId?: string;
+  /**
+   * Optional explicit compatible endpoint override and protocol mode.
+   */
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
 }
 
 export type AiUsage = {
@@ -125,7 +191,7 @@ export interface AiChatResponse {
   modelFallback?: AiModelNotice;
   modelEscalated?: AiModelNotice;
   content: string;
-  provider: "groq" | "gemini" | "antigravity" | "freellmapi" | "omniroute";
+  provider: AiProviderId;
   toolCalls?: AiToolCall[];
   usage?: AiUsage;
   termination?: AiTermination;
@@ -137,10 +203,11 @@ export interface ProviderHealth {
   available: boolean;
   configured: boolean;
   message: string;
+  circuitState?: "closed" | "open" | "half_open";
 }
 
 export interface AiProvider {
-  readonly id: "groq" | "gemini" | "antigravity" | "freellmapi" | "omniroute";
+  readonly id: AiProviderId;
   chat(request: AiChatRequest): Promise<AiChatResponse>;
   stream(
     request: AiChatRequest,

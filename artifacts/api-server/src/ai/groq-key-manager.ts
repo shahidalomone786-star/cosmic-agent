@@ -28,6 +28,8 @@ export type GroqKeyLease = {
   id: string;
   secret: string;
   label?: string;
+  baseUrl?: string | null;
+  compatibilityMode?: "native" | "openai_compatible" | "anthropic_compatible";
 };
 
 const DEFAULT_COOLDOWN_MS = 30_000;
