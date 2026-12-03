@@ -11,6 +11,13 @@ let totalRequests = 0;
 let failedRequests = 0;
 let lastFailureAt: string | undefined;
 const samples: RequestSample[] = [];
+let deepworkWorkerHealthReader: (() => Record<string, unknown> | null) | null = null;
+
+export function registerDeepWorkWorkerHealthReader(
+  reader: (() => Record<string, unknown> | null) | null,
+): void {
+  deepworkWorkerHealthReader = reader;
+}
 
 export function beginRequest(): void {
   inFlight += 1;
@@ -30,6 +37,14 @@ export function recordRequest(statusCode: number, durationMs: number): void {
 export function getRuntimeMetrics() {
   const durations = samples.map((sample) => sample.durationMs).sort((a, b) => a - b);
   const percentile = (ratio: number) => durations.length ? durations[Math.min(durations.length - 1, Math.ceil(durations.length * ratio) - 1)] : 0;
+  let deepworkWorker: Record<string, unknown> | null = null;
+  if (deepworkWorkerHealthReader) {
+    try {
+      deepworkWorker = deepworkWorkerHealthReader();
+    } catch {
+      deepworkWorker = null;
+    }
+  }
   return {
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     inFlight,
@@ -46,6 +61,7 @@ export function getRuntimeMetrics() {
       heapUsedBytes: process.memoryUsage().heapUsed,
       rssBytes: process.memoryUsage().rss,
     },
+    deepworkWorker,
     lastFailureAt: lastFailureAt ?? null,
   };
 }

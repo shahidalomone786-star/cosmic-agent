@@ -15,6 +15,11 @@ import {
   GetAiResourcesResponse,
 } from "@workspace/api-zod";
 import { providerManager } from "../ai/provider-manager";
+import {
+  enrichModelsWithAvailability,
+  getCatalogHealthSummary,
+  probeModelAvailability,
+} from "../ai/model-health-service";
 import { AntigravityProvider, type AntigravityTraceEvent, type AntigravityStatusTransition } from "../ai/antigravity-provider";
 import { GroqProviderError } from "../ai/groq-provider";
 import { retrieveRepositoryContext, type RepositoryContextResult, type RepositoryRef } from "../repository/github-provider";
@@ -109,7 +114,7 @@ router.use((req, res, next) => {
     next();
     return;
   }
-  if (req.path === "/ai/models" || req.path === "/ai/resources" || req.path === "/ai/chat/stream" || req.path === "/chat/stream" || req.originalUrl.startsWith("/api/ai/chat/stream")) {
+  if (req.path === "/ai/models" || req.path === "/ai/models/health" || req.path === "/ai/resources" || req.path === "/ai/chat/stream" || req.path === "/chat/stream" || req.originalUrl.startsWith("/api/ai/chat/stream")) {
     next();
     return;
   }
@@ -277,14 +282,42 @@ router.get("/models", async (_req, res): Promise<void> => {
   });
 });
 
-router.get("/ai/models", async (_req, res): Promise<void> => {
+router.get("/ai/models", async (req, res): Promise<void> => {
   await providerManager.refreshGatewayModels();
-  res.json(ListAiModelsResponse.parse(providerManager.getModels()));
+  const enriched = await enrichModelsWithAvailability(
+    providerManager.getModels(),
+    req.authUser?.id,
+  );
+  res.json(ListAiModelsResponse.parse(enriched));
 });
 
-router.post("/ai/models/refresh", async (_req, res): Promise<void> => {
+router.post("/ai/models/refresh", async (req, res): Promise<void> => {
   await providerManager.refreshGatewayModels(true);
-  res.json(RefreshAiModelsResponse.parse(providerManager.getModels()));
+  const enriched = await enrichModelsWithAvailability(
+    providerManager.getModels(),
+    req.authUser?.id,
+  );
+  res.json(RefreshAiModelsResponse.parse(enriched));
+});
+
+router.get("/ai/models/health", async (req, res): Promise<void> => {
+  await providerManager.refreshGatewayModels();
+  const summary = await getCatalogHealthSummary(req.authUser?.id);
+  res.json(summary);
+});
+
+router.post("/ai/models/probe", async (req, res): Promise<void> => {
+  const modelId =
+    typeof req.body?.modelId === "string" && req.body.modelId.trim()
+      ? req.body.modelId.trim()
+      : undefined;
+  const livePing = req.body?.livePing !== false;
+  const result = await probeModelAvailability({
+    ownerId: req.authUser?.id,
+    modelId,
+    livePing,
+  });
+  res.json(result);
 });
 
 router.get("/ai/providers/status", async (_req, res): Promise<void> => {
@@ -518,22 +551,31 @@ router.get("/ai/antigravity/interactions/:sessionId/trace", async (req, res) => 
 });
 
 router.get("/ai/resources", async (req, res) => {
-  const emptyStatus = { configured: 0, available: 0, keys: [] as Array<{ id: string; status: "available" | "rate_limited" | "invalid"; cooldownUntil?: number; rateLimitCount: number }> };
-  const [groqManager, geminiManager] = await Promise.all([
-    resolveKeySource(req.authUser?.id, "groq").catch(() => null),
-    resolveKeySource(req.authUser?.id, "gemini").catch(() => null),
-  ]);
-  const groqStatus = groqManager ? groqManager.getStatus() : emptyStatus;
-  const geminiStatus = geminiManager ? geminiManager.getStatus() : emptyStatus;
+  const emptyStatus = {
+    configured: 0,
+    available: 0,
+    keys: [] as Array<{
+      id: string;
+      status: "available" | "rate_limited" | "temporarily_failed" | "unavailable";
+      cooldownUntil?: number;
+      rateLimitCount: number;
+    }>,
+  };
+  const providerOrder = ["groq", "gemini", "nvidia", "openai", "anthropic"] as const;
+  const managers = await Promise.all(
+    providerOrder.map((provider) => resolveKeySource(req.authUser?.id, provider).catch(() => null)),
+  );
+  const statuses = managers.map((manager) => (manager ? manager.getStatus() : emptyStatus));
+  const activeProviders = providerOrder.filter((_, idx) => (statuses[idx]?.configured ?? 0) > 0);
   const keyStatus = {
-    configured: groqStatus.configured + geminiStatus.configured,
-    available: groqStatus.available + geminiStatus.available,
-    keys: [...groqStatus.keys, ...geminiStatus.keys],
+    configured: statuses.reduce((acc, s) => acc + s.configured, 0),
+    available: statuses.reduce((acc, s) => acc + s.available, 0),
+    keys: statuses.flatMap((s) => s.keys),
   };
   const github = getGitHubResourceStatus();
   res.json(GetAiResourcesResponse.parse({
     ai: {
-      provider: "groq + gemini",
+      provider: activeProviders.length > 0 ? activeProviders.join(" + ") : "groq + gemini",
       status: keyStatus.available > 0 ? "healthy" : keyStatus.configured > 0 ? "limited" : "unavailable",
       configuredKeyCount: keyStatus.configured,
       availableKeyCount: keyStatus.available,
@@ -968,7 +1010,15 @@ function publicProviderError(error: unknown): string {
 function providerForSession(sessionId?: string) {
   const session = sessionId ? getAgentSession(sessionId) : undefined;
   const providerId = session?.provider;
-  if (providerId === "gemini" || providerId === "groq" || providerId === "freellmapi" || providerId === "omniroute") {
+  if (
+    providerId === "gemini" ||
+    providerId === "groq" ||
+    providerId === "nvidia" ||
+    providerId === "openai" ||
+    providerId === "anthropic" ||
+    providerId === "freellmapi" ||
+    providerId === "omniroute"
+  ) {
     return providerManager.getProvider(providerId);
   }
   return providerManager.getProvider("groq");
