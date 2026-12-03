@@ -7,11 +7,13 @@
  */
 import type { ApiKeyTestResultStatus } from './apiKeyTestResultStatus';
 import type { KeyVaultStatusInfo } from './keyVaultStatusInfo';
+import type { ProviderAvailableModelMetadata } from './providerAvailableModelMetadata';
 import type { PublicVaultKey } from './publicVaultKey';
 
 export interface ApiKeyTestResult {
   vault: KeyVaultStatusInfo;
   status: ApiKeyTestResultStatus;
   reason?: string;
+  availableModels?: ProviderAvailableModelMetadata[];
   key: PublicVaultKey;
 }

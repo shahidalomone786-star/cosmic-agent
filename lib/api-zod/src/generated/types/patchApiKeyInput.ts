@@ -6,6 +6,8 @@
  * OpenAPI spec version: 0.1.0
  */
 
+import type { ProviderCompatibilityMode } from './providerCompatibilityMode';
+
 export interface PatchApiKeyInput {
   /**
      * @minLength 1
@@ -13,4 +15,8 @@ export interface PatchApiKeyInput {
      */
   label?: string;
   enabled?: boolean;
+  apiKey?: string;
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
+  validateAfterUpdate?: boolean;
 }

@@ -29,14 +29,42 @@ export const AiModelReleaseStage = {
   preview: 'preview',
 } as const;
 
+export interface AiModelPricing {
+  inputPerMillionUsd: number | null;
+  outputPerMillionUsd: number | null;
+  currency?: string;
+  source?: string;
+}
+
 export interface AiModel {
   id: string;
+  apiModelId?: string;
   displayName: string;
   provider: string;
+  endpoint?: string;
+  family?: string;
   releaseStage: AiModelReleaseStage;
   capabilities: string[];
+  workloadTags?: string[];
   /** @nullable */
   contextWindow: number | null;
+  /** @nullable */
+  maxOutputTokens?: number | null;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  supportsTools?: boolean;
+  supportsParallelTools?: boolean;
+  supportsStreaming?: boolean;
+  supportsStructuredOutput?: boolean;
+  supportsReasoning?: boolean;
+  supportsThinking?: boolean;
+  supportsVision?: boolean;
+  availability?: string;
+  /** @nullable */
+  pricing?: AiModelPricing | null;
+  verifiedAt?: string;
+  capabilitiesVerified?: boolean;
+  recommendedFor?: string;
   enabled: boolean;
   recommended: boolean;
 }
@@ -1480,7 +1508,29 @@ export type KeyVaultProvider = typeof KeyVaultProvider[keyof typeof KeyVaultProv
 export const KeyVaultProvider = {
   gemini: 'gemini',
   groq: 'groq',
+  nvidia: 'nvidia',
+  openai: 'openai',
+  anthropic: 'anthropic',
 } as const;
+
+export type ProviderCompatibilityMode = typeof ProviderCompatibilityMode[keyof typeof ProviderCompatibilityMode];
+
+export const ProviderCompatibilityMode = {
+  native: 'native',
+  openai_compatible: 'openai_compatible',
+  anthropic_compatible: 'anthropic_compatible',
+} as const;
+
+export interface ProviderAvailableModelMetadata {
+  id: string;
+  label: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  supportsStreaming?: boolean;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+  supportsStructuredOutput?: boolean;
+}
 
 export type KeyVaultStoredStatus = typeof KeyVaultStoredStatus[keyof typeof KeyVaultStoredStatus];
 
@@ -1490,6 +1540,7 @@ export const KeyVaultStoredStatus = {
   healthy: 'healthy',
   invalid: 'invalid',
   disabled: 'disabled',
+  revoked: 'revoked',
 } as const;
 
 export type KeyVaultSelectionStrategy = typeof KeyVaultSelectionStrategy[keyof typeof KeyVaultSelectionStrategy];
@@ -1553,6 +1604,10 @@ export interface PublicVaultKey {
   status: KeyVaultStoredStatus;
   /** @nullable */
   statusReason: string | null;
+  /** @nullable */
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
+  availableModels?: ProviderAvailableModelMetadata[];
   cooldowns: PublicVaultKeyCooldowns;
   position: number;
   createdAt: string;
@@ -1560,6 +1615,8 @@ export interface PublicVaultKey {
   lastValidatedAt: string | null;
   /** @nullable */
   lastUsedAt: string | null;
+  /** @nullable */
+  revokedAt?: string | null;
   dailyUsage: KeyVaultDailyUsage;
 }
 
@@ -1614,6 +1671,8 @@ export interface AddApiKeysInput {
      * @maxLength 80
      */
   label?: string;
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
 }
 
 export type BulkAddOutcomeStatus = typeof BulkAddOutcomeStatus[keyof typeof BulkAddOutcomeStatus];
@@ -1650,6 +1709,24 @@ export interface BulkAddApiKeysResponse {
   summary: BulkAddSummary;
 }
 
+export interface ValidateApiKeyCandidateInput {
+  provider: KeyVaultProvider;
+  apiKey: string;
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
+}
+
+export interface ValidateApiKeyCandidateResult {
+  vault: KeyVaultStatusInfo;
+  provider: KeyVaultProvider;
+  compatibilityMode: ProviderCompatibilityMode;
+  baseUrl: string;
+  last4: string;
+  status: ApiKeyTestResultStatus;
+  reason?: string;
+  availableModels: ProviderAvailableModelMetadata[];
+}
+
 export interface UpdateApiKeySettingsInput {
   strategy?: KeyVaultSelectionStrategy;
   fallbackPolicy?: KeyVaultFallbackPolicy;
@@ -1662,10 +1739,20 @@ export interface PatchApiKeyInput {
      */
   label?: string;
   enabled?: boolean;
+  apiKey?: string;
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
+  validateAfterUpdate?: boolean;
 }
 
 export interface ApiKeyUpdateResult {
   vault: KeyVaultStatusInfo;
+  key: PublicVaultKey;
+}
+
+export interface ApiKeyRevokeResult {
+  vault: KeyVaultStatusInfo;
+  revoked: boolean;
   key: PublicVaultKey;
 }
 
@@ -1683,6 +1770,7 @@ export interface ApiKeyTestResult {
   vault: KeyVaultStatusInfo;
   status: ApiKeyTestResultStatus;
   reason?: string;
+  availableModels?: ProviderAvailableModelMetadata[];
   key: PublicVaultKey;
 }
 
@@ -1696,6 +1784,38 @@ export interface ApiKeyDeleteAllResult {
   vault: KeyVaultStatusInfo;
   deleted: boolean;
   deletedCount: number;
+}
+
+export type ProviderCircuitState = 'closed' | 'open' | 'half_open';
+
+export interface ProviderHealthSummaryItem {
+  provider: KeyVaultProvider;
+  displayName: string;
+  defaultBaseUrl: string;
+  supportedCompatibilityModes: ProviderCompatibilityMode[];
+  activeKeyCount: number;
+  healthyKeyCount: number;
+  revokedKeyCount: number;
+  hasPlatformKey: boolean;
+  circuitState: ProviderCircuitState;
+  failureCount: number;
+  consecutiveRateLimits: number;
+  /** @nullable */
+  lastErrorCode: string | null;
+  /** @nullable */
+  lastErrorMessage: string | null;
+  /** @nullable */
+  lastCheckedAt: string | null;
+  /** @nullable */
+  lastSuccessAt: string | null;
+  /** @nullable */
+  openUntil: string | null;
+  availableModels: ProviderAvailableModelMetadata[];
+}
+
+export interface ProviderHealthSummariesResponse {
+  vault: KeyVaultStatusInfo;
+  providers: ProviderHealthSummaryItem[];
 }
 
 export type ListIndependentAgentSessionsParams = {

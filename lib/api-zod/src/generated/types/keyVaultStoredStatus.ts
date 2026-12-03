@@ -14,4 +14,5 @@ export const KeyVaultStoredStatus = {
   healthy: 'healthy',
   invalid: 'invalid',
   disabled: 'disabled',
+  revoked: 'revoked',
 } as const;

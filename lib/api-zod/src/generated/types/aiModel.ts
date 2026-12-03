@@ -7,14 +7,42 @@
  */
 import type { AiModelReleaseStage } from './aiModelReleaseStage';
 
+export interface AiModelPricing {
+  inputPerMillionUsd: number | null;
+  outputPerMillionUsd: number | null;
+  currency?: string;
+  source?: string;
+}
+
 export interface AiModel {
   id: string;
+  apiModelId?: string;
   displayName: string;
   provider: string;
+  endpoint?: string;
+  family?: string;
   releaseStage: AiModelReleaseStage;
   capabilities: string[];
+  workloadTags?: string[];
   /** @nullable */
   contextWindow: number | null;
+  /** @nullable */
+  maxOutputTokens?: number | null;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  supportsTools?: boolean;
+  supportsParallelTools?: boolean;
+  supportsStreaming?: boolean;
+  supportsStructuredOutput?: boolean;
+  supportsReasoning?: boolean;
+  supportsThinking?: boolean;
+  supportsVision?: boolean;
+  availability?: string;
+  /** @nullable */
+  pricing?: AiModelPricing | null;
+  verifiedAt?: string;
+  capabilitiesVerified?: boolean;
+  recommendedFor?: string;
   enabled: boolean;
   recommended: boolean;
 }

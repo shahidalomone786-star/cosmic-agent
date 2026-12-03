@@ -8,6 +8,8 @@
 import type { KeyVaultDailyUsage } from './keyVaultDailyUsage';
 import type { KeyVaultProvider } from './keyVaultProvider';
 import type { KeyVaultStoredStatus } from './keyVaultStoredStatus';
+import type { ProviderAvailableModelMetadata } from './providerAvailableModelMetadata';
+import type { ProviderCompatibilityMode } from './providerCompatibilityMode';
 import type { PublicVaultKeyCooldowns } from './publicVaultKeyCooldowns';
 
 export interface PublicVaultKey {
@@ -18,6 +20,10 @@ export interface PublicVaultKey {
   status: KeyVaultStoredStatus;
   /** @nullable */
   statusReason: string | null;
+  /** @nullable */
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
+  availableModels?: ProviderAvailableModelMetadata[];
   cooldowns: PublicVaultKeyCooldowns;
   position: number;
   createdAt: string;
@@ -25,5 +31,7 @@ export interface PublicVaultKey {
   lastValidatedAt: string | null;
   /** @nullable */
   lastUsedAt: string | null;
+  /** @nullable */
+  revokedAt?: string | null;
   dailyUsage: KeyVaultDailyUsage;
 }

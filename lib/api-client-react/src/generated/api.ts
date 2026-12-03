@@ -32,6 +32,7 @@ import type {
   ApiKeyActivityResponse,
   ApiKeyDeleteAllResult,
   ApiKeyDeleteResult,
+  ApiKeyRevokeResult,
   ApiKeySettingsResponse,
   ApiKeyTestResult,
   ApiKeyUpdateResult,
@@ -58,6 +59,7 @@ import type {
   ProposalActionInput,
   ProposalActionResult,
   ProposalApproval,
+  ProviderHealthSummariesResponse,
   PushResult,
   PushReview,
   RepositoryConnectInput,
@@ -82,6 +84,8 @@ import type {
   SecretValueInput,
   SubmitWorkerReport200,
   UpdateApiKeySettingsInput,
+  ValidateApiKeyCandidateInput,
+  ValidateApiKeyCandidateResult,
   WorkerReport,
   WorkerToolRequest
 } from './api.schemas';
@@ -3984,4 +3988,48 @@ export const useTestApiKey = <TError = ErrorType<void>,
       > => {
       return useMutation(getTestApiKeyMutationOptions(options));
     }
+
+export const getValidateApiKeyCandidateUrl = () => {
+  return `/api/keys/validate`
+}
+
+export const validateApiKeyCandidate = async (
+  validateApiKeyCandidateInput: ValidateApiKeyCandidateInput,
+  options?: Parameters<typeof customFetch>[1]
+): Promise<ValidateApiKeyCandidateResult> => {
+  return customFetch<ValidateApiKeyCandidateResult>(getValidateApiKeyCandidateUrl(), {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(validateApiKeyCandidateInput),
+  });
+}
+
+export const getRevokeApiKeyUrl = (id: string) => {
+  return `/api/keys/${id}/revoke`
+}
+
+export const revokeApiKey = async (
+  id: string,
+  options?: Parameters<typeof customFetch>[1]
+): Promise<ApiKeyRevokeResult> => {
+  return customFetch<ApiKeyRevokeResult>(getRevokeApiKeyUrl(id), {
+    ...options,
+    method: 'POST',
+  });
+}
+
+export const getGetApiKeyProvidersUrl = () => {
+  return `/api/keys/providers`
+}
+
+export const getApiKeyProviders = async (
+  options?: Parameters<typeof customFetch>[1]
+): Promise<ProviderHealthSummariesResponse> => {
+  return customFetch<ProviderHealthSummariesResponse>(getGetApiKeyProvidersUrl(), {
+    ...options,
+    method: 'GET',
+  });
+}
+
 

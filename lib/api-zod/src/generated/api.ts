@@ -417,16 +417,42 @@ export const ContinueIndependentAgentSessionResponse = zod.object({
  * Returns the enabled model registry without provider credentials; gateway models are discovered and cached server-side.
  * @summary List enabled AI models
  */
-export const ListAiModelsResponseItem = zod.object({
+export const AiModelSchemaFields = {
   "id": zod.string(),
+  "apiModelId": zod.string().optional(),
   "displayName": zod.string(),
   "provider": zod.string(),
+  "endpoint": zod.string().optional(),
+  "family": zod.string().optional(),
   "releaseStage": zod.enum(['stable', 'preview']),
   "capabilities": zod.array(zod.string()),
+  "workloadTags": zod.array(zod.string()).optional(),
   "contextWindow": zod.number().nullable(),
+  "maxOutputTokens": zod.number().nullable().optional(),
+  "inputModalities": zod.array(zod.string()).optional(),
+  "outputModalities": zod.array(zod.string()).optional(),
+  "supportsTools": zod.boolean().optional(),
+  "supportsParallelTools": zod.boolean().optional(),
+  "supportsStreaming": zod.boolean().optional(),
+  "supportsStructuredOutput": zod.boolean().optional(),
+  "supportsReasoning": zod.boolean().optional(),
+  "supportsThinking": zod.boolean().optional(),
+  "supportsVision": zod.boolean().optional(),
+  "availability": zod.string().optional(),
+  "pricing": zod.object({
+    "inputPerMillionUsd": zod.number().nullable(),
+    "outputPerMillionUsd": zod.number().nullable(),
+    "currency": zod.string().optional(),
+    "source": zod.string().optional()
+  }).nullable().optional(),
+  "verifiedAt": zod.string().optional(),
+  "capabilitiesVerified": zod.boolean().optional(),
+  "recommendedFor": zod.string().optional(),
   "enabled": zod.boolean(),
   "recommended": zod.boolean()
-})
+};
+
+export const ListAiModelsResponseItem = zod.object(AiModelSchemaFields)
 export const ListAiModelsResponse = zod.array(ListAiModelsResponseItem)
 
 
@@ -434,16 +460,7 @@ export const ListAiModelsResponse = zod.array(ListAiModelsResponseItem)
  * Forces a server-side refresh of configured OpenAI-compatible gateway model catalogs.
  * @summary Refresh gateway model catalogs
  */
-export const RefreshAiModelsResponseItem = zod.object({
-  "id": zod.string(),
-  "displayName": zod.string(),
-  "provider": zod.string(),
-  "releaseStage": zod.enum(['stable', 'preview']),
-  "capabilities": zod.array(zod.string()),
-  "contextWindow": zod.number().nullable(),
-  "enabled": zod.boolean(),
-  "recommended": zod.boolean()
-})
+export const RefreshAiModelsResponseItem = zod.object(AiModelSchemaFields)
 export const RefreshAiModelsResponse = zod.array(RefreshAiModelsResponseItem)
 
 
@@ -2001,45 +2018,86 @@ export const DeleteSecretResponse = zod.void()
  * Always returns a well-formed envelope including vault status (enabled, reason, storage, devKey), keys array, settings, and limits. Plaintext keys and ciphertexts are never returned.
  * @summary Get API keys vault state, stored masked keys, rotation settings, and limits
  */
-export const GetApiKeysVaultResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
-  "keys": zod.array(zod.object({
+const universalProviderEnum = zod.enum([
+  'gemini',
+  'groq',
+  'nvidia',
+  'openai',
+  'anthropic',
+]);
+
+const storedKeyStatusEnum = zod.enum([
+  'unchecked',
+  'healthy',
+  'invalid',
+  'disabled',
+  'revoked',
+]);
+
+const compatibilityModeEnum = zod.enum([
+  'native',
+  'openai_compatible',
+  'anthropic_compatible',
+]);
+
+const availableModelMetadataSchema = zod.object({
   "id": zod.string(),
-  "provider": zod.enum(['gemini', 'groq']),
+  "label": zod.string(),
+  "contextWindow": zod.number().optional(),
+  "maxOutputTokens": zod.number().optional(),
+  "supportsStreaming": zod.boolean().optional(),
+  "supportsTools": zod.boolean().optional(),
+  "supportsVision": zod.boolean().optional(),
+  "supportsStructuredOutput": zod.boolean().optional(),
+});
+
+const publicVaultKeySchema = zod.object({
+  "id": zod.string(),
+  "provider": universalProviderEnum,
   "label": zod.string(),
   "last4": zod.string(),
-  "status": zod.enum(['unchecked', 'healthy', 'invalid', 'disabled']),
+  "status": storedKeyStatusEnum,
   "statusReason": zod.string().nullable(),
+  "baseUrl": zod.string().nullable().optional(),
+  "compatibilityMode": compatibilityModeEnum.optional(),
+  "availableModels": zod.array(availableModelMetadataSchema).optional(),
   "cooldowns": zod.record(zod.string(), zod.object({
-  "until": zod.number(),
-  "count": zod.number()
-})),
+    "until": zod.number(),
+    "count": zod.number(),
+  })),
   "position": zod.number(),
   "createdAt": zod.string(),
   "lastValidatedAt": zod.string().nullable(),
   "lastUsedAt": zod.string().nullable(),
+  "revokedAt": zod.string().nullable().optional(),
   "dailyUsage": zod.object({
-  "date": zod.string(),
-  "requests": zod.number(),
-  "tokens": zod.number(),
-  "errors": zod.number()
-})
-})),
+    "date": zod.string(),
+    "requests": zod.number(),
+    "tokens": zod.number(),
+    "errors": zod.number(),
+  }),
+});
+
+const vaultStatusEnvelopeSchema = zod.object({
+  "enabled": zod.boolean(),
+  "reason": zod.string().nullable(),
+  "storage": zod.enum(['persistent', 'temporary']),
+  "devKey": zod.boolean(),
+});
+
+export const GetApiKeysVaultResponse = zod.object({
+  "vault": vaultStatusEnvelopeSchema,
+  "keys": zod.array(publicVaultKeySchema),
   "settings": zod.object({
-  "strategy": zod.enum(['round_robin', 'priority_failover', 'least_used']),
-  "fallbackPolicy": zod.enum(['strict_user_only', 'platform_when_empty']),
-  "allowPlatformKeys": zod.boolean()
-}),
+    "strategy": zod.enum(['round_robin', 'priority_failover', 'least_used']),
+    "fallbackPolicy": zod.enum(['strict_user_only', 'platform_when_empty']),
+    "allowPlatformKeys": zod.boolean()
+  }),
   "limits": zod.object({
-  "maxKeysPerOwner": zod.number(),
-  "maxBatchSize": zod.number(),
-  "activityRetention": zod.number()
-}),
+    "maxKeysPerOwner": zod.number(),
+    "maxBatchSize": zod.number(),
+    "activityRetention": zod.number()
+  }),
   "error": zod.string().optional(),
   "code": zod.string().optional()
 })
@@ -2056,57 +2114,56 @@ export const addApiKeysBodyKeysTwoMax = 100;
 
 export const addApiKeysBodyLabelMax = 80;
 
+export const addApiKeysBodyBaseUrlMax = 500;
 
 
 export const AddApiKeysBody = zod.object({
-  "provider": zod.enum(['gemini', 'groq']),
+  "provider": universalProviderEnum,
   "keys": zod.union([zod.string().min(1).max(addApiKeysBodyKeysOneMax),zod.array(zod.string().max(addApiKeysBodyKeysTwoItemMax)).min(1).max(addApiKeysBodyKeysTwoMax)]),
-  "label": zod.string().min(1).max(addApiKeysBodyLabelMax).optional()
+  "label": zod.string().min(1).max(addApiKeysBodyLabelMax).optional(),
+  "baseUrl": zod.string().max(addApiKeysBodyBaseUrlMax).nullable().optional(),
+  "compatibilityMode": compatibilityModeEnum.optional(),
 })
 
 export const AddApiKeysResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
+  "vault": vaultStatusEnvelopeSchema,
   "results": zod.array(zod.object({
-  "line": zod.number(),
-  "provider": zod.enum(['gemini', 'groq']),
-  "status": zod.enum(['added', 'invalid', 'duplicate', 'valid-but-rate-limited', 'network-error']),
-  "last4": zod.string().optional(),
-  "reason": zod.string().optional(),
-  "key": zod.object({
-  "id": zod.string(),
-  "provider": zod.enum(['gemini', 'groq']),
-  "label": zod.string(),
-  "last4": zod.string(),
-  "status": zod.enum(['unchecked', 'healthy', 'invalid', 'disabled']),
-  "statusReason": zod.string().nullable(),
-  "cooldowns": zod.record(zod.string(), zod.object({
-  "until": zod.number(),
-  "count": zod.number()
-})),
-  "position": zod.number(),
-  "createdAt": zod.string(),
-  "lastValidatedAt": zod.string().nullable(),
-  "lastUsedAt": zod.string().nullable(),
-  "dailyUsage": zod.object({
-  "date": zod.string(),
-  "requests": zod.number(),
-  "tokens": zod.number(),
-  "errors": zod.number()
-})
-}).optional()
-})),
+    "line": zod.number(),
+    "provider": universalProviderEnum,
+    "status": zod.enum(['added', 'invalid', 'duplicate', 'valid-but-rate-limited', 'network-error']),
+    "last4": zod.string().optional(),
+    "reason": zod.string().optional(),
+    "key": publicVaultKeySchema.optional()
+  })),
   "summary": zod.object({
-  "added": zod.number(),
-  "invalid": zod.number(),
-  "duplicate": zod.number(),
-  "validButRateLimited": zod.number(),
-  "networkError": zod.number()
+    "added": zod.number(),
+    "invalid": zod.number(),
+    "duplicate": zod.number(),
+    "validButRateLimited": zod.number(),
+    "networkError": zod.number()
+  })
 })
+
+
+/**
+ * @summary Validate a candidate provider key and endpoint without storing it
+ */
+export const ValidateApiKeyCandidateBody = zod.object({
+  "provider": universalProviderEnum,
+  "apiKey": zod.string().min(1).max(addApiKeysBodyKeysTwoItemMax),
+  "baseUrl": zod.string().max(addApiKeysBodyBaseUrlMax).nullable().optional(),
+  "compatibilityMode": compatibilityModeEnum.optional(),
+})
+
+export const ValidateApiKeyCandidateResponse = zod.object({
+  "vault": vaultStatusEnvelopeSchema,
+  "provider": universalProviderEnum,
+  "compatibilityMode": compatibilityModeEnum,
+  "baseUrl": zod.string(),
+  "last4": zod.string(),
+  "status": zod.enum(['healthy', 'invalid', 'valid-but-rate-limited', 'network-error']),
+  "reason": zod.string().optional(),
+  "availableModels": zod.array(availableModelMetadataSchema),
 })
 
 
@@ -2114,12 +2171,7 @@ export const AddApiKeysResponse = zod.object({
  * @summary Permanently delete all stored API keys for the current user
  */
 export const DeleteAllApiKeysResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
+  "vault": vaultStatusEnvelopeSchema,
   "deleted": zod.boolean(),
   "deletedCount": zod.number()
 })
@@ -2129,22 +2181,17 @@ export const DeleteAllApiKeysResponse = zod.object({
  * @summary Get rotation strategy and fallback policy
  */
 export const GetApiKeySettingsResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
+  "vault": vaultStatusEnvelopeSchema,
   "settings": zod.object({
-  "strategy": zod.enum(['round_robin', 'priority_failover', 'least_used']),
-  "fallbackPolicy": zod.enum(['strict_user_only', 'platform_when_empty']),
-  "allowPlatformKeys": zod.boolean()
-}),
+    "strategy": zod.enum(['round_robin', 'priority_failover', 'least_used']),
+    "fallbackPolicy": zod.enum(['strict_user_only', 'platform_when_empty']),
+    "allowPlatformKeys": zod.boolean()
+  }),
   "limits": zod.object({
-  "maxKeysPerOwner": zod.number(),
-  "maxBatchSize": zod.number(),
-  "activityRetention": zod.number()
-}),
+    "maxKeysPerOwner": zod.number(),
+    "maxBatchSize": zod.number(),
+    "activityRetention": zod.number()
+  }),
   "error": zod.string().optional(),
   "code": zod.string().optional()
 })
@@ -2159,22 +2206,17 @@ export const UpdateApiKeySettingsBody = zod.object({
 })
 
 export const UpdateApiKeySettingsResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
+  "vault": vaultStatusEnvelopeSchema,
   "settings": zod.object({
-  "strategy": zod.enum(['round_robin', 'priority_failover', 'least_used']),
-  "fallbackPolicy": zod.enum(['strict_user_only', 'platform_when_empty']),
-  "allowPlatformKeys": zod.boolean()
-}),
+    "strategy": zod.enum(['round_robin', 'priority_failover', 'least_used']),
+    "fallbackPolicy": zod.enum(['strict_user_only', 'platform_when_empty']),
+    "allowPlatformKeys": zod.boolean()
+  }),
   "limits": zod.object({
-  "maxKeysPerOwner": zod.number(),
-  "maxBatchSize": zod.number(),
-  "activityRetention": zod.number()
-}),
+    "maxKeysPerOwner": zod.number(),
+    "maxBatchSize": zod.number(),
+    "activityRetention": zod.number()
+  }),
   "error": zod.string().optional(),
   "code": zod.string().optional()
 })
@@ -2192,33 +2234,28 @@ export const ListApiKeyActivityQueryParams = zod.object({
 })
 
 export const ListApiKeyActivityResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
+  "vault": vaultStatusEnvelopeSchema,
   "events": zod.array(zod.object({
-  "id": zod.string(),
-  "keyId": zod.string().nullable(),
-  "provider": zod.enum(['gemini', 'groq']),
-  "eventType": zod.string(),
-  "fingerprint": zod.string(),
-  "details": zod.string().nullable(),
-  "createdAt": zod.string()
-})),
+    "id": zod.string(),
+    "keyId": zod.string().nullable(),
+    "provider": universalProviderEnum,
+    "eventType": zod.string(),
+    "fingerprint": zod.string(),
+    "details": zod.string().nullable(),
+    "createdAt": zod.string()
+  })),
   "limits": zod.object({
-  "maxKeysPerOwner": zod.number(),
-  "maxBatchSize": zod.number(),
-  "activityRetention": zod.number()
-}),
+    "maxKeysPerOwner": zod.number(),
+    "maxBatchSize": zod.number(),
+    "activityRetention": zod.number()
+  }),
   "error": zod.string().optional(),
   "code": zod.string().optional()
 })
 
 
 /**
- * @summary Rename or enable/disable an owned API key
+ * @summary Rename, rotate secret, update compatible endpoint, or enable/disable an owned API key
  */
 export const UpdateApiKeyParams = zod.object({
   "id": zod.coerce.string()
@@ -2230,38 +2267,30 @@ export const updateApiKeyBodyLabelMax = 80;
 
 export const UpdateApiKeyBody = zod.object({
   "label": zod.string().min(1).max(updateApiKeyBodyLabelMax).optional(),
-  "enabled": zod.boolean().optional()
+  "enabled": zod.boolean().optional(),
+  "apiKey": zod.string().min(1).max(addApiKeysBodyKeysTwoItemMax).optional(),
+  "baseUrl": zod.string().max(addApiKeysBodyBaseUrlMax).nullable().optional(),
+  "compatibilityMode": compatibilityModeEnum.optional(),
+  "validateAfterUpdate": zod.boolean().optional(),
 })
 
 export const UpdateApiKeyResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
-  "key": zod.object({
-  "id": zod.string(),
-  "provider": zod.enum(['gemini', 'groq']),
-  "label": zod.string(),
-  "last4": zod.string(),
-  "status": zod.enum(['unchecked', 'healthy', 'invalid', 'disabled']),
-  "statusReason": zod.string().nullable(),
-  "cooldowns": zod.record(zod.string(), zod.object({
-  "until": zod.number(),
-  "count": zod.number()
-})),
-  "position": zod.number(),
-  "createdAt": zod.string(),
-  "lastValidatedAt": zod.string().nullable(),
-  "lastUsedAt": zod.string().nullable(),
-  "dailyUsage": zod.object({
-  "date": zod.string(),
-  "requests": zod.number(),
-  "tokens": zod.number(),
-  "errors": zod.number()
+  "vault": vaultStatusEnvelopeSchema,
+  "key": publicVaultKeySchema
 })
+
+
+/**
+ * @summary Revoke an owned API key (disables active credential use while preserving audit entry)
+ */
+export const RevokeApiKeyParams = zod.object({
+  "id": zod.coerce.string()
 })
+
+export const RevokeApiKeyResponse = zod.object({
+  "vault": vaultStatusEnvelopeSchema,
+  "revoked": zod.boolean(),
+  "key": publicVaultKeySchema
 })
 
 
@@ -2273,12 +2302,7 @@ export const DeleteApiKeyParams = zod.object({
 })
 
 export const DeleteApiKeyResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
+  "vault": vaultStatusEnvelopeSchema,
   "deleted": zod.boolean(),
   "id": zod.string()
 })
@@ -2292,36 +2316,39 @@ export const TestApiKeyParams = zod.object({
 })
 
 export const TestApiKeyResponse = zod.object({
-  "vault": zod.object({
-  "enabled": zod.boolean(),
-  "reason": zod.string().nullable(),
-  "storage": zod.enum(['persistent', 'temporary']),
-  "devKey": zod.boolean()
-}),
+  "vault": vaultStatusEnvelopeSchema,
   "status": zod.enum(['healthy', 'invalid', 'valid-but-rate-limited', 'network-error']),
   "reason": zod.string().optional(),
-  "key": zod.object({
-  "id": zod.string(),
-  "provider": zod.enum(['gemini', 'groq']),
-  "label": zod.string(),
-  "last4": zod.string(),
-  "status": zod.enum(['unchecked', 'healthy', 'invalid', 'disabled']),
-  "statusReason": zod.string().nullable(),
-  "cooldowns": zod.record(zod.string(), zod.object({
-  "until": zod.number(),
-  "count": zod.number()
-})),
-  "position": zod.number(),
-  "createdAt": zod.string(),
-  "lastValidatedAt": zod.string().nullable(),
-  "lastUsedAt": zod.string().nullable(),
-  "dailyUsage": zod.object({
-  "date": zod.string(),
-  "requests": zod.number(),
-  "tokens": zod.number(),
-  "errors": zod.number()
+  "availableModels": zod.array(availableModelMetadataSchema).optional(),
+  "key": publicVaultKeySchema
 })
+
+
+/**
+ * @summary List provider health, circuit state, active key counts, and discovered models
+ */
+export const GetApiKeyProvidersResponse = zod.object({
+  "vault": vaultStatusEnvelopeSchema,
+  "providers": zod.array(zod.object({
+    "provider": universalProviderEnum,
+    "displayName": zod.string(),
+    "defaultBaseUrl": zod.string(),
+    "supportedCompatibilityModes": zod.array(compatibilityModeEnum),
+    "activeKeyCount": zod.number(),
+    "healthyKeyCount": zod.number(),
+    "revokedKeyCount": zod.number(),
+    "hasPlatformKey": zod.boolean(),
+    "circuitState": zod.enum(['closed', 'open', 'half_open']),
+    "failureCount": zod.number(),
+    "consecutiveRateLimits": zod.number(),
+    "lastErrorCode": zod.string().nullable(),
+    "lastErrorMessage": zod.string().nullable(),
+    "lastCheckedAt": zod.string().nullable(),
+    "lastSuccessAt": zod.string().nullable(),
+    "openUntil": zod.string().nullable(),
+    "availableModels": zod.array(availableModelMetadataSchema),
+  }))
 })
-})
+
 
 

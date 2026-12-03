@@ -6,6 +6,7 @@
  * OpenAPI spec version: 0.1.0
  */
 import type { KeyVaultProvider } from './keyVaultProvider';
+import type { ProviderCompatibilityMode } from './providerCompatibilityMode';
 
 export interface AddApiKeysInput {
   provider: KeyVaultProvider;
@@ -15,4 +16,6 @@ export interface AddApiKeysInput {
      * @maxLength 80
      */
   label?: string;
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
 }

@@ -12,4 +12,7 @@ export type KeyVaultProvider = typeof KeyVaultProvider[keyof typeof KeyVaultProv
 export const KeyVaultProvider = {
   gemini: 'gemini',
   groq: 'groq',
+  nvidia: 'nvidia',
+  openai: 'openai',
+  anthropic: 'anthropic',
 } as const;
