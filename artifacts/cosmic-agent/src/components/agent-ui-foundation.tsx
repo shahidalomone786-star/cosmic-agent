@@ -742,6 +742,7 @@ export function ToolCallView({
         {grouped.count > 1 && <span className="agent-tool-call-repeat" data-testid="agent-tool-call-repeat"> x {grouped.count}</span>}
         {isRunning && <span className="agent-tool-call-status" data-testid="agent-tool-call-running"> · Running</span>}
         {grouped.status === 'failed' && <span className="agent-tool-call-status" data-testid="agent-tool-call-failed"> · Failed</span>}
+        {grouped.status === 'cancelled' && <span className="agent-tool-call-status" data-testid="agent-tool-call-cancelled"> · Cancelled</span>}
       </summary>
       <div className="agent-tool-call-body">
         {raw ? (
@@ -782,6 +783,22 @@ export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetail
   const command =
     (typeof argsRec?.command === 'string' ? argsRec.command : undefined) ??
     (typeof resultRec?.command === 'string' ? resultRec.command : undefined);
+  const cmdCwd =
+    (typeof resultRec?.cwd === 'string' ? resultRec.cwd : undefined) ??
+    (typeof argsRec?.cwd === 'string' ? argsRec.cwd : undefined);
+  const cmdProcessStatus =
+    (typeof resultRec?.processStatus === 'string' ? resultRec.processStatus : undefined) ??
+    (typeof resultRec?.state === 'string' ? resultRec.state : undefined) ??
+    call.status;
+  const cmdCancellationStatus =
+    resultRec?.aborted === true || resultRec?.interrupted === true || resultRec?.cancellationStatus === 'cancelled' || call.status === 'cancelled'
+      ? 'cancelled'
+      : resultRec?.timedOut === true || resultRec?.cancellationStatus === 'timed_out'
+        ? 'timed_out'
+        : undefined;
+  const cmdRetryCount = typeof resultRec?.retryCount === 'number' ? resultRec.retryCount : undefined;
+  const cmdVerificationStatus =
+    typeof resultRec?.verificationStatus === 'string' ? resultRec.verificationStatus : undefined;
   const exitCode =
     typeof resultRec?.exitCode === 'number'
       ? resultRec.exitCode
@@ -794,6 +811,7 @@ export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetail
   const cmdStderr = typeof resultRec?.stderr === 'string' ? resultRec.stderr : '';
   const cmdOutput = typeof resultRec?.output === 'string' ? resultRec.output : (!cmdStdout && !cmdStderr && typeof result === 'string' && !resultRec ? result : '');
   const cmdTruncated = Boolean(resultRec?.truncated);
+  const cmdStreaming = Boolean(resultRec?.streaming);
 
   const readFirstLines =
     typeof resultRec?.content === 'string'
@@ -917,20 +935,35 @@ export function ToolCallDetailPanel({ call, onOpenFile, onCopy }: ToolCallDetail
       {kind === 'command' && (
         <>
           <div className="agent-tool-call-field"><span className="agent-tool-call-label">Command</span><CommandRow command={command ?? ''} onCopy={onCopy} /></div>
+          {cmdCwd && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Working dir</span><span data-testid="agent-tool-call-cwd">{cmdCwd}</span></div>
+          )}
+          {cmdProcessStatus && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Status</span><span data-testid="agent-tool-call-process-status">{cmdProcessStatus}</span></div>
+          )}
           {exitCode != null && (
             <div className="agent-tool-call-field"><span className="agent-tool-call-label">Exit code</span><span data-testid="agent-tool-call-exit-code">{exitCode}</span></div>
           )}
           {cmdDurationMs != null && (
-            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Duration</span><span>{formatDurationMs(cmdDurationMs)}</span></div>
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Duration</span><span data-testid="agent-tool-call-duration">{formatDurationMs(cmdDurationMs)}</span></div>
+          )}
+          {cmdCancellationStatus && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Cancellation</span><span data-testid="agent-tool-call-cancellation">{cmdCancellationStatus}</span></div>
+          )}
+          {cmdRetryCount != null && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Retries</span><span data-testid="agent-tool-call-retries">{cmdRetryCount}</span></div>
+          )}
+          {cmdVerificationStatus && (
+            <div className="agent-tool-call-field"><span className="agent-tool-call-label">Verification</span><span data-testid="agent-tool-call-verification">{cmdVerificationStatus}</span></div>
           )}
           {cmdTruncated && (
             <div className="agent-tool-call-field"><span className="agent-tool-call-label">Truncated</span><span data-testid="agent-tool-call-truncated">Output truncated (~20 KB cap)</span></div>
           )}
           {(cmdStdout || cmdStderr || cmdOutput) && (
-            <details className="agent-tool-call-output-details" data-testid="agent-tool-call-command-output">
+            <details className="agent-tool-call-output-details" open={cmdStreaming} data-testid="agent-tool-call-command-output">
               <summary>Output (stdout / stderr)</summary>
-              {cmdStdout && <pre className="agent-tool-call-preview">{cmdStdout}</pre>}
-              {cmdStderr && <pre className="agent-tool-call-preview agent-ui-output error">{cmdStderr}</pre>}
+              {cmdStdout && <pre className="agent-tool-call-preview" data-testid="agent-tool-call-stdout">{cmdStdout}</pre>}
+              {cmdStderr && <pre className="agent-tool-call-preview agent-ui-output error" data-testid="agent-tool-call-stderr">{cmdStderr}</pre>}
               {!cmdStdout && !cmdStderr && cmdOutput && <pre className="agent-tool-call-preview">{cmdOutput}</pre>}
             </details>
           )}

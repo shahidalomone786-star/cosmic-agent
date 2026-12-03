@@ -837,6 +837,20 @@ export function ErenContextualPopupModal({
   const [selectedPreviewId, setSelectedPreviewId] = useState<string | null>(null);
   const [brokenPreviewIds, setBrokenPreviewIds] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [showEndpointAdvanced, setShowEndpointAdvanced] = useState(false);
+  const [popupCompatibilityMode, setPopupCompatibilityMode] = useState<
+    'native' | 'openai_compatible' | 'anthropic_compatible'
+  >('native');
+  const [popupBaseUrl, setPopupBaseUrl] = useState('');
+  const [candidateTest, setCandidateTest] = useState<{
+    testing: boolean;
+    valid?: boolean;
+    status?: string;
+    reason?: string;
+    latencyMs?: number;
+    availableModels?: Array<{ id: string; label?: string }>;
+    error?: string;
+  }>({ testing: false });
   const optionButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const previewCardRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const otherInputRef = useRef<HTMLInputElement | null>(null);
@@ -858,6 +872,10 @@ export function ErenContextualPopupModal({
     setOtherText('');
     setSelectedPreviewId(null);
     setBrokenPreviewIds({});
+    setShowEndpointAdvanced(false);
+    setPopupCompatibilityMode('native');
+    setPopupBaseUrl('');
+    setCandidateTest({ testing: false });
     optionButtonRefs.current = [];
     previewCardRefs.current = [];
     setPhase('idle');
@@ -1270,6 +1288,90 @@ export function ErenContextualPopupModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleCancel, phase, submitting]);
 
+  const selectedKeyProvider =
+    (typeof values.provider === 'string' && values.provider.trim()) ||
+    activePopup.provider ||
+    'gemini';
+
+  const handleTestPopupConnection = useCallback(async () => {
+    if (
+      activePopup.popupType !== 'api_key_config' &&
+      activePopup.popupType !== 'ai_provider_connect'
+    ) {
+      return;
+    }
+    const apiKey = typeof values.apiKey === 'string' ? values.apiKey.trim() : '';
+    if (!apiKey) {
+      setCandidateTest({
+        testing: false,
+        valid: false,
+        error: 'Enter an API key first to test the connection.',
+      });
+      return;
+    }
+    const trimmedBaseUrl = popupBaseUrl.trim();
+    setCandidateTest({ testing: true });
+    try {
+      const res = await fetch(`${apiBase}/api/keys/validate`, {
+        method: 'POST',
+        headers: buildPopupAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({
+          provider: selectedKeyProvider,
+          apiKey,
+          ...(selectedKeyProvider !== 'gemini' && trimmedBaseUrl
+            ? { baseUrl: trimmedBaseUrl }
+            : {}),
+          ...(selectedKeyProvider !== 'gemini' && popupCompatibilityMode !== 'native'
+            ? { compatibilityMode: popupCompatibilityMode }
+            : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        valid?: boolean;
+        status?: string;
+        reason?: string;
+        error?: string;
+        latencyMs?: number;
+        availableModels?: Array<{ id: string; label?: string }>;
+      };
+      if (!res.ok) {
+        setCandidateTest({
+          testing: false,
+          valid: false,
+          error: redactClientErrorMessage(
+            data.error || data.reason || 'Connection validation failed.',
+          ),
+        });
+        return;
+      }
+      setCandidateTest({
+        testing: false,
+        valid: Boolean(data.valid),
+        status: data.status,
+        reason: data.reason ? redactClientErrorMessage(data.reason) : undefined,
+        latencyMs: data.latencyMs,
+        availableModels: Array.isArray(data.availableModels) ? data.availableModels : undefined,
+      });
+    } catch (err) {
+      setCandidateTest({
+        testing: false,
+        valid: false,
+        error: redactClientErrorMessage(
+          err instanceof Error ? err.message : 'Network error testing API key.',
+        ),
+      });
+    }
+  }, [
+    activePopup.popupType,
+    apiBase,
+    authToken,
+    popupBaseUrl,
+    popupCompatibilityMode,
+    selectedKeyProvider,
+    values.apiKey,
+  ]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (phase === 'verifying' || submitting) return;
@@ -1301,6 +1403,7 @@ export function ErenContextualPopupModal({
           const provider = str('provider') || activePopup.provider || 'gemini';
           const apiKey = str('apiKey');
           const label = str('label');
+          const trimmedBaseUrl = popupBaseUrl.trim();
 
           const res = await fetch(`${apiBase}/api/keys`, {
             method: 'POST',
@@ -1310,6 +1413,10 @@ export function ErenContextualPopupModal({
               provider,
               keys: apiKey,
               ...(label ? { label } : {}),
+              ...(provider !== 'gemini' && trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+              ...(provider !== 'gemini' && popupCompatibilityMode !== 'native'
+                ? { compatibilityMode: popupCompatibilityMode }
+                : {}),
             }),
           });
           const data = (await res.json().catch(() => ({}))) as {
@@ -2718,6 +2825,7 @@ export function ErenContextualPopupModal({
                     {isSecret && (
                       <button
                         type="button"
+                        data-testid={`button-eren-popup-toggle-secret-${field.name}`}
                         onClick={() =>
                           setVisibleSecrets((prev) => ({
                             ...prev,
@@ -2738,6 +2846,113 @@ export function ErenContextualPopupModal({
               </div>
             );
           })}
+
+          {(activePopup.popupType === 'api_key_config' ||
+            activePopup.popupType === 'ai_provider_connect') && (
+            <div className="flex flex-col gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleTestPopupConnection()}
+                  disabled={isBusy || candidateTest.testing}
+                  data-testid="button-eren-popup-test-connection"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text)] hover:bg-[var(--surface-3)] disabled:opacity-50"
+                >
+                  {candidateTest.testing ? 'Testing connection…' : 'Test Connection'}
+                </button>
+                {selectedKeyProvider !== 'gemini' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowEndpointAdvanced((prev) => !prev)}
+                    data-testid="button-eren-popup-toggle-endpoint"
+                    className="text-[11px] text-[var(--muted)] underline-offset-2 hover:text-[var(--text)] hover:underline"
+                  >
+                    {showEndpointAdvanced ? 'Hide custom endpoint' : 'Custom endpoint (optional)'}
+                  </button>
+                )}
+              </div>
+
+              {selectedKeyProvider !== 'gemini' && showEndpointAdvanced && (
+                <div className="grid gap-2 border-t border-[var(--line)] pt-2">
+                  <label className="flex flex-col gap-1 text-[11px] text-[var(--muted)]">
+                    <span>Protocol Compatibility</span>
+                    <select
+                      value={popupCompatibilityMode}
+                      disabled={isBusy}
+                      data-testid="select-eren-popup-compatibilityMode"
+                      onChange={(ev) =>
+                        setPopupCompatibilityMode(
+                          ev.target.value as 'native' | 'openai_compatible' | 'anthropic_compatible',
+                        )
+                      }
+                      className="rounded-md border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-blue-500"
+                    >
+                      <option value="native">Native Provider Endpoint</option>
+                      {selectedKeyProvider === 'anthropic' ? (
+                        <option value="anthropic_compatible">Anthropic-Compatible Custom Base URL</option>
+                      ) : (
+                        <option value="openai_compatible">OpenAI-Compatible Custom Base URL</option>
+                      )}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1 text-[11px] text-[var(--muted)]">
+                    <span>Custom HTTPS Base URL</span>
+                    <input
+                      type="url"
+                      value={popupBaseUrl}
+                      disabled={isBusy}
+                      data-testid="input-eren-popup-baseUrl"
+                      placeholder={
+                        selectedKeyProvider === 'anthropic'
+                          ? 'https://your-anthropic-endpoint.example.com'
+                          : 'https://your-openai-endpoint.example.com/v1'
+                      }
+                      onChange={(ev) => setPopupBaseUrl(ev.target.value)}
+                      className="rounded-md border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-blue-500"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {!candidateTest.testing &&
+                (candidateTest.error || candidateTest.status !== undefined) && (
+                  <div
+                    data-testid="text-eren-popup-test-result"
+                    className={`rounded-md border px-2.5 py-1.5 text-[11px] ${
+                      candidateTest.valid
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                    }`}
+                  >
+                    {candidateTest.error ? (
+                      <span>{candidateTest.error}</span>
+                    ) : (
+                      <div className="flex flex-col gap-0.5">
+                        <span>
+                          {candidateTest.valid ? 'Connection valid' : 'Connection failed'}
+                          {candidateTest.status ? ` (${candidateTest.status})` : ''}
+                          {typeof candidateTest.latencyMs === 'number'
+                            ? ` · ${candidateTest.latencyMs}ms`
+                            : ''}
+                          {candidateTest.reason ? ` — ${candidateTest.reason}` : ''}
+                        </span>
+                        {candidateTest.availableModels &&
+                          candidateTest.availableModels.length > 0 && (
+                            <span className="text-[10px] opacity-85">
+                              Discovered {candidateTest.availableModels.length} model(s):{' '}
+                              {candidateTest.availableModels
+                                .slice(0, 4)
+                                .map((m) => m.id)
+                                .join(', ')}
+                              {candidateTest.availableModels.length > 4 ? '…' : ''}
+                            </span>
+                          )}
+                      </div>
+                    )}
+                  </div>
+                )}
+            </div>
+          )}
 
           {errorMessage && (
             <div

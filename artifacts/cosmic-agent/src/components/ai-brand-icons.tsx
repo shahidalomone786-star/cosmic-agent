@@ -115,8 +115,58 @@ export function MetaIcon({ size = 16, className = '', colored = false, style, ..
 }
 
 /**
+ * Authentic vector brand mark for NVIDIA NIM.
+ */
+export function NvidiaIcon({ size = 16, className = '', colored = false, style, ...props }: ProviderIconProps) {
+  const fill = colored ? '#76B900' : 'currentColor';
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={`provider-icon provider-nvidia ${className}`}
+      style={style}
+      aria-hidden="true"
+      {...props}
+    >
+      <path
+        d="M9.6 5.2C5.2 6 2 9.4 2 12c0 2.6 3.2 6 7.6 6.8V16.6C6.4 15.9 4.2 13.7 4.2 12c0-1.7 2.2-3.9 5.4-4.6V5.2ZM11.2 4v3.3c3.5.3 6.3 2.3 6.3 4.7 0 2.4-2.8 4.4-6.3 4.7V20c5.9-.4 10.8-3.8 10.8-8s-4.9-7.6-10.8-8Zm0 5.3v5.4c2.1-.3 3.7-1.4 3.7-2.7s-1.6-2.4-3.7-2.7Z"
+        fill={fill}
+      />
+    </svg>
+  );
+}
+
+/**
+ * Authentic vector brand mark for Anthropic Claude.
+ */
+export function AnthropicIcon({ size = 16, className = '', colored = false, style, ...props }: ProviderIconProps) {
+  const fill = colored ? '#D97757' : 'currentColor';
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={`provider-icon provider-anthropic ${className}`}
+      style={style}
+      aria-hidden="true"
+      {...props}
+    >
+      <path
+        d="M14.1 4h2.5l5.9 16h-2.6l-1.3-3.7h-.1L14.1 4ZM8.2 4h2.7l5.9 16h-2.5l-1.2-3.5H6.1L4.9 20H2.3L8.2 4Zm-.4 10.2h4.6L10.1 7.6 7.8 14.2Z"
+        fill={fill}
+      />
+    </svg>
+  );
+}
+
+/**
  * Universal Provider Icon Router:
- * Accurately routes to OpenAI, Meta/Llama, Gemini/Google, Groq, or Antigravity based on provider and model ID.
+ * Accurately routes to Anthropic, NVIDIA NIM, OpenAI, Meta/Llama, Gemini/Google, Groq, or Antigravity based on provider and model ID.
  */
 export function ProviderIcon({
   provider = 'gemini',
@@ -129,39 +179,49 @@ export function ProviderIcon({
   const normProvider = (provider || '').toLowerCase();
   const normModel = (modelId || '').toLowerCase();
 
-  // 1. OpenAI (GPT models)
+  // 1. Anthropic / Claude
+  if (normProvider.includes('anthropic') || normModel.includes('claude')) {
+    return <AnthropicIcon size={size} className={className} colored={colored} {...props} />;
+  }
+
+  // 2. NVIDIA NIM
+  if (normProvider.includes('nvidia') || normModel.startsWith('nvidia/')) {
+    return <NvidiaIcon size={size} className={className} colored={colored} {...props} />;
+  }
+
+  // 3. OpenAI (GPT / o-series models)
   if (
-    normModel.includes('openai') ||
-    normModel.includes('gpt') ||
-    normProvider.includes('openai')
+    normProvider.includes('openai') ||
+    normModel.startsWith('gpt-') ||
+    normModel.includes('openai/')
   ) {
     return <OpenAIIcon size={size} className={className} colored={colored} {...props} />;
   }
 
-  // 2. Meta (Llama models)
+  // 4. Meta (Llama models on Groq/NVIDIA unless provider explicitly requested)
   if (
-    normModel.includes('llama') ||
-    normModel.includes('meta') ||
-    normProvider.includes('meta')
+    normProvider.includes('meta') ||
+    (!normProvider && (normModel.includes('llama') || normModel.includes('meta')))
   ) {
     return <MetaIcon size={size} className={className} colored={colored} {...props} />;
   }
 
-  // 3. Gemini / Google
+  // 5. Gemini / Google
   if (
     normModel.includes('gemini') ||
+    normModel.includes('gemma') ||
     normProvider.includes('gemini') ||
     normProvider.includes('google')
   ) {
     return <GeminiIcon size={size} className={className} colored={colored} {...props} />;
   }
 
-  // 4. Groq hardware / inference gateway
+  // 6. Groq hardware / inference gateway
   if (normProvider.includes('groq')) {
     return <GroqIcon size={size} className={className} colored={colored} {...props} />;
   }
 
-  // 5. Antigravity Agent
+  // 7. Antigravity Agent
   if (normModel.includes('antigravity') || normProvider.includes('antigravity')) {
     return <CosmicBrandMark size={size} className={className} />;
   }
