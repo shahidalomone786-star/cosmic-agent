@@ -733,10 +733,26 @@ test("REAL + FIXTURE Category E: Titan read_only enforcement, file locking, toke
     autoExecute: false,
   });
 
+  // Ensure a real file exists to inspect
+  const rootDir = await ensureWorkspace(userId, projectId);
+  await fs.writeFile(path.join(rootDir, "README.md"), "# Autonomy Workspace\n", "utf8");
+
   let modelTurnCount = 0;
+  let titanInspectTurn = 0;
   const fixtureClient = {
     async generateTurn() {
       modelTurnCount += 1;
+      titanInspectTurn += 1;
+      if (titanInspectTurn === 1) {
+        return {
+          model: "gemini-3.5-flash-lite",
+          content: {
+            role: "model",
+            parts: [{ functionCall: { id: "inspect-readme", name: "read_file", args: { path: "README.md" } } }],
+          },
+          usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+        };
+      }
       return {
         model: "gemini-3.5-flash-lite",
         content: {
@@ -746,8 +762,8 @@ test("REAL + FIXTURE Category E: Titan read_only enforcement, file locking, toke
               text: JSON.stringify({
                 status: "completed",
                 summary: "Inspection completed cleanly.",
-                findings: ["No blockers found"],
-                files_inspected: [],
+                findings: ["README.md documents the autonomy workspace"],
+                files_inspected: ["README.md"],
                 files_modified: [],
                 risks: [],
               }),
@@ -773,7 +789,7 @@ test("REAL + FIXTURE Category E: Titan read_only enforcement, file locking, toke
     config: { autonomyTaskId: autoTask.task.id },
   });
   assert.equal(res1.ok, true);
-  assert.equal(modelTurnCount, 1);
+  assert.equal(modelTurnCount, 2);
 
   // Re-summoning with identical idempotency_key after recovery must NOT re-execute Titan
   const res2 = await executeErenToolCall({
@@ -791,7 +807,7 @@ test("REAL + FIXTURE Category E: Titan read_only enforcement, file locking, toke
   });
   assert.equal(res2.ok, true);
   assert.equal(res2.result.deduplicated, true);
-  assert.equal(modelTurnCount, 1);
+  assert.equal(modelTurnCount, 2);
 
   // Clean up test workspace created by ensureWorkspace
   await fs.rm(path.resolve(process.cwd(), "../../.cosmic-workspaces", userId), {
