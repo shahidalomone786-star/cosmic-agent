@@ -44,6 +44,28 @@ import {
   getProjectDatabaseFilePath,
   reapIdleProjectDatabases,
 } from "./eren-db";
+import {
+  applyHeadlessCommandFlagsAst,
+  classifyCommandSafety,
+  parseShellCommandAst,
+  splitShellSegmentsRaw,
+  type CommandSafetyResult,
+} from "./terminal-parser";
+import {
+  discoverAll107Commands,
+  planMissingDependencyInstall,
+  verifyInstalledCommand,
+} from "./terminal-discovery";
+
+export {
+  classifyCommandSafety,
+  parseShellCommandAst,
+  splitShellSegmentsRaw,
+  discoverAll107Commands,
+  planMissingDependencyInstall,
+  verifyInstalledCommand,
+  type CommandSafetyResult,
+};
 
 export type ErenTerminalMode = "checks" | "shell";
 
@@ -91,205 +113,8 @@ export const TERMINAL_DENY_PATTERNS: RegExp[] = [
   /\bwget\s[^|]*\|\s*(sh|bash|zsh|dash)\b/,
 ];
 
-const PRIVILEGE_ESCALATION_CMDS = new Set(["sudo", "su", "doas", "pkexec"]);
-const WRAPPER_CMDS = new Set(["env", "command", "nohup", "nice", "time", "exec"]);
-const SUBSHELL_EXEC_CMDS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "eval"]);
-const PIPE_FETCH_CMDS = new Set(["curl", "wget"]);
-const PIPE_SHELL_SINKS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "eval"]);
-
-function tokenizeShellInvocation(segment: string): Array<{ raw: string; unquoted: string; quoted: boolean }> {
-  const tokens: Array<{ raw: string; unquoted: string; quoted: boolean }> = [];
-  let raw = "";
-  let unquoted = "";
-  let quote: "'" | '"' | null = null;
-  let hadQuote = false;
-  let escaped = false;
-
-  const flush = () => {
-    if (raw.length > 0 || hadQuote) {
-      tokens.push({ raw, unquoted, quoted: hadQuote });
-    }
-    raw = "";
-    unquoted = "";
-    hadQuote = false;
-  };
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (escaped) {
-      raw += ch;
-      unquoted += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && quote !== "'") {
-      raw += ch;
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      raw += ch;
-      if (ch === quote) {
-        quote = null;
-      } else {
-        unquoted += ch;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      hadQuote = true;
-      raw += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      flush();
-      continue;
-    }
-    raw += ch;
-    unquoted += ch;
-  }
-  flush();
-  return tokens;
-}
-
-function resolveExecutableWord(tokens: Array<{ raw: string; unquoted: string; quoted: boolean }>): {
-  cmdIdx: number;
-  cmdName: string;
-} | null {
-  let idx = 0;
-  // Skip leading env assignments like FOO=bar
-  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!.raw) && !tokens[idx]!.quoted) {
-    idx += 1;
-  }
-  while (idx < tokens.length) {
-    const word = path.posix.basename(tokens[idx]!.unquoted);
-    if (WRAPPER_CMDS.has(word)) {
-      idx += 1;
-      // Skip wrapper flags and env assignments (e.g. env FOO=1 sudo ...)
-      while (idx < tokens.length) {
-        const w = tokens[idx]!.unquoted;
-        if (w.startsWith("-") || (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!.raw) && !tokens[idx]!.quoted)) {
-          idx += 1;
-          continue;
-        }
-        break;
-      }
-      continue;
-    }
-    return { cmdIdx: idx, cmdName: word };
-  }
-  return null;
-}
-
-function isDangerousRmCommand(args: string[]): boolean {
-  let recursive = false;
-  let force = false;
-  const targets: string[] = [];
-
-  for (const arg of args) {
-    if (arg === "--") continue;
-    if (arg === "--recursive") {
-      recursive = true;
-      continue;
-    }
-    if (arg === "--force") {
-      force = true;
-      continue;
-    }
-    if (/^-[A-Za-z]+$/.test(arg)) {
-      if (arg.includes("r") || arg.includes("R")) recursive = true;
-      if (arg.includes("f")) force = true;
-      continue;
-    }
-    targets.push(arg);
-  }
-
-  if (!recursive || !force) return false;
-  for (const target of targets) {
-    const clean = target.trim();
-    if (
-      clean === "/" ||
-      clean === "/*" ||
-      clean === "/." ||
-      clean === "~" ||
-      clean === "~/" ||
-      clean === "$HOME" ||
-      clean === "${HOME}" ||
-      clean === "/.cosmic-data" ||
-      clean.startsWith("/.cosmic-data/")
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function checkCommandSafetyInternal(command: string, depth = 0): boolean {
-  if (!command || depth > 4) return false;
-  // Fork bomb detection outside simple quoted strings
-  if (/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:/.test(command)) {
-    return true;
-  }
-
-  const segments = splitShellSegments(command);
-  let pipelineHasFetcher = false;
-
-  for (const seg of segments) {
-    if (seg.isCommentOrHeredocBody) {
-      if (seg.separator !== "|") pipelineHasFetcher = false;
-      continue;
-    }
-    const tokens = tokenizeShellInvocation(seg.text.trim());
-    const resolved = resolveExecutableWord(tokens);
-
-    if (resolved) {
-      const cmdLower = resolved.cmdName.toLowerCase();
-      if (PRIVILEGE_ESCALATION_CMDS.has(cmdLower)) {
-        return true;
-      }
-      if (cmdLower === "rm") {
-        const rmArgs = tokens.slice(resolved.cmdIdx + 1).map((t) => t.unquoted);
-        if (isDangerousRmCommand(rmArgs)) {
-          return true;
-        }
-      }
-      if (pipelineHasFetcher && PIPE_SHELL_SINKS.has(cmdLower)) {
-        return true;
-      }
-      if (PIPE_FETCH_CMDS.has(cmdLower)) {
-        pipelineHasFetcher = true;
-      }
-
-      // Recursively inspect `sh -c "..."`, `bash -c "..."`, `eval "..."`
-      if (SUBSHELL_EXEC_CMDS.has(cmdLower)) {
-        const rest = tokens.slice(resolved.cmdIdx + 1);
-        if (cmdLower === "eval") {
-          const evalBody = rest.map((t) => t.unquoted).join(" ");
-          if (checkCommandSafetyInternal(evalBody, depth + 1)) return true;
-        } else {
-          for (let i = 0; i < rest.length - 1; i += 1) {
-            if (/^-[^-]*c$/.test(rest[i]!.unquoted)) {
-              if (checkCommandSafetyInternal(rest[i + 1]!.unquoted, depth + 1)) {
-                return true;
-              }
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    if (seg.separator !== "|") {
-      pipelineHasFetcher = false;
-    }
-  }
-
-  return false;
-}
-
 export function commandMatchesDenyList(command: string): boolean {
-  return checkCommandSafetyInternal(command, 0);
+  return classifyCommandSafety(command, 0).matchesDenyList;
 }
 
 export function buildShellEnv(): NodeJS.ProcessEnv {
@@ -385,7 +210,16 @@ export type TerminalErrorCategory =
   | "timeout"
   | "interactive_prompt_hang"
   | "syntax_or_type_error"
+  | "build_or_compile_error"
   | "test_failure"
+  | "git_conflict"
+  | "auth_failure"
+  | "db_connection_error"
+  | "migration_failure"
+  | "docker_error"
+  | "http_error"
+  | "invalid_arguments"
+  | "disk_space_full"
   | "network_error"
   | "out_of_memory"
   | "no_matches"
@@ -401,6 +235,7 @@ export interface TerminalRecoveryDiagnostic {
   missingEntity?: string;
   suggestedFixes: string[];
   retryable: boolean;
+  strategyKey?: string;
 }
 
 const NODE_CLI_TO_PACKAGE: Record<string, string> = {
@@ -419,221 +254,15 @@ const NODE_CLI_TO_PACKAGE: Record<string, string> = {
   playwright: "playwright",
 };
 
-function splitShellSegments(
-  command: string,
-): Array<{ text: string; separator: string; isCommentOrHeredocBody?: boolean }> {
-  const segments: Array<{ text: string; separator: string; isCommentOrHeredocBody?: boolean }> = [];
-  let current = "";
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-  let cmdSubDepth = 0;
-  let pendingHeredocTag: string | null = null;
-  let inHeredocBody = false;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-
-    if (inHeredocBody) {
-      const nlIdx = command.indexOf("\n", i);
-      const lineEnd = nlIdx === -1 ? command.length : nlIdx;
-      const line = command.slice(i, lineEnd);
-      if (pendingHeredocTag && line.trim() === pendingHeredocTag) {
-        current += line + (nlIdx !== -1 ? "\n" : "");
-        inHeredocBody = false;
-        pendingHeredocTag = null;
-        segments.push({ text: current, separator: nlIdx !== -1 ? "\n" : "", isCommentOrHeredocBody: true });
-        current = "";
-        i = nlIdx === -1 ? command.length - 1 : nlIdx;
-        continue;
-      }
-      current += line + (nlIdx !== -1 ? "\n" : "");
-      i = nlIdx === -1 ? command.length - 1 : nlIdx;
-      continue;
-    }
-
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && quote !== "'") {
-      current += ch;
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      current += ch;
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-
-    // Track $(...) command substitution depth
-    if (ch === "$" && command[i + 1] === "(") {
-      cmdSubDepth += 1;
-      current += "$(";
-      i += 1;
-      continue;
-    }
-    if (ch === ")" && cmdSubDepth > 0) {
-      cmdSubDepth -= 1;
-      current += ch;
-      continue;
-    }
-
-    // Comments at start of token outside quotes
-    if (ch === "#" && (current.length === 0 || /\s/.test(current[current.length - 1]!)) && cmdSubDepth === 0) {
-      const nlIdx = command.indexOf("\n", i);
-      const rest = nlIdx === -1 ? command.slice(i) : command.slice(i, nlIdx);
-      if (current.trim()) {
-        segments.push({ text: current, separator: "" });
-        current = "";
-      }
-      segments.push({ text: rest, separator: nlIdx === -1 ? "" : "\n", isCommentOrHeredocBody: true });
-      i = nlIdx === -1 ? command.length - 1 : nlIdx;
-      continue;
-    }
-
-    // Detect heredoc operator <<[-]?['"]?TAG['"]?
-    if (ch === "<" && command[i + 1] === "<" && command[i + 2] !== "<" && cmdSubDepth === 0) {
-      const hdMatch = /^<<-?\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))/.exec(command.slice(i));
-      if (hdMatch) {
-        pendingHeredocTag = hdMatch[1] ?? hdMatch[2] ?? hdMatch[3] ?? null;
-        current += hdMatch[0];
-        i += hdMatch[0].length - 1;
-        continue;
-      }
-    }
-
-    if (ch === "\n") {
-      segments.push({ text: current, separator: "\n" });
-      current = "";
-      if (pendingHeredocTag) {
-        inHeredocBody = true;
-      }
-      continue;
-    }
-
-    if (cmdSubDepth === 0) {
-      const two = command.slice(i, i + 2);
-      if (two === "&&" || two === "||") {
-        segments.push({ text: current, separator: two });
-        current = "";
-        i += 1;
-        continue;
-      }
-      if (ch === ";" || ch === "|" || ch === "&") {
-        segments.push({ text: current, separator: ch });
-        current = "";
-        continue;
-      }
-    }
-    current += ch;
-  }
-  if (current.length > 0 || segments.length === 0) {
-    segments.push({
-      text: current,
-      separator: "",
-      ...(inHeredocBody ? { isCommentOrHeredocBody: true } : {}),
-    });
-  }
-  return segments;
-}
-
-function normalizeSegmentForHeadless(segment: string): { text: string; applied: string[] } {
-  const leadingWsMatch = /^(\s*)/.exec(segment);
-  const leadingWs = leadingWsMatch ? leadingWsMatch[1] : "";
-  const trailingWsMatch = /(\s*)$/.exec(segment);
-  const trailingWs = trailingWsMatch ? trailingWsMatch[1] : "";
-  const body = segment.trim();
-  if (!body) return { text: segment, applied: [] };
-
-  // Preserve leading inline env assignments (e.g. NODE_ENV=test npx ...)
-  const envPrefixMatch = /^((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+)/.exec(body);
-  const envPrefix = envPrefixMatch ? envPrefixMatch[1] : "";
-  const rest = body.slice(envPrefix.length);
-  const applied: string[] = [];
-  let updated = rest;
-
-  // 1. npx <cmd> -> npx --yes <cmd> (unless --yes / -y / --no already passed)
-  if (/^npx\b/.test(updated) && !/^npx\s+(?:[^\s"']+\s+)*(?:-y|--yes|--no)\b/.test(updated)) {
-    updated = updated.replace(/^npx\b/, "npx --yes");
-    applied.push("npx --yes");
-  }
-  // 2. npm init / npm create -> add -y unless already present
-  else if (
-    /^npm\s+(?:init|create)\b/.test(updated) &&
-    !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)
-  ) {
-    updated = updated.replace(/^(npm\s+(?:init|create))\b/, "$1 -y");
-    applied.push("npm -y");
-  }
-  // 3. yarn init -> add -y
-  else if (/^yarn\s+init\b/.test(updated) && !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)) {
-    updated = updated.replace(/^(yarn\s+init)\b/, "$1 -y");
-    applied.push("yarn init -y");
-  }
-  // 4. apt / apt-get mutating subcommands -> add -y
-  else if (
-    /^(?:apt-get|apt)\s+(?:[^\s"']+\s+)*(?:install|upgrade|dist-upgrade|full-upgrade|remove|purge|autoremove)\b/.test(
-      updated,
-    ) &&
-    !/(?:\s|^)(?:-y|--yes|--assume-yes)(?:\s|$)/.test(updated)
-  ) {
-    updated = updated.replace(/^(apt-get|apt)\b/, "$1 -y");
-    applied.push("apt -y");
-  }
-  // 5. pip / pip3 uninstall -> add -y
-  else if (
-    /^pip3?\s+uninstall\b/.test(updated) &&
-    !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)
-  ) {
-    updated = updated.replace(/^(pip3?\s+uninstall)\b/, "$1 -y");
-    applied.push("pip uninstall -y");
-  }
-  // 6. conda install/remove/create -> add -y
-  else if (
-    /^conda\s+(?:install|remove|create)\b/.test(updated) &&
-    !/(?:\s|^)(?:-y|--yes)(?:\s|$)/.test(updated)
-  ) {
-    updated = updated.replace(/^(conda\s+(?:install|remove|create))\b/, "$1 -y");
-    applied.push("conda -y");
-  }
-
-  return {
-    text: `${leadingWs}${envPrefix}${updated}${trailingWs}`,
-    applied,
-  };
-}
-
 /**
  * Automatically injects non-interactive flags for common package managers
- * so headless shell runs never hang waiting on [y/N] confirmation prompts.
+ * using the AST parser so quoted strings, heredocs, and nested scripts are never mutated.
  */
 export function applyHeadlessCommandFlags(command: string): {
   command: string;
   appliedFlags: string[];
 } {
-  const segments = splitShellSegments(command);
-  const appliedFlags: string[] = [];
-  let rebuilt = "";
-  for (const seg of segments) {
-    if (seg.isCommentOrHeredocBody) {
-      rebuilt += seg.text + seg.separator;
-      continue;
-    }
-    const norm = normalizeSegmentForHeadless(seg.text);
-    rebuilt += norm.text + seg.separator;
-    appliedFlags.push(...norm.applied);
-  }
-  return {
-    command: rebuilt,
-    appliedFlags,
-  };
+  return applyHeadlessCommandFlagsAst(command);
 }
 
 export function describeExitCode(
@@ -693,12 +322,12 @@ export function analyzeTerminalFailure(input: {
   const exitCodeMeaning = describeExitCode(input.exitCode, signal, input.timedOut);
   const combined = `${input.stderr}\n${input.stdout}`.trim();
 
-  // 1. Timeout or interactive prompt hang
+  // 1. Timeout or interactive prompt hang (timed-out or immediate EOF on headless stdin)
+  const looksInteractive =
+    /(\[y\/n\]|\(y\/n\)|ok to proceed|proceed\?|continue\?|press any key|enter (?:your |a )?(?:password|passphrase|name|value)|select an option|use arrow keys|EOFError:\s*EOF when reading|stdin.*eof|Aborted!)/i.test(
+      combined,
+    );
   if (input.timedOut || input.exitCode === 124) {
-    const looksInteractive =
-      /(\[y\/n\]|\(y\/n\)|ok to proceed|proceed\?|continue\?|press any key|enter (?:your |a )?(?:password|passphrase|name|value)|select an option|use arrow keys)/i.test(
-        combined,
-      );
     if (looksInteractive) {
       return {
         category: "interactive_prompt_hang",
@@ -712,6 +341,7 @@ export function analyzeTerminalFailure(input: {
           "Provide all required arguments directly on the command line or via environment variables instead of relying on prompts.",
         ],
         retryable: true,
+        strategyKey: "interactive_prompt_hang",
       };
     }
     return {
@@ -726,6 +356,23 @@ export function analyzeTerminalFailure(input: {
         "Check if the command hung on a prompt or network call and add non-interactive/timeout flags.",
       ],
       retryable: true,
+      strategyKey: "timeout",
+    };
+  }
+  if (looksInteractive) {
+    return {
+      category: "interactive_prompt_hang",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary:
+        "Command aborted on closed stdin because it attempted to prompt interactively in headless mode.",
+      suggestedFixes: [
+        "Re-run with explicit non-interactive flags (e.g. -y, --yes, --non-interactive, --no-input).",
+        "Pass inputs explicitly via CLI flags, heredoc, or environment variables instead of interactive prompts.",
+      ],
+      retryable: true,
+      strategyKey: "interactive_prompt_hang",
     };
   }
 
@@ -760,29 +407,53 @@ export function analyzeTerminalFailure(input: {
       "command"
     ).trim();
     const mappedPkg = NODE_CLI_TO_PACKAGE[missingBin];
+    const installPlan = planMissingDependencyInstall({ commandOrBinary: missingBin });
     const fixes: string[] = [];
     if (mappedPkg) {
       fixes.push(`Run via npx: npx --yes ${missingBin} ...`);
       fixes.push(`Install the package locally: npm install -D ${mappedPkg}`);
-    } else {
+    } else if (installPlan.suggestedInstallCommand) {
+      fixes.push(`Install locally: ${installPlan.suggestedInstallCommand}`);
+    }
+    for (const alt of installPlan.alternatives) {
+      fixes.push(`Use available alternative: ${alt}`);
+    }
+    if (fixes.length === 0) {
       fixes.push(
         `Check if '${missingBin}' is available via npx (npx --yes ${missingBin}) or install it with npm install ${missingBin}.`,
       );
-      fixes.push("Verify available binaries with 'which node npm python3' or check package.json scripts.");
+      fixes.push("Verify available binaries with 'which node npm python3' or use discover_terminal_capabilities.");
     }
     return {
       category: "command_not_found",
       exitCode: input.exitCode,
       exitCodeMeaning,
       signal,
-      summary: `Executable '${missingBin}' was not found in PATH.`,
+      summary: `Executable '${missingBin}' was not found in PATH. ${installPlan.explanation}`,
       missingEntity: missingBin,
       suggestedFixes: fixes,
-      retryable: true,
+      retryable: installPlan.alternatives.length > 0 || installPlan.canInstallInWorkspace,
+      strategyKey: `command_not_found:${missingBin}`,
     };
   }
 
-  // 4. Missing Node / JS / Vite / TS module
+  // 4. Disk space exhaustion (ENOSPC)
+  if (/ENOSPC|No space left on device/i.test(combined)) {
+    return {
+      category: "disk_space_full",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Filesystem ran out of free disk space (ENOSPC).",
+      suggestedFixes: [
+        "Inspect disk usage with 'df -h' and 'du -sh *', and clean temporary build caches.",
+      ],
+      retryable: false,
+      strategyKey: "disk_space_full",
+    };
+  }
+
+  // 5. Missing Node / JS / Vite / TS module
   const nodeModMatch =
     /Cannot find (?:module|package) ['"]([^'"]+)['"]/i.exec(combined) ??
     /ERR_MODULE_NOT_FOUND[\s\S]{0,160}['"]([^'"]+)['"]/i.exec(combined) ??
@@ -804,6 +475,7 @@ export function analyzeTerminalFailure(input: {
           `Verify that '${specifier}' exists in the workspace using list_files or search_files, and fix the import path or file extension.`,
         ],
         retryable: true,
+        strategyKey: `file_not_found:${specifier}`,
       };
     }
     const pkgName = normalizeNodePackageName(specifier);
@@ -819,10 +491,11 @@ export function analyzeTerminalFailure(input: {
         "If node_modules is missing altogether, run 'npm install' first.",
       ],
       retryable: true,
+      strategyKey: `missing_node_module:${pkgName}`,
     };
   }
 
-  // 5. Missing Python module
+  // 6. Missing Python module
   const pyModMatch =
     /(?:ModuleNotFoundError|ImportError):\s*No module named ['"]?([A-Za-z0-9_.-]+)['"]?/i.exec(
       combined,
@@ -840,10 +513,11 @@ export function analyzeTerminalFailure(input: {
         `Install the Python dependency: python3 -m pip install ${pyPkg}`,
       ],
       retryable: true,
+      strategyKey: `missing_python_module:${pyPkg}`,
     };
   }
 
-  // 6. Missing npm script
+  // 7. Missing npm script
   const npmScriptMatch = /Missing script:\s*["']?([^"'\r\n]+)["']?/i.exec(combined);
   if (npmScriptMatch) {
     const scriptName = npmScriptMatch[1]!.trim();
@@ -859,10 +533,11 @@ export function analyzeTerminalFailure(input: {
         "Run the underlying CLI tool directly (e.g. npx --yes tsc --noEmit) or add the script to package.json.",
       ],
       retryable: true,
+      strategyKey: `missing_npm_script:${scriptName}`,
     };
   }
 
-  // 7. Port already in use
+  // 8. Port already in use
   if (/EADDRINUSE|address already in use/i.test(combined)) {
     const portMatch = /(?:EADDRINUSE[^0-9]*|port\s+|:)(\d{2,5})/i.exec(combined);
     const port = portMatch?.[1];
@@ -880,10 +555,103 @@ export function analyzeTerminalFailure(input: {
         "If an earlier process you started is still bound, stop it with stop_process.",
       ],
       retryable: true,
+      strategyKey: `port_in_use:${port ?? "unknown"}`,
     };
   }
 
-  // 8. Permission denied
+  // 9. Git merge / rebase conflicts
+  if (/CONFLICT\s*\(|Automatic merge failed|fix conflicts and then commit|unmerged files/i.test(combined)) {
+    return {
+      category: "git_conflict",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Git operation halted due to merge or rebase conflicts.",
+      suggestedFixes: [
+        "Run 'git status' and 'git diff' to inspect conflicted files, resolve conflict markers in files, stage with 'git add', and continue.",
+      ],
+      retryable: true,
+      strategyKey: "git_conflict",
+    };
+  }
+
+  // 10. Authentication / credential failures
+  if (
+    /Authentication failed|could not read Username|Permission denied \(publickey\)|401 Unauthorized|403 Forbidden|invalid (?:api )?key|E401/i.test(
+      combined,
+    )
+  ) {
+    return {
+      category: "auth_failure",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Command failed due to missing or rejected authentication credentials.",
+      suggestedFixes: [
+        "Verify credentials/integration tokens via request_popup (oauth_authorization or api_key_config) or check repository/service permissions.",
+      ],
+      retryable: false,
+      strategyKey: "auth_failure",
+    };
+  }
+
+  // 11. Docker daemon unavailable / error
+  if (/Cannot connect to the Docker daemon|docker daemon running\?|Error response from daemon/i.test(combined)) {
+    return {
+      category: "docker_error",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Docker daemon is unavailable or returned an error.",
+      suggestedFixes: [
+        "Run processes natively inside the workspace using Node/Python/start_process instead of Docker containers in this sandbox.",
+      ],
+      retryable: false,
+      strategyKey: "docker_error",
+    };
+  }
+
+  // 12. Database connection errors
+  if (
+    /could not connect to server|Connection refused.*(?:5432|3306|6379)|SQLITE_CANTOPEN|ECONNREFUSED\s+127\.0\.0\.1:(?:5432|3306|6379)/i.test(
+      combined,
+    )
+  ) {
+    return {
+      category: "db_connection_error",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Database connection failed (server unreachable or DB file unreadable).",
+      suggestedFixes: [
+        "Verify DATABASE_URL or use Eren's managed project SQLite database via db_inspect / db_execute.",
+      ],
+      retryable: true,
+      strategyKey: "db_connection_error",
+    };
+  }
+
+  // 13. Migration / SQL schema failures
+  if (
+    /P300\d|prisma migrate.*failed|Migration\s+.*failed|alembic\.util\.exc|database is locked|SQLITE_ERROR|sqlite3\.OperationalError|relation ["'][^"']+["'] does not exist/i.test(
+      combined,
+    )
+  ) {
+    return {
+      category: "migration_failure",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Database migration or SQL schema/query execution failed.",
+      suggestedFixes: [
+        "Inspect current schema state with db_inspect and review SQL/migration definitions before retrying.",
+      ],
+      retryable: true,
+      strategyKey: "migration_failure",
+    };
+  }
+
+  // 14. Permission denied
   if (input.exitCode === 126 || /EACCES|EPERM|Permission denied/i.test(combined)) {
     return {
       category: "permission_denied",
@@ -892,14 +660,36 @@ export function analyzeTerminalFailure(input: {
       signal,
       summary: "Command failed due to insufficient filesystem or execution permissions.",
       suggestedFixes: [
-        "Keep file writes strictly inside the project workspace directory.",
-        "If executing a local workspace script, run it via 'sh <script>' or 'node <script>' or add executable permissions with chmod +x.",
+        "Keep file writes strictly inside /workspace or /tmp (system directories and setpriv capabilities are restricted in the OS jail).",
+        "If executing a local workspace script, run it via 'bash <script>' or add executable permissions with 'chmod +x <script>'.",
       ],
       retryable: true,
+      strategyKey: "permission_denied",
     };
   }
 
-  // 9. File or directory not found
+  // 15. HTTP 4xx/5xx error (curl / wget / fetch)
+  const httpErrMatch =
+    /(?:The requested URL returned error:\s*|HTTP\/\d(?:\.\d)?\s+|ERROR\s+)(4\d\d|5\d\d)\b/i.exec(
+      combined,
+    );
+  if (httpErrMatch) {
+    return {
+      category: "http_error",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: `HTTP request failed with status ${httpErrMatch[1]}.`,
+      missingEntity: httpErrMatch[1],
+      suggestedFixes: [
+        "Verify the URL, HTTP method, headers, and local server health before retrying.",
+      ],
+      retryable: Number(httpErrMatch[1]) >= 500,
+      strategyKey: `http_error:${httpErrMatch[1]}`,
+    };
+  }
+
+  // 16. File or directory not found
   const enoentMatch =
     /ENOENT:\s*no such file or directory,\s*(?:open|stat|scandir|lstat|chdir)\s+['"]([^'"]+)['"]/i.exec(
       combined,
@@ -914,30 +704,54 @@ export function analyzeTerminalFailure(input: {
       summary: `File or directory not found: '${missingPath}'.`,
       missingEntity: missingPath,
       suggestedFixes: [
-        "Verify the working directory (cwd) and inspect workspace paths with list_files.",
+        "Verify the working directory (cwd) and inspect workspace paths with list_files or ls.",
         "If package.json is missing, initialize it or run the command in the subdirectory where package.json resides.",
       ],
       retryable: true,
+      strategyKey: `file_not_found:${missingPath}`,
     };
   }
 
-  // 10. Network errors
-  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|ETIMEDOUT|fetch failed/i.test(combined)) {
+  // 17. Network errors
+  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|ETIMEDOUT|Could not resolve host|Connection refused|fetch failed/i.test(combined)) {
     return {
       category: "network_error",
       exitCode: input.exitCode,
       exitCodeMeaning,
       signal,
-      summary: "Command encountered a network or DNS connectivity error.",
+      summary: "Command encountered a network, DNS, or socket connectivity error.",
       suggestedFixes: [
         "Verify the target hostname/port is reachable (if localhost, ensure the service is started with start_process).",
-        "Retry the command if this was a transient network hiccup.",
+        "Retry if this was a transient network failure, or switch to offline workspace inspection.",
       ],
       retryable: true,
+      strategyKey: "network_error",
     };
   }
 
-  // 11. TypeScript / syntax / build errors
+  // 18. Native compiler / build toolchain error
+  if (/make(?:\[\d+\])?:\s*\*\*\*|error\[E\d+\]:|collect2: error:|fatal error:\s*[^:\n]+:/i.test(combined)) {
+    const line =
+      combined
+        .split(/\r?\n/)
+        .find((l) => /make(?:\[\d+\])?:\s*\*\*\*|error\[E\d+\]:|collect2: error:|fatal error:/i.test(l))
+        ?.trim()
+        .slice(0, 240) || "Native build or compiler error.";
+    return {
+      category: "build_or_compile_error",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: line,
+      suggestedFixes: [
+        "Inspect the failing Makefile/build target and referenced source lines before retrying.",
+      ],
+      retryable: true,
+      strategyKey: "build_or_compile_error",
+    };
+  }
+
+  // 19. TypeScript / syntax / runtime errors
   if (
     /error TS\d+:|SyntaxError:|ReferenceError:|TypeError:|Build failed|Transform failed/i.test(
       combined,
@@ -963,10 +777,11 @@ export function analyzeTerminalFailure(input: {
         "Read the file and line referenced in stderr, fix the syntax/type error with edit_file, and re-run the command.",
       ],
       retryable: true,
+      strategyKey: `syntax_or_type_error:${firstErrorLine.slice(0, 60)}`,
     };
   }
 
-  // 12. Test failure
+  // 20. Test failure
   if (/\b(?:FAIL|AssertionError|not ok \d+|tests?\s+failed)\b/i.test(combined)) {
     return {
       category: "test_failure",
@@ -975,13 +790,33 @@ export function analyzeTerminalFailure(input: {
       signal,
       summary: "One or more test assertions failed.",
       suggestedFixes: [
-        "Inspect the failing test output in stdout/stderr, fix the implementation or test, and re-run.",
+        "Inspect the failing test output in stdout/stderr, fix the root-cause implementation or test, and re-run.",
       ],
       retryable: true,
+      strategyKey: "test_failure",
     };
   }
 
-  // 13. Non-error exit code 1 from search/diff utilities
+  // 21. Invalid CLI flags / arguments
+  if (
+    input.exitCode === 2 ||
+    /unknown option|unrecognized (?:option|arguments)|invalid option|illegal option/i.test(combined)
+  ) {
+    return {
+      category: "invalid_arguments",
+      exitCode: input.exitCode,
+      exitCodeMeaning,
+      signal,
+      summary: "Command rejected the provided flags, syntax, or arguments.",
+      suggestedFixes: [
+        "Check '<cmd> --help' or man/docs syntax and re-run with valid flags.",
+      ],
+      retryable: true,
+      strategyKey: "invalid_arguments",
+    };
+  }
+
+  // 22. Non-error exit code 1 from search/diff utilities
   if (input.exitCode === 1 && !input.stderr.trim()) {
     const trimmedLead = input.command.trim();
     if (/^(?:grep|egrep|fgrep|rg)\b/.test(trimmedLead)) {
@@ -1030,6 +865,7 @@ export function analyzeTerminalFailure(input: {
       "Inspect stderr and stdout above to diagnose the root cause before retrying.",
     ],
     retryable: true,
+    strategyKey: `unknown:${input.exitCode}`,
   };
 }
 
@@ -1243,6 +1079,7 @@ export function createLiveStreamLimiter(
 
 export type TerminalProcessState =
   | "starting"
+  | "running"
   | "listening"
   | "restarting"
   | "crashed"
@@ -1293,6 +1130,7 @@ export interface TerminalProcess {
   logs: string[];
   startedAt: number;
   lastActivityAt: number;
+  heartbeatAt: number;
   lastHealthyAt?: number;
   lastRestartAt?: number;
   restartCount: number;
@@ -1301,6 +1139,7 @@ export interface TerminalProcess {
   onOutput?: (chunk: TerminalOutputChunk) => void;
   liveStreamOptions?: LiveStreamLimiterOptions;
   stopRequested: boolean;
+  stoppedByUser?: boolean;
   sandboxed: true;
   jailCleanup?: () => Promise<void>;
 }
@@ -1308,6 +1147,138 @@ export interface TerminalProcess {
 const DEFAULT_PREVIEW_MAX_RESTARTS = 3;
 const runningProcesses = new Map<string, TerminalProcess>();
 const pendingRestartTimers = new Map<string, NodeJS.Timeout>();
+
+export interface PersistedProcessMetadata {
+  slotKey: string;
+  name: string;
+  projectId: string;
+  ownerId: string;
+  port: number;
+  pid: number;
+  command: string;
+  state: TerminalProcessState;
+  startedAt: number;
+  heartbeatAt: number;
+  stoppedByUser?: boolean;
+  updatedAt: number;
+}
+
+function getProcessRegistryFilePath(): string {
+  return (
+    process.env.EREN_PROCESS_REGISTRY_PATH?.trim() ||
+    path.join(os.tmpdir(), "cosmic-eren-tmp", "process-registry.json")
+  );
+}
+
+function readPersistedProcessRegistry(): Record<string, PersistedProcessMetadata> {
+  try {
+    const file = getProcessRegistryFilePath();
+    if (!fs.existsSync(file)) return {};
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, PersistedProcessMetadata>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedProcessRegistry(records: Record<string, PersistedProcessMetadata>): void {
+  try {
+    const file = getProcessRegistryFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, JSON.stringify(records, null, 2), { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // non-fatal if scratch registry cannot persist
+  }
+}
+
+function syncProcessToPersistedRegistry(entry: TerminalProcess, remove = false): void {
+  const reg = readPersistedProcessRegistry();
+  if (remove) {
+    delete reg[entry.key];
+  } else {
+    reg[entry.key] = {
+      slotKey: entry.key,
+      name: entry.name,
+      projectId: entry.projectId,
+      ownerId: entry.ownerId,
+      port: entry.port,
+      pid: entry.child.pid ?? -1,
+      command: entry.command,
+      state: entry.state,
+      startedAt: entry.startedAt,
+      heartbeatAt: entry.heartbeatAt,
+      ...(entry.stoppedByUser ? { stoppedByUser: true } : {}),
+      updatedAt: Date.now(),
+    };
+  }
+  writePersistedProcessRegistry(reg);
+}
+
+export function reconcilePersistedProcessRegistry(): {
+  checked: number;
+  staleReconciled: number;
+  staleEntries: PersistedProcessMetadata[];
+} {
+  const reg = readPersistedProcessRegistry();
+  const staleEntries: PersistedProcessMetadata[] = [];
+  let checked = 0;
+
+  for (const [key, meta] of Object.entries(reg)) {
+    checked += 1;
+    if (runningProcesses.has(key)) continue;
+    let alive = false;
+    if (typeof meta.pid === "number" && meta.pid > 1) {
+      try {
+        process.kill(meta.pid, 0);
+        alive = true;
+      } catch {
+        alive = false;
+      }
+    }
+    const reconciledRecord: ProcessLifecycleHistoryRecord = {
+      name: meta.name,
+      projectId: meta.projectId,
+      ownerId: meta.ownerId,
+      port: meta.port,
+      pid: meta.pid,
+      running: false,
+      state: meta.stoppedByUser ? "stopped" : "crashed",
+      healthStatus: "dead",
+      exitCode: null,
+      signal: null,
+      failureReason: meta.stoppedByUser
+        ? undefined
+        : alive
+          ? "Detached process from prior server run reconciled as unowned orphan"
+          : "Process terminated unexpectedly during prior server restart",
+      startedAt: meta.startedAt,
+      lastActivityAt: meta.heartbeatAt || meta.updatedAt,
+      heartbeatAt: meta.heartbeatAt || meta.updatedAt,
+      restartCount: 0,
+      maxRestarts: 0,
+      logs: [],
+      stoppedByUser: meta.stoppedByUser,
+      updatedAt: Date.now(),
+    };
+    const projectKey = `${meta.ownerId}::${meta.projectId}`;
+    if (!lastProjectProcessHistory.has(projectKey)) {
+      lastProjectProcessHistory.set(projectKey, reconciledRecord);
+    }
+    staleEntries.push(meta);
+    delete reg[key];
+  }
+
+  if (staleEntries.length > 0) {
+    writePersistedProcessRegistry(reg);
+  }
+  return {
+    checked,
+    staleReconciled: staleEntries.length,
+    staleEntries,
+  };
+}
 
 export interface ProcessLifecycleHistoryRecord {
   name: string;
@@ -1335,6 +1306,8 @@ export interface ProcessLifecycleHistoryRecord {
   failureReason?: string;
   startedAt: number;
   lastActivityAt: number;
+  heartbeatAt?: number;
+  stoppedByUser?: boolean;
   lastHealthyAt?: number;
   lastRestartAt?: number;
   restartCount: number;
@@ -1385,6 +1358,8 @@ function snapshotFromEntry(entry: TerminalProcess): ProcessLifecycleHistoryRecor
     ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
     startedAt: entry.startedAt,
     lastActivityAt: entry.lastActivityAt,
+    heartbeatAt: entry.heartbeatAt,
+    ...(entry.stoppedByUser ? { stoppedByUser: true } : {}),
     ...(entry.lastHealthyAt ? { lastHealthyAt: entry.lastHealthyAt } : {}),
     ...(entry.lastRestartAt ? { lastRestartAt: entry.lastRestartAt } : {}),
     restartCount: entry.restartCount,
@@ -1399,6 +1374,7 @@ function recordProcessHistory(entry: TerminalProcess): void {
     processProjectKey(entry.ownerId, entry.projectId),
     snapshotFromEntry(entry),
   );
+  syncProcessToPersistedRegistry(entry, !isEntryAlive(entry));
 }
 
 export type ProcessUpdateEvent =
@@ -1551,10 +1527,14 @@ export interface RunningProcessSnapshot {
   logs: string[];
   startedAt: number;
   lastActivityAt: number;
+  heartbeatAt: number;
+  uptimeMs: number;
+  stoppedByUser?: boolean;
 }
 
 function toRunningProcessSnapshot(entry: TerminalProcess): RunningProcessSnapshot {
   const running = isEntryAlive(entry);
+  const now = Date.now();
   return {
     name: entry.name,
     projectId: entry.projectId,
@@ -1585,6 +1565,9 @@ function toRunningProcessSnapshot(entry: TerminalProcess): RunningProcessSnapsho
     logs: [...entry.logs],
     startedAt: entry.startedAt,
     lastActivityAt: entry.lastActivityAt,
+    heartbeatAt: entry.heartbeatAt,
+    uptimeMs: Math.max(0, now - entry.startedAt),
+    ...(entry.stoppedByUser ? { stoppedByUser: true } : {}),
   };
 }
 
@@ -1721,7 +1704,8 @@ function logProcess(proc: TerminalProcess, line: string): void {
   });
 }
 
-function killProcessTree(child: ChildProcess): void {
+function killProcessTree(child: ChildProcess, graceMs = 500): void {
+  const clampedGraceMs = Math.max(100, Math.min(5_000, Math.floor(graceMs)));
   try {
     if (child.pid && process.platform !== "win32") {
       process.kill(-child.pid, "SIGTERM");
@@ -1746,7 +1730,7 @@ function killProcessTree(child: ChildProcess): void {
     } catch {
       // ignore
     }
-  }, 500);
+  }, clampedGraceMs);
   forceTimer.unref();
 }
 
@@ -2028,6 +2012,8 @@ export interface RunCommandResult {
   signal: string | null;
   durationMs: number;
   timedOut: boolean;
+  aborted?: boolean;
+  interrupted?: boolean;
   truncated: boolean;
   liveStreamTruncated?: boolean;
   stdout: string;
@@ -2040,8 +2026,14 @@ export interface RunCommandResult {
   command: string;
   executedCommand: string;
   appliedHeadlessFlags: string[];
+  advisories?: string[];
   cwd: string;
   sandboxed: true;
+  processId?: string;
+  processStatus?: "running" | "completed" | "failed" | "cancelled" | "timed_out";
+  cancellationStatus?: "none" | "cancelled" | "timed_out";
+  retryCount?: number;
+  verificationStatus?: "REAL" | "PARTIAL" | "UNAVAILABLE";
   recovery?: TerminalRecoveryDiagnostic;
 }
 
@@ -2082,13 +2074,17 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
   const headless = applyHeadlessCommandFlags(trimmed);
   const executedCommand = headless.command;
 
-  if (commandMatchesDenyList(trimmed) || commandMatchesDenyList(executedCommand)) {
+  const rawSafety = classifyCommandSafety(trimmed, 0);
+  const execSafety = classifyCommandSafety(executedCommand, 0);
+  const safety = rawSafety.decision === "deny" ? rawSafety : execSafety;
+
+  if (safety.matchesDenyList) {
     await auditTerminal(userId, projectId, "run_command", "denied", {
-      reason: "deny_list",
+      reason: safety.matchedRule || "deny_list",
       command: trimmed,
     });
     throw new Error(
-      "Command matches the terminal deny list (sudo, rm -rf /, curl|sh, ...).",
+      safety.reason || "Command matches the terminal deny list (sudo, rm -rf /, curl|sh, ...).",
     );
   }
 
@@ -2139,7 +2135,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
     `__eren_save_state() {`,
     `  local __ec=$?`,
     `  pwd -P > ${shellEscapeSingle(jailedCwdFile)} 2>/dev/null || true`,
-    `  env -0 > ${shellEscapeSingle(jailedEnvFile)} 2>/dev/null || true`,
+    `  { for __k in $(compgen -e); do printf '%s=%s\\0' "$__k" "\${!__k}"; done; } > ${shellEscapeSingle(jailedEnvFile)} 2>/dev/null || true`,
     `  return $__ec`,
     `}`,
     `trap __eren_save_state EXIT`,
@@ -2311,6 +2307,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         stdout: "",
         stderr: safeErr,
       });
+      const wasAbortedErr = Boolean(aborted || signal?.aborted);
       const result: RunCommandResult = {
         ok: false,
         exitCode: 1,
@@ -2318,6 +2315,7 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         signal: null,
         durationMs,
         timedOut: false,
+        ...(wasAbortedErr ? { aborted: true, interrupted: true } : {}),
         truncated: false,
         liveStreamTruncated: liveLimiter?.wasTruncated() ?? false,
         stdout: "",
@@ -2328,6 +2326,10 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         appliedHeadlessFlags: headless.appliedFlags,
         cwd: jailedCwd,
         sandboxed: true,
+        processId: `cmd-${stateNonce}`,
+        processStatus: wasAbortedErr ? "cancelled" : "failed",
+        cancellationStatus: wasAbortedErr ? "cancelled" : "none",
+        verificationStatus: wasAbortedErr ? "PARTIAL" : recovery.category === "command_not_found" ? "UNAVAILABLE" : "REAL",
         recovery,
       };
       void auditTerminal(userId, projectId, "run_command", "failed", {
@@ -2407,7 +2409,8 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
         const totalBytesRaw = stdoutBytes + stderrBytes;
         const totalLinesRaw = fullCombined ? fullCombined.split(/\r?\n/).length : 0;
 
-        const ok = !timedOut && !aborted && exitCode === 0;
+        const wasAborted = Boolean(aborted || signal?.aborted);
+        const ok = !timedOut && !wasAborted && exitCode === 0;
         const recovery = ok
           ? undefined
           : analyzeTerminalFailure({
@@ -2415,17 +2418,20 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
               exitCode,
               signal: closeSignal,
               timedOut,
-              aborted,
+              aborted: wasAborted,
               stdout: stdoutCapped.output,
               stderr: stderrCapped.output,
             });
         const result: RunCommandResult = {
           ok,
           exitCode,
-          exitCodeMeaning: recovery?.exitCodeMeaning ?? describeExitCode(exitCode, closeSignal, timedOut),
+          exitCodeMeaning: wasAborted
+            ? "Process cancelled / aborted by caller"
+            : recovery?.exitCodeMeaning ?? describeExitCode(exitCode, closeSignal, timedOut),
           signal: closeSignal,
           durationMs,
           timedOut,
+          ...(wasAborted ? { aborted: true, interrupted: true } : {}),
           truncated: isTruncated,
           liveStreamTruncated: liveLimiter?.wasTruncated() ?? false,
           stdout: stdoutCapped.output,
@@ -2437,8 +2443,25 @@ export async function runCommand(input: RunCommandInput): Promise<RunCommandResu
           command: trimmed,
           executedCommand,
           appliedHeadlessFlags: headless.appliedFlags,
+          ...(safety.advisories.length > 0 ? { advisories: safety.advisories } : {}),
           cwd: nextJailedCwd,
           sandboxed: true,
+          processId: outputMeta?.outputId ?? `cmd-${stateNonce}`,
+          processStatus: timedOut
+            ? "timed_out"
+            : wasAborted
+              ? "cancelled"
+              : ok
+                ? "completed"
+                : "failed",
+          cancellationStatus: timedOut ? "timed_out" : wasAborted ? "cancelled" : "none",
+          verificationStatus: ok
+            ? "REAL"
+            : recovery?.category === "command_not_found" || recovery?.category === "docker_error"
+              ? "UNAVAILABLE"
+              : timedOut || wasAborted
+                ? "PARTIAL"
+                : "REAL",
           ...(recovery ? { recovery } : {}),
         };
         void auditTerminal(userId, projectId, "run_command", "completed", {
@@ -2477,6 +2500,7 @@ export interface StartProcessInput {
   maxRestarts?: number;
   restartCount?: number;
   retryAttempt?: number;
+  signal?: AbortSignal;
   onOutput?: (chunk: TerminalOutputChunk) => void;
   liveStreamOptions?: LiveStreamLimiterOptions;
 }
@@ -2499,6 +2523,8 @@ export interface StartProcessResult {
   activeProcessCount: number;
   maxProcessesPerProject: number;
   sandboxed: true;
+  processId?: string;
+  processStatus: TerminalProcessState;
 }
 
 function prepareSingleDevServerSegment(
@@ -2679,7 +2705,7 @@ export function prepareDevServerProcessCommand(
   if (!/[;&|<>`\n]/.test(trimmed)) {
     return prepareSingleDevServerSegment(trimmed, absoluteCwd);
   }
-  const segments = splitShellSegments(trimmed);
+  const segments = splitShellSegmentsRaw(trimmed);
   if (segments.some((s) => s.separator === "|" || s.isCommentOrHeredocBody)) {
     return trimmed;
   }
@@ -2863,17 +2889,18 @@ export async function checkProcessHealth(
   const open = await probeTcpPort("127.0.0.1", entry.port, 300);
   if (open) {
     entry.state = "listening";
-    entry.healthStatus = "healthy";
-    entry.lastHealthyAt = Date.now();
     const httpProbe = await probeHttpEndpoint("127.0.0.1", entry.port, entry.probePath || "/", 1_200);
     entry.lastHttpCheckAt = Date.now();
     entry.httpStatusCode = httpProbe.statusCode;
     entry.lastHealthLatencyMs = httpProbe.latencyMs;
-    entry.httpHealthStatus = httpProbe.ok
-      ? "healthy"
-      : httpProbe.statusCode !== null
-        ? "degraded"
-        : "unreachable";
+    if (httpProbe.ok) {
+      entry.healthStatus = "healthy";
+      entry.httpHealthStatus = "healthy";
+      entry.lastHealthyAt = entry.lastHttpCheckAt;
+    } else {
+      entry.healthStatus = "unhealthy";
+      entry.httpHealthStatus = httpProbe.statusCode !== null ? "degraded" : "unreachable";
+    }
   } else if (entry.state === "listening") {
     entry.healthStatus = "unhealthy";
     entry.httpHealthStatus = "unreachable";
@@ -3012,9 +3039,53 @@ export async function startProcessWithPort(
     pendingRestartTimers.delete(key);
   }
 
+  if (input.signal?.aborted) {
+    throw new DOMException("Process startup aborted before spawn.", "AbortError");
+  }
+
   const root = await ensureWorkspace(workspace.ownerId, workspace.projectId);
   const absoluteCwd = await resolveWorkspaceCwd(root, cwd);
   const workspaceSubdir = path.relative(root, absoluteCwd);
+
+  // Prevent spurious Vite or `npm run dev` startup on pure static workspaces without a valid dev script or Vite setup
+  if (isPreviewServer) {
+    const isImplicitViteCmd = /^(?:(?:npx|pnpx|bunx)\s+)?vite(?:\s|$)/i.test(trimmed);
+    const isImplicitDevScript =
+      /^(?:npm\s+run\s+dev|pnpm\s+(?:run\s+)?dev|yarn\s+(?:run\s+)?dev|bun\s+(?:run\s+)?dev)(?:\s|$)/i.test(
+        trimmed,
+      );
+    if (isImplicitViteCmd || isImplicitDevScript) {
+      const pkgPath = path.join(absoluteCwd, "package.json");
+      let validDevConfig = false;
+      if (fs.existsSync(pkgPath)) {
+        try {
+          const parsedPkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+            scripts?: Record<string, string>;
+            dependencies?: Record<string, string>;
+            devDependencies?: Record<string, string>;
+          };
+          if (isImplicitDevScript) {
+            validDevConfig = Boolean(parsedPkg?.scripts?.dev?.trim());
+          } else {
+            const deps = { ...(parsedPkg?.dependencies ?? {}), ...(parsedPkg?.devDependencies ?? {}) };
+            const hasViteCfg =
+              fs.existsSync(path.join(absoluteCwd, "vite.config.ts")) ||
+              fs.existsSync(path.join(absoluteCwd, "vite.config.js")) ||
+              fs.existsSync(path.join(absoluteCwd, "vite.config.mjs"));
+            validDevConfig = Boolean("vite" in deps || hasViteCfg || (parsedPkg?.scripts?.dev && /\bvite\b/i.test(parsedPkg.scripts.dev)));
+          }
+        } catch {
+          validDevConfig = false;
+        }
+      }
+      if (!validDevConfig) {
+        throw new Error(
+          `Cannot start preview dev server '${trimmed}' in '${workspaceSubdir || "."}': no valid package.json dev script or Vite configuration exists. Static HTML/JS/CSS workspaces are served directly without a dev server.`,
+        );
+      }
+    }
+  }
+
   await ensureProjectDatabase(workspace.ownerId, workspace.projectId);
 
   const executedCommand = prepareDevServerProcessCommand(trimmed, absoluteCwd);
@@ -3107,6 +3178,7 @@ export async function startProcessWithPort(
     logs: [],
     startedAt: now,
     lastActivityAt: now,
+    heartbeatAt: now,
     ...(typeof input.restartCount === "number" && input.restartCount > 0 ? { lastRestartAt: now } : {}),
     restartCount: input.restartCount ?? 0,
     maxRestarts,
@@ -3286,100 +3358,139 @@ export async function startProcessWithPort(
         ? defaultReadinessMs
         : 120;
   const probeDeadline = Date.now() + readinessTimeoutMs;
-  let detectedMismatchGraceStart = 0;
   let tcpReadyAt = 0;
+  let detectedMismatchGraceStart = 0;
+  let lastHttpProbe: HttpHealthProbeResult | null = null;
+  let sawTcpOpen = false;
+  let abortedDuringStartup = false;
+  const onAbortStartup = () => {
+    abortedDuringStartup = true;
+  };
+  input.signal?.addEventListener("abort", onAbortStartup, { once: true });
 
-  while (Date.now() < probeDeadline) {
-    if (processEntry.stopRequested || processEntry.child.exitCode !== null || processEntry.child.signalCode !== null) {
-      // Exited before probe completed
-      const exitLogs = processEntry.logs.slice(-8).join(" | ");
-      if (processEntry.stopRequested) break;
-      const diagnosed = diagnoseProcessFailureLogs(processEntry.logs);
-      const isPortConflict = diagnosed?.startsWith("PORT_CONFLICT:");
-      const retryCount = input.retryAttempt ?? 0;
-      if (isPortConflict && retryCount < 2) {
-        logProcess(processEntry, `Port ${port} conflict during startup — automatically allocating a fresh dynamic port (retry ${retryCount + 1}/2).`);
-        if (runningProcesses.get(key) === processEntry) {
-          runningProcesses.delete(key);
-        }
-        return startProcessWithPort({
-          ...input,
-          retryAttempt: retryCount + 1,
-        });
-      }
-      const errDetail = diagnosed || processEntry.failureReason || `exited early with code ${processEntry.exitCode ?? processEntry.child.exitCode ?? 1}`;
-      processEntry.failureReason = errDetail;
-      recordProcessHistory(processEntry);
-      throw new Error(
-        `Process '${trimmedName}' failed to start on allocated port ${port}: ${errDetail}.${exitLogs ? ` Logs: ${exitLogs}` : ""}`,
-      );
-    }
-
-    const tcpUp = await probeTcpPort("127.0.0.1", port, 150);
-    if (tcpUp) {
-      if (!tcpReadyAt) tcpReadyAt = Date.now();
-      const httpProbe = await probeHttpEndpoint("127.0.0.1", port, processEntry.probePath || "/", 1_500);
-      processEntry.lastHttpCheckAt = Date.now();
-      processEntry.httpStatusCode = httpProbe.statusCode;
-      processEntry.lastHealthLatencyMs = httpProbe.latencyMs;
-
-      // Accept HTTP < 500 immediately, or settle on TCP readiness after a brief 1.5s grace period
-      if (httpProbe.ok || Date.now() - tcpReadyAt >= 1_500) {
-        processEntry.state = "listening";
-        processEntry.healthStatus = "healthy";
-        processEntry.httpHealthStatus = httpProbe.ok
-          ? "healthy"
-          : httpProbe.statusCode !== null
-            ? "degraded"
-            : "unreachable";
-        processEntry.lastHealthyAt = Date.now();
-        recordProcessHistory(processEntry);
-        emitProcessUpdate({
-          type: "started",
-          ownerId: workspace.ownerId,
-          projectId: workspace.projectId,
-          name: trimmedName,
-          port,
-          state: "listening",
-          healthStatus: "healthy",
-          restartCount: processEntry.restartCount,
-          ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
-        });
-        break;
-      }
-    }
-
-    const mismatchPort = detectListeningPortMismatch(processEntry.logs, port);
-    if (mismatchPort !== null) {
-      if (!detectedMismatchGraceStart) {
-        detectedMismatchGraceStart = Date.now();
-      } else if (Date.now() - detectedMismatchGraceStart >= 250) {
-        processEntry.failureReason = "PORT_MISMATCH";
-        processEntry.state = "failed";
-        processEntry.healthStatus = "dead";
-        processEntry.httpHealthStatus = "unreachable";
+  try {
+    while (Date.now() < probeDeadline) {
+      if (abortedDuringStartup || input.signal?.aborted) {
         processEntry.stopRequested = true;
+        processEntry.state = "stopped";
+        processEntry.healthStatus = "dead";
         killProcessTree(processEntry.child);
         runningProcesses.delete(key);
+        void jail.cleanup();
         recordProcessHistory(processEntry);
-        emitProcessUpdate({
-          type: "stopped",
-          ownerId: workspace.ownerId,
-          projectId: workspace.projectId,
-          name: trimmedName,
-          code: 1,
-          state: "failed",
-          healthStatus: "dead",
-          failureReason: `PORT_MISMATCH (expected ${port}, bound ${mismatchPort})`,
-          restartCount: processEntry.restartCount,
-        });
+        throw new DOMException(`Process '${trimmedName}' startup aborted.`, "AbortError");
+      }
+      if (processEntry.stopRequested || processEntry.child.exitCode !== null || processEntry.child.signalCode !== null) {
+        // Exited before probe completed
+        const exitLogs = processEntry.logs.slice(-8).join(" | ");
+        if (processEntry.stopRequested) break;
+        const diagnosed = diagnoseProcessFailureLogs(processEntry.logs);
+        const isPortConflict = diagnosed?.startsWith("PORT_CONFLICT:");
+        const retryCount = input.retryAttempt ?? 0;
+        if (isPortConflict && retryCount < 2) {
+          logProcess(processEntry, `Port ${port} conflict during startup — automatically allocating a fresh dynamic port (retry ${retryCount + 1}/2).`);
+          if (runningProcesses.get(key) === processEntry) {
+            runningProcesses.delete(key);
+          }
+          return startProcessWithPort({
+            ...input,
+            retryAttempt: retryCount + 1,
+          });
+        }
+        const errDetail = diagnosed || processEntry.failureReason || `exited early with code ${processEntry.exitCode ?? processEntry.child.exitCode ?? 1}`;
+        processEntry.failureReason = errDetail;
+        recordProcessHistory(processEntry);
         throw new Error(
-          `Port mismatch for '${trimmedName}': runtime allocated dynamic PORT=${port} (host 127.0.0.1), but process bound port ${mismatchPort}. Configure the server to listen on Number(process.env.PORT) and 127.0.0.1.`,
+          `Process '${trimmedName}' failed to start on allocated port ${port}: ${errDetail}.${exitLogs ? ` Logs: ${exitLogs}` : ""}`,
         );
       }
-    }
 
-    await new Promise((r) => setTimeout(r, 60));
+      const tcpUp = await probeTcpPort("127.0.0.1", port, 150);
+      if (tcpUp) {
+        sawTcpOpen = true;
+        if (!tcpReadyAt) tcpReadyAt = Date.now();
+        const httpProbe = await probeHttpEndpoint("127.0.0.1", port, processEntry.probePath || "/", 1_500);
+        lastHttpProbe = httpProbe;
+        processEntry.lastHttpCheckAt = Date.now();
+        processEntry.httpStatusCode = httpProbe.statusCode;
+        processEntry.lastHealthLatencyMs = httpProbe.latencyMs;
+
+        // Require confirmed HTTP < 500 before marking a server healthy.
+        // If HTTP keeps failing past a short settle window and waitForListening isn't strict, break as listening+unhealthy without lying "healthy".
+        if (httpProbe.ok) {
+          processEntry.state = "listening";
+          processEntry.healthStatus = "healthy";
+          processEntry.httpHealthStatus = "healthy";
+          processEntry.lastHealthyAt = Date.now();
+          recordProcessHistory(processEntry);
+          emitProcessUpdate({
+            type: "started",
+            ownerId: workspace.ownerId,
+            projectId: workspace.projectId,
+            name: trimmedName,
+            port,
+            state: "listening",
+            healthStatus: "healthy",
+            restartCount: processEntry.restartCount,
+            ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
+          });
+          break;
+        }
+        if (input.waitForListening !== true && Date.now() - tcpReadyAt >= 1_500) {
+          processEntry.state = "listening";
+          processEntry.healthStatus = "unhealthy";
+          processEntry.httpHealthStatus =
+            httpProbe.statusCode !== null ? "degraded" : "unreachable";
+          recordProcessHistory(processEntry);
+          emitProcessUpdate({
+            type: "started",
+            ownerId: workspace.ownerId,
+            projectId: workspace.projectId,
+            name: trimmedName,
+            port,
+            state: "listening",
+            healthStatus: "unhealthy",
+            restartCount: processEntry.restartCount,
+            ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
+          });
+          break;
+        }
+      }
+
+      const mismatchPort = detectListeningPortMismatch(processEntry.logs, port);
+      if (mismatchPort !== null) {
+        if (!detectedMismatchGraceStart) {
+          detectedMismatchGraceStart = Date.now();
+        } else if (Date.now() - detectedMismatchGraceStart >= 250) {
+          processEntry.failureReason = "PORT_MISMATCH";
+          processEntry.state = "failed";
+          processEntry.healthStatus = "dead";
+          processEntry.httpHealthStatus = "unreachable";
+          processEntry.stopRequested = true;
+          killProcessTree(processEntry.child);
+          runningProcesses.delete(key);
+          recordProcessHistory(processEntry);
+          emitProcessUpdate({
+            type: "stopped",
+            ownerId: workspace.ownerId,
+            projectId: workspace.projectId,
+            name: trimmedName,
+            code: 1,
+            state: "failed",
+            healthStatus: "dead",
+            failureReason: `PORT_MISMATCH (expected ${port}, bound ${mismatchPort})`,
+            restartCount: processEntry.restartCount,
+          });
+          throw new Error(
+            `Port mismatch for '${trimmedName}': runtime allocated dynamic PORT=${port} (host 127.0.0.1), but process bound port ${mismatchPort}. Configure the server to listen on Number(process.env.PORT) and 127.0.0.1.`,
+          );
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 60));
+    }
+  } finally {
+    input.signal?.removeEventListener("abort", onAbortStartup);
   }
 
   if (shouldWaitForTcp && processEntry.state !== "listening" && isEntryAlive(processEntry)) {
@@ -3397,21 +3508,23 @@ export async function startProcessWithPort(
       );
     }
     if (input.waitForListening === true) {
-      processEntry.failureReason = `Did not listen on 127.0.0.1:${port} within ${readinessTimeoutMs}ms`;
+      processEntry.failureReason = sawTcpOpen
+        ? `HTTP readiness check failed on 127.0.0.1:${port} (status: ${lastHttpProbe?.statusCode ?? "unreachable"})`
+        : `Did not listen on 127.0.0.1:${port} within ${readinessTimeoutMs}ms`;
       processEntry.healthStatus = "unhealthy";
-      processEntry.httpHealthStatus = "unreachable";
+      processEntry.httpHealthStatus = lastHttpProbe?.statusCode !== null ? "degraded" : "unreachable";
       processEntry.stopRequested = true;
       killProcessTree(processEntry.child);
       runningProcesses.delete(key);
       recordProcessHistory(processEntry);
       throw new Error(
-        `Process '${trimmedName}' did not start listening on 127.0.0.1:${port} within ${readinessTimeoutMs}ms. Logs: ${processEntry.logs.slice(-6).join(" | ")}`,
+        `Process '${trimmedName}' failed HTTP readiness on 127.0.0.1:${port} within ${readinessTimeoutMs}ms (${processEntry.failureReason}). Logs: ${processEntry.logs.slice(-6).join(" | ")}`,
       );
     }
   }
 
   // If a slow-starting server is still compiling/booting when initial wait completes,
-  // continue lightweight background readiness polling so state transitions to listening once bound.
+  // continue lightweight background readiness polling so state transitions to listening once HTTP-ready.
   if (shouldWaitForTcp && processEntry.state === "starting" && isEntryAlive(processEntry)) {
     let checksRemaining = 40;
     const bgTimer = setInterval(() => {
@@ -3426,7 +3539,7 @@ export async function startProcessWithPort(
         if (!isEntryAlive(processEntry) || processEntry.state !== "starting") return;
         clearInterval(bgTimer);
         processEntry.state = "listening";
-        processEntry.healthStatus = "healthy";
+        processEntry.healthStatus = httpProbe.ok ? "healthy" : "unhealthy";
         processEntry.httpHealthStatus = httpProbe.ok
           ? "healthy"
           : httpProbe.statusCode !== null
@@ -3435,7 +3548,9 @@ export async function startProcessWithPort(
         processEntry.httpStatusCode = httpProbe.statusCode;
         processEntry.lastHealthLatencyMs = httpProbe.latencyMs;
         processEntry.lastHttpCheckAt = Date.now();
-        processEntry.lastHealthyAt = Date.now();
+        if (httpProbe.ok) {
+          processEntry.lastHealthyAt = processEntry.lastHttpCheckAt;
+        }
         recordProcessHistory(processEntry);
         emitProcessUpdate({
           type: "started",
@@ -3444,13 +3559,31 @@ export async function startProcessWithPort(
           name: trimmedName,
           port,
           state: "listening",
-          healthStatus: "healthy",
+          healthStatus: processEntry.healthStatus,
           restartCount: processEntry.restartCount,
           ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
         });
       });
     }, 300);
     bgTimer.unref();
+  }
+
+  if (!shouldWaitForTcp && !isPreviewServer && processEntry.state === "starting" && isEntryAlive(processEntry)) {
+    processEntry.state = "running";
+    processEntry.healthStatus = "healthy";
+    processEntry.lastHealthyAt = Date.now();
+    recordProcessHistory(processEntry);
+    emitProcessUpdate({
+      type: "started",
+      ownerId: workspace.ownerId,
+      projectId: workspace.projectId,
+      name: trimmedName,
+      port,
+      state: "running",
+      healthStatus: "healthy",
+      restartCount: processEntry.restartCount,
+      ...(processEntry.lastRestartAt ? { lastRestartAt: processEntry.lastRestartAt } : {}),
+    });
   }
 
   return {
@@ -3462,6 +3595,8 @@ export async function startProcessWithPort(
     ...(processEntry.role ? { role: processEntry.role } : {}),
     ...(processEntry.framework ? { framework: processEntry.framework } : {}),
     state: processEntry.state,
+    processId: processEntry.key,
+    processStatus: processEntry.state,
     healthStatus: processEntry.healthStatus,
     ...(processEntry.httpHealthStatus ? { httpHealthStatus: processEntry.httpHealthStatus } : {}),
     ...(processEntry.httpStatusCode !== undefined ? { httpStatusCode: processEntry.httpStatusCode } : {}),
@@ -3533,9 +3668,14 @@ export interface StopProcessInput {
   ownerId?: string;
   projectId: string;
   name: string;
+  graceMs?: number;
 }
 
-export function stopProcess(input: StopProcessInput): { stopped: boolean; name: string } {
+export function stopProcess(input: StopProcessInput): {
+  stopped: boolean;
+  name: string;
+  gracefulGraceMs?: number;
+} {
   const effectiveOwnerId = input.ownerId ?? input.userId;
   const exactKey = processSlotKey(effectiveOwnerId, input.projectId, input.name);
   const timer = pendingRestartTimers.get(exactKey);
@@ -3549,10 +3689,16 @@ export function stopProcess(input: StopProcessInput): { stopped: boolean; name: 
   if (!entry) {
     return { stopped: false, name: input.name };
   }
+  const graceMs =
+    typeof input.graceMs === "number" && Number.isFinite(input.graceMs)
+      ? Math.max(100, Math.min(5_000, Math.floor(input.graceMs)))
+      : 500;
   entry.stopRequested = true;
+  entry.stoppedByUser = true;
   entry.state = "stopped";
   entry.healthStatus = "dead";
-  killProcessTree(entry.child);
+  entry.heartbeatAt = Date.now();
+  killProcessTree(entry.child, graceMs);
   runningProcesses.delete(entry.key);
   logProcess(entry, `stopped by user '${input.userId}'`);
   recordProcessHistory(entry);
@@ -3569,8 +3715,9 @@ export function stopProcess(input: StopProcessInput): { stopped: boolean; name: 
   void auditTerminal(input.userId, entry.projectId, "stop_process", "completed", {
     name: entry.name,
     port: entry.port,
+    graceMs,
   });
-  return { stopped: true, name: entry.name };
+  return { stopped: true, name: entry.name, gracefulGraceMs: graceMs };
 }
 
 export function stopProcessesForProject(projectId: string, ownerId?: string): void {
@@ -3731,9 +3878,21 @@ export function reapIdleProcesses(options?: {
 }
 
 const idleReaperInterval = setInterval(() => {
-  reapIdleProcesses();
+  const now = Date.now();
+  for (const [key, entry] of Array.from(runningProcesses.entries())) {
+    if (!isEntryAlive(entry)) {
+      recordProcessHistory(entry);
+      runningProcesses.delete(key);
+      continue;
+    }
+    entry.heartbeatAt = now;
+    syncProcessToPersistedRegistry(entry, false);
+  }
+  reapIdleProcesses({ nowMs: now });
 }, 30_000);
 idleReaperInterval.unref();
+
+reconcilePersistedProcessRegistry();
 
 export function listRunningProcesses(): Array<{
   name: string;
