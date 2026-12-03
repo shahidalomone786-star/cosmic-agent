@@ -3,13 +3,16 @@ import {
   ApiError,
   deleteAllApiKeys,
   deleteApiKey,
+  getApiKeyProviders,
   getApiKeySettings,
   getApiKeysVault,
   listApiKeyActivity,
   ResponseParseError,
+  revokeApiKey,
   testApiKey,
   updateApiKey,
   updateApiKeySettings,
+  validateApiKeyCandidate,
   type AddApiKeysInput,
   type BulkAddLineOutcome as GeneratedBulkAddLineOutcome,
   type KeyVaultFallbackPolicy as GeneratedKeyFallbackPolicy,
@@ -18,14 +21,24 @@ import {
   type KeyVaultSelectionStrategy as GeneratedKeySelectionStrategy,
   type KeyVaultStatusInfo as GeneratedKeyVaultStatusInfo,
   type PatchApiKeyInput,
+  type ProviderAvailableModelMetadata as GeneratedProviderAvailableModelMetadata,
+  type ProviderCompatibilityMode as GeneratedProviderCompatibilityMode,
+  type ProviderHealthSummariesResponse,
+  type ProviderHealthSummaryItem as GeneratedProviderHealthSummaryItem,
   type PublicVaultKey as GeneratedPublicVaultKey,
   type UpdateApiKeySettingsInput,
+  type ValidateApiKeyCandidateInput,
+  type ValidateApiKeyCandidateResult as GeneratedValidateApiKeyCandidateResult,
   type VaultKeyEventItem as GeneratedVaultKeyEventItem,
   type VaultKeySettings as GeneratedVaultKeySettings,
 } from '@workspace/api-client-react';
 import { withSessionInit } from './session-token';
 
 export type KeyVaultProvider = GeneratedKeyVaultProvider;
+export type ProviderCompatibilityMode = GeneratedProviderCompatibilityMode;
+export type ProviderAvailableModelMetadata = GeneratedProviderAvailableModelMetadata;
+export type ProviderHealthSummaryItem = GeneratedProviderHealthSummaryItem;
+export type ValidateApiKeyCandidateResult = GeneratedValidateApiKeyCandidateResult;
 export type StoredKeyStatus = GeneratedPublicVaultKey['status'];
 export type KeySelectionStrategy = GeneratedKeySelectionStrategy;
 export type KeyFallbackPolicy = GeneratedKeyFallbackPolicy;
@@ -36,11 +49,103 @@ export type VaultKeySettings = GeneratedVaultKeySettings;
 export type VaultKeyEventItem = GeneratedVaultKeyEventItem;
 export type BulkAddLineOutcome = GeneratedBulkAddLineOutcome;
 
+export const KEY_VAULT_PROVIDERS: readonly KeyVaultProvider[] = [
+  'gemini',
+  'groq',
+  'nvidia',
+  'openai',
+  'anthropic',
+];
+
+export const PROVIDER_META: Record<
+  KeyVaultProvider,
+  {
+    id: KeyVaultProvider;
+    displayName: string;
+    shortName: string;
+    placeholder: string;
+    defaultBaseUrl: string;
+    supportsCustomEndpoint: boolean;
+    supportedModes: ProviderCompatibilityMode[];
+    defaultMode: ProviderCompatibilityMode;
+  }
+> = {
+  gemini: {
+    id: 'gemini',
+    displayName: 'Google Gemini',
+    shortName: 'Gemini',
+    placeholder: 'AIza...',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com',
+    supportsCustomEndpoint: false,
+    supportedModes: ['native'],
+    defaultMode: 'native',
+  },
+  groq: {
+    id: 'groq',
+    displayName: 'Groq',
+    shortName: 'Groq',
+    placeholder: 'gsk_...',
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+    supportsCustomEndpoint: true,
+    supportedModes: ['native', 'openai_compatible'],
+    defaultMode: 'native',
+  },
+  nvidia: {
+    id: 'nvidia',
+    displayName: 'NVIDIA NIM',
+    shortName: 'NVIDIA',
+    placeholder: 'nvapi-...',
+    defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    supportsCustomEndpoint: true,
+    supportedModes: ['native', 'openai_compatible'],
+    defaultMode: 'native',
+  },
+  openai: {
+    id: 'openai',
+    displayName: 'OpenAI',
+    shortName: 'OpenAI',
+    placeholder: 'sk-...',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    supportsCustomEndpoint: true,
+    supportedModes: ['native', 'openai_compatible'],
+    defaultMode: 'native',
+  },
+  anthropic: {
+    id: 'anthropic',
+    displayName: 'Anthropic Claude',
+    shortName: 'Anthropic',
+    placeholder: 'sk-ant-...',
+    defaultBaseUrl: 'https://api.anthropic.com',
+    supportsCustomEndpoint: true,
+    supportedModes: ['native', 'anthropic_compatible'],
+    defaultMode: 'native',
+  },
+};
+
+export function normalizeProviderId(raw: unknown): KeyVaultProvider {
+  switch (raw) {
+    case 'gemini':
+    case 'groq':
+    case 'nvidia':
+    case 'openai':
+    case 'anthropic':
+      return raw;
+    default:
+      return 'gemini';
+  }
+}
+
+export function getProviderDisplayName(provider: unknown, short = false): string {
+  const norm = normalizeProviderId(provider);
+  return short ? PROVIDER_META[norm].shortName : PROVIDER_META[norm].displayName;
+}
+
 export type KeyDisplayStatus =
   | 'healthy'
   | 'cooling_down'
   | 'invalid'
   | 'disabled'
+  | 'revoked'
   | 'unchecked';
 
 export type KeyStatusFilter = 'all' | KeyDisplayStatus;
@@ -155,9 +260,9 @@ export const TRUST_PANEL_ITEMS: ReadonlyArray<{
   },
   {
     id: 'direct-https',
-    title: 'Sent only to official provider HTTPS hosts',
+    title: 'Sent only to official or validated HTTPS endpoints',
     detail:
-      'Live checks and model requests go directly over HTTPS (redirects rejected) to generativelanguage.googleapis.com (via x-goog-api-key header, never in URLs) or api.groq.com (via Authorization: Bearer).',
+      'Live checks and model requests go directly over HTTPS (redirects and private-network URLs rejected) to Gemini, Groq, NVIDIA NIM, OpenAI, Anthropic, or your configured compatible HTTPS endpoint.',
   },
   {
     id: 'isolated',
@@ -292,16 +397,17 @@ export function normalizePublicVaultKey(
   if (!isRecord(raw)) return null;
   const id = asNonEmptyString(raw.id);
   if (!id) return null;
-  const provider: KeyVaultProvider = raw.provider === 'groq' ? 'groq' : 'gemini';
+  const provider: KeyVaultProvider = normalizeProviderId(raw.provider);
   const last4Raw = typeof raw.last4 === 'string' ? raw.last4.trim() : '';
   const last4 = last4Raw.slice(-4) || '????';
   const label =
     asNonEmptyString(raw.label) ??
-    `${provider === 'gemini' ? 'Gemini' : 'Groq'} ••••${last4}`;
+    `${getProviderDisplayName(provider, true)} ••••${last4}`;
   const status: StoredKeyStatus =
     raw.status === 'healthy' ||
     raw.status === 'invalid' ||
     raw.status === 'disabled' ||
+    raw.status === 'revoked' ||
     raw.status === 'unchecked'
       ? raw.status
       : 'unchecked';
@@ -309,6 +415,36 @@ export function normalizePublicVaultKey(
     typeof raw.statusReason === 'string' && raw.statusReason.trim()
       ? raw.statusReason
       : null;
+
+  const baseUrl = asNonEmptyString(raw.baseUrl);
+  const compatibilityMode: ProviderCompatibilityMode =
+    raw.compatibilityMode === 'openai_compatible' ||
+    raw.compatibilityMode === 'anthropic_compatible' ||
+    raw.compatibilityMode === 'native'
+      ? raw.compatibilityMode
+      : 'native';
+
+  const availableModels: ProviderAvailableModelMetadata[] = Array.isArray(raw.availableModels)
+    ? raw.availableModels
+        .filter((m): m is Record<string, unknown> => isRecord(m) && typeof m.id === 'string')
+        .map((m) => ({
+          id: String(m.id),
+          label:
+            typeof m.label === 'string' && m.label.trim()
+              ? m.label
+              : typeof m.displayName === 'string' && m.displayName.trim()
+                ? m.displayName
+                : String(m.id),
+          supportsVision: Boolean(m.supportsVision),
+          supportsTools: typeof m.supportsTools === 'boolean' ? m.supportsTools : true,
+          supportsStreaming: typeof m.supportsStreaming === 'boolean' ? m.supportsStreaming : true,
+          supportsStructuredOutput:
+            typeof m.supportsStructuredOutput === 'boolean' ? m.supportsStructuredOutput : false,
+          ...(typeof m.contextWindow === 'number' && Number.isFinite(m.contextWindow)
+            ? { contextWindow: m.contextWindow }
+            : {}),
+        }))
+    : [];
 
   const cooldowns: Record<string, { until: number; count: number }> = {};
   if (isRecord(raw.cooldowns)) {
@@ -332,11 +468,15 @@ export function normalizePublicVaultKey(
     last4,
     status,
     statusReason,
+    ...(baseUrl !== null ? { baseUrl } : {}),
+    compatibilityMode,
+    availableModels,
     cooldowns,
     position: Math.max(0, Math.floor(asFiniteNumber(raw.position, index))),
     createdAt: asNonEmptyString(raw.createdAt) ?? new Date(0).toISOString(),
     lastValidatedAt: asNonEmptyString(raw.lastValidatedAt),
     lastUsedAt: asNonEmptyString(raw.lastUsedAt),
+    revokedAt: asNonEmptyString(raw.revokedAt),
     dailyUsage: {
       date: asNonEmptyString(usageRaw.date) ?? todayFallback,
       requests: Math.max(0, Math.floor(asFiniteNumber(usageRaw.requests, 0))),
@@ -362,7 +502,7 @@ export function normalizeVaultKeyEvent(
 ): VaultKeyEventItem | null {
   if (!isRecord(raw)) return null;
   const id = asNonEmptyString(raw.id) ?? `event-${index}`;
-  const provider: KeyVaultProvider = raw.provider === 'groq' ? 'groq' : 'gemini';
+  const provider: KeyVaultProvider = normalizeProviderId(raw.provider);
   const eventType = asNonEmptyString(raw.eventType) ?? 'key.event';
   const fingerprint = typeof raw.fingerprint === 'string' ? raw.fingerprint : '';
   const details =
@@ -414,7 +554,7 @@ export function normalizeBulkAddResponse(raw: unknown): BulkAddResponse {
       entry.status === 'network-error'
         ? entry.status
         : 'invalid';
-    const provider: KeyVaultProvider = entry.provider === 'groq' ? 'groq' : 'gemini';
+    const provider: KeyVaultProvider = normalizeProviderId(entry.provider);
     const key = entry.key ? normalizePublicVaultKey(entry.key, i) ?? undefined : undefined;
     results.push({
       line: Math.max(1, Math.floor(asFiniteNumber(entry.line, i + 1))),
@@ -997,6 +1137,7 @@ export async function runTestApiKey(
   vault: KeyVaultStatusInfo | null;
   status: 'healthy' | 'invalid' | 'valid-but-rate-limited' | 'network-error';
   reason?: string;
+  availableModels?: ProviderAvailableModelMetadata[];
   key: PublicVaultKey | null;
 }> {
   const timeoutMs = opts?.timeoutMs ?? 20_000;
@@ -1017,14 +1158,85 @@ export async function runTestApiKey(
       obj.status === 'network-error'
         ? obj.status
         : 'network-error';
+    const availableModels = Array.isArray(obj.availableModels)
+      ? (obj.availableModels as ProviderAvailableModelMetadata[])
+      : undefined;
     return {
       vault: normalizeVaultStatus(obj.vault),
       status,
       reason: asNonEmptyString(obj.reason) ?? undefined,
+      availableModels,
       key: normalizePublicVaultKey(obj.key),
     };
   } catch (error) {
     throwMutationHttpError(error, timeoutMs);
+  } finally {
+    cleanup();
+  }
+}
+
+export async function runValidateCandidateKey(
+  input: ValidateApiKeyCandidateInput,
+  opts?: { timeoutMs?: number },
+): Promise<ValidateApiKeyCandidateResult> {
+  const timeoutMs = opts?.timeoutMs ?? 20_000;
+  const { options, cleanup } = buildGeneratedClientOptions(undefined, timeoutMs);
+  try {
+    return await validateApiKeyCandidate(input, options);
+  } catch (error) {
+    throwMutationHttpError(error, timeoutMs);
+  } finally {
+    cleanup();
+  }
+}
+
+export async function runRevokeApiKey(
+  id: string,
+  opts?: { timeoutMs?: number },
+): Promise<{ vault: KeyVaultStatusInfo | null; revoked: boolean; key: PublicVaultKey | null }> {
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const { options, cleanup } = buildGeneratedClientOptions(undefined, timeoutMs);
+  try {
+    const raw = await revokeApiKey(id, options);
+    const obj: Record<string, unknown> = isRecord(raw) ? raw : {};
+    return {
+      vault: normalizeVaultStatus(obj.vault),
+      revoked: obj.revoked !== false,
+      key: normalizePublicVaultKey(obj.key),
+    };
+  } catch (error) {
+    throwMutationHttpError(error, timeoutMs);
+  } finally {
+    cleanup();
+  }
+}
+
+export async function fetchApiKeyProvidersSection(opts?: {
+  timeoutMs?: number;
+}): Promise<{
+  ok: boolean;
+  providers: ProviderHealthSummaryItem[];
+  vault: KeyVaultStatusInfo | null;
+  error: string | null;
+}> {
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const { options, cleanup } = buildGeneratedClientOptions(undefined, timeoutMs);
+  try {
+    const raw = (await getApiKeyProviders(options)) as ProviderHealthSummariesResponse;
+    return {
+      ok: true,
+      providers: Array.isArray(raw?.providers) ? raw.providers : [],
+      vault: normalizeVaultStatus(raw?.vault),
+      error: null,
+    };
+  } catch (error) {
+    const info = describeClientError(error, timeoutMs);
+    return {
+      ok: false,
+      providers: [],
+      vault: null,
+      error: info.message,
+    };
   } finally {
     cleanup();
   }
@@ -1111,6 +1323,9 @@ export function deriveKeyDisplayStatus(
   if (!key || typeof key !== 'object') {
     return { kind: 'unchecked', label: 'Unchecked', cooldownUntil: null };
   }
+  if (key.status === 'revoked') {
+    return { kind: 'revoked', label: 'Revoked', cooldownUntil: null };
+  }
   if (key.status === 'disabled') {
     return { kind: 'disabled', label: 'Disabled', cooldownUntil: null };
   }
@@ -1185,7 +1400,7 @@ export function computeVaultStatusSummary(
 
   const keys = Array.isArray(keysInput) ? keysInput : [];
   const nowMs = options?.nowMs ?? Date.now();
-  const enabledKeys = keys.filter((k) => k && k.status !== 'disabled');
+  const enabledKeys = keys.filter((k) => k && k.status !== 'disabled' && k.status !== 'revoked');
   let healthyCount = 0;
   let usableCount = 0;
   let coolingDownCount = 0;
@@ -1274,6 +1489,7 @@ export function filterAndSortKeys(
     cooling_down: 2,
     disabled: 3,
     invalid: 4,
+    revoked: 5,
   };
 
   const filtered = keys.filter((key) => {
@@ -1385,6 +1601,10 @@ export function describeActivityEventType(eventType: string | null | undefined):
       return 'Failed';
     case 'key.disabled':
       return 'Disabled';
+    case 'key.revoked':
+      return 'Revoked';
+    case 'key.updated':
+      return 'Updated';
     case 'key.removed':
       return 'Deleted';
     default:

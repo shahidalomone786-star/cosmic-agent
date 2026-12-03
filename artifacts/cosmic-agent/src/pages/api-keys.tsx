@@ -18,12 +18,15 @@ import {
   deriveKeyDisplayStatus,
   describeActivityEventType,
   fetchApiKeyActivitySection,
+  fetchApiKeyProvidersSection,
   fetchApiKeySettingsSection,
   fetchApiKeysVaultSection,
   filterAndSortKeys,
   formatRelativeTimestamp,
   formatTokensCompact,
+  getProviderDisplayName,
   KEY_VAULT_MAX_KEYS,
+  KEY_VAULT_PROVIDERS,
   type KeyDisplayStatus,
   type KeyFallbackPolicy,
   type KeySelectionStrategy,
@@ -39,15 +42,21 @@ import {
   normalizeVaultStatus,
   parseKeyLines,
   patchApiKey,
+  PROVIDER_META,
+  type ProviderCompatibilityMode,
+  type ProviderHealthSummaryItem,
   type PublicVaultKey,
   removeAllApiKeys,
   removeApiKey,
+  runRevokeApiKey,
   runTestApiKey,
+  runValidateCandidateKey,
   saveApiKeySettings,
   STRATEGY_OPTIONS,
   submitAddApiKeys,
   TRUST_HONEST_LIMIT,
   TRUST_PANEL_ITEMS,
+  type ValidateApiKeyCandidateResult,
   type VaultKeyEventItem,
   type VaultKeySettings,
 } from '../lib/api-keys-model';
@@ -89,7 +98,7 @@ function StatusChip({
         ? 'tools.time'
         : status.kind === 'invalid'
           ? 'states.error'
-          : status.kind === 'disabled'
+          : status.kind === 'disabled' || status.kind === 'revoked'
             ? 'states.cancelled'
             : 'states.idle';
 
@@ -213,6 +222,12 @@ export function ApiKeysView({
   const [providerTab, setProviderTab] = useState<KeyVaultProvider>('gemini');
   const [labelPrefix, setLabelPrefix] = useState('');
   const [draftKeysText, setDraftKeysText] = useState('');
+  const [showDraftKeys, setShowDraftKeys] = useState(false);
+  const [showEndpointOptions, setShowEndpointOptions] = useState(false);
+  const [compatibilityMode, setCompatibilityMode] = useState<ProviderCompatibilityMode>('native');
+  const [customBaseUrl, setCustomBaseUrl] = useState('');
+  const [testingCandidate, setTestingCandidate] = useState(false);
+  const [validatePreview, setValidatePreview] = useState<ValidateApiKeyCandidateResult | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [adding, setAdding] = useState(false);
   const [addProgress, setAddProgress] = useState<{
@@ -225,6 +240,10 @@ export function ApiKeysView({
     Array.isArray(initialData?.addResults) ? initialData.addResults : [],
   );
 
+  // Provider health & available models summary state
+  const [providersSummary, setProvidersSummary] = useState<ProviderHealthSummaryItem[]>([]);
+  const [providersLoading, setProvidersLoading] = useState<boolean>(!skipInitialFetch);
+
   // Settings saving state
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<string | null>(null);
@@ -236,6 +255,14 @@ export function ApiKeysView({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
   const [editingLabel, setEditingLabel] = useState('');
+  const [editingModalKey, setEditingModalKey] = useState<PublicVaultKey | null>(null);
+  const [editModalLabel, setEditModalLabel] = useState('');
+  const [editModalApiKey, setEditModalApiKey] = useState('');
+  const [editModalShowSecret, setEditModalShowSecret] = useState(false);
+  const [editModalCompatibilityMode, setEditModalCompatibilityMode] =
+    useState<ProviderCompatibilityMode>('native');
+  const [editModalBaseUrl, setEditModalBaseUrl] = useState('');
+  const [editModalSaving, setEditModalSaving] = useState(false);
   const [busyKeyIds, setBusyKeyIds] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [actionBanner, setActionBanner] = useState<{
@@ -245,6 +272,9 @@ export function ApiKeysView({
 
   // Confirmation dialogs
   const [pendingDeleteKey, setPendingDeleteKey] = useState<PublicVaultKey | null>(
+    null,
+  );
+  const [pendingRevokeKey, setPendingRevokeKey] = useState<PublicVaultKey | null>(
     null,
   );
   const [pendingBulkDeleteOpen, setPendingBulkDeleteOpen] = useState(false);
@@ -386,6 +416,21 @@ export function ApiKeysView({
     return res;
   }, []);
 
+  const loadProvidersSection = useCallback(async (opts?: { background?: boolean }) => {
+    if (!opts?.background) {
+      setProvidersLoading(true);
+    }
+    const res = await fetchApiKeyProvidersSection();
+    if (res.vault) {
+      setVaultInfo((prev) => prev ?? res.vault);
+    }
+    if (res.ok) {
+      setProvidersSummary(res.providers);
+    }
+    setProvidersLoading(false);
+    return res;
+  }, []);
+
   const loadAll = useCallback(
     async (opts?: { background?: boolean }) => {
       if (opts?.background) {
@@ -395,10 +440,11 @@ export function ApiKeysView({
         loadVaultAndKeys(opts),
         loadSettingsSection(opts),
         loadActivitySection(opts),
+        loadProvidersSection(opts),
       ]);
       setRefreshing(false);
     },
-    [loadVaultAndKeys, loadSettingsSection, loadActivitySection],
+    [loadVaultAndKeys, loadSettingsSection, loadActivitySection, loadProvidersSection],
   );
 
   useEffect(() => {
@@ -449,16 +495,59 @@ export function ApiKeysView({
     });
   };
 
+  const handleSelectProviderTab = (provider: KeyVaultProvider) => {
+    setProviderTab(provider);
+    setCompatibilityMode(PROVIDER_META[provider].defaultMode);
+    setCustomBaseUrl('');
+    setValidatePreview(null);
+    setAddError(null);
+  };
+
+  const handleValidateCandidate = async () => {
+    if (testingCandidate || adding || vaultDisabled) return;
+    const { lines } = parseKeyLines(draftKeysText, maxKeysLimit);
+    if (lines.length === 0) {
+      setAddError('Enter an API key above before testing the connection.');
+      return;
+    }
+    setTestingCandidate(true);
+    setAddError(null);
+    setValidatePreview(null);
+    try {
+      const cleanBaseUrl = customBaseUrl.trim();
+      const result = await runValidateCandidateKey({
+        provider: providerTab,
+        apiKey: lines[0]!,
+        ...(PROVIDER_META[providerTab].supportsCustomEndpoint
+          ? {
+              compatibilityMode,
+              ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+            }
+          : {}),
+      });
+      setValidatePreview(result);
+    } catch (error) {
+      setAddError(
+        error instanceof Error ? error.message : 'Connection validation failed.',
+      );
+    } finally {
+      setTestingCandidate(false);
+    }
+  };
+
   const handleAddSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (adding || vaultDisabled) return;
 
     const { lines } = parseKeyLines(draftKeysText, maxKeysLimit);
     const trimmedLabelPrefix = labelPrefix.trim();
+    const cleanBaseUrl = customBaseUrl.trim();
+    const activeProviderName = getProviderDisplayName(providerTab, true);
 
     // Security requirement: ALWAYS clear the key field immediately on submit,
     // even if validation or network request fails.
     setDraftKeysText('');
+    setValidatePreview(null);
     if (textareaRef.current) {
       textareaRef.current.value = '';
     }
@@ -473,6 +562,13 @@ export function ApiKeysView({
     setAddResults([]);
 
     try {
+      const endpointOpts = PROVIDER_META[providerTab].supportsCustomEndpoint
+        ? {
+            compatibilityMode,
+            ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+          }
+        : {};
+
       if (lines.length <= 15) {
         // Line-by-line validation provides real per-line progress without exceeding rate limits (30/min).
         const collected: BulkAddLineOutcome[] = [];
@@ -482,7 +578,7 @@ export function ApiKeysView({
           setAddProgress({
             completed: idx,
             total: lines.length,
-            message: `Validating key ${lineNumber} of ${lines.length} with ${providerTab === 'gemini' ? 'Gemini' : 'Groq'}…`,
+            message: `Validating key ${lineNumber} of ${lines.length} with ${activeProviderName}…`,
           });
 
           const computedLabel = trimmedLabelPrefix
@@ -495,6 +591,7 @@ export function ApiKeysView({
             provider: providerTab,
             keys: [singleKey],
             ...(computedLabel ? { label: computedLabel } : {}),
+            ...endpointOpts,
           });
           if (res.vault) setVaultInfo(res.vault);
           const item = res.results?.[0];
@@ -518,6 +615,7 @@ export function ApiKeysView({
           provider: providerTab,
           keys: lines,
           ...(trimmedLabelPrefix ? { label: trimmedLabelPrefix.slice(0, 80) } : {}),
+          ...endpointOpts,
         });
         if (res.vault) setVaultInfo(res.vault);
         setAddResults(Array.isArray(res.results) ? res.results : []);
@@ -529,6 +627,7 @@ export function ApiKeysView({
       }
 
       setLabelPrefix('');
+      setCustomBaseUrl('');
       await loadAll({ background: true });
     } catch (error) {
       if (
@@ -653,6 +752,85 @@ export function ApiKeysView({
       });
     } finally {
       setKeyBusy(keyId, false);
+    }
+  };
+
+  const openEditModal = (key: PublicVaultKey) => {
+    setEditingModalKey(key);
+    setEditModalLabel(key.label);
+    setEditModalApiKey('');
+    setEditModalShowSecret(false);
+    setEditModalCompatibilityMode(
+      key.compatibilityMode ?? PROVIDER_META[key.provider]?.defaultMode ?? 'native',
+    );
+    setEditModalBaseUrl(key.baseUrl ?? '');
+  };
+
+  const handleSaveEditModal = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!editingModalKey || editModalSaving) return;
+    const cleanLabel = editModalLabel.trim();
+    if (!cleanLabel) {
+      setActionBanner({ tone: 'error', text: 'Key label cannot be empty.' });
+      return;
+    }
+    const target = editingModalKey;
+    const cleanSecret = editModalApiKey.trim();
+    const cleanBaseUrl = editModalBaseUrl.trim();
+    setEditModalApiKey('');
+    setEditModalSaving(true);
+    setKeyBusy(target.id, true);
+    setActionBanner(null);
+    try {
+      await patchApiKey(target.id, {
+        label: cleanLabel,
+        ...(cleanSecret ? { apiKey: cleanSecret, validateAfterUpdate: true } : {}),
+        ...(PROVIDER_META[target.provider]?.supportsCustomEndpoint
+          ? {
+              compatibilityMode: editModalCompatibilityMode,
+              baseUrl: cleanBaseUrl || null,
+            }
+          : {}),
+      });
+      setEditingModalKey(null);
+      setActionBanner({
+        tone: 'success',
+        text: cleanSecret
+          ? `Rotated and validated API key for "${cleanLabel}".`
+          : `Updated settings for "${cleanLabel}".`,
+      });
+      await loadAll({ background: true });
+    } catch (error) {
+      setActionBanner({
+        tone: 'error',
+        text: error instanceof Error ? error.message : 'Failed to update API key.',
+      });
+    } finally {
+      setEditModalSaving(false);
+      setKeyBusy(target.id, false);
+    }
+  };
+
+  const handleConfirmRevokeKey = async () => {
+    if (!pendingRevokeKey) return;
+    const target = pendingRevokeKey;
+    setKeyBusy(target.id, true);
+    setActionBanner(null);
+    try {
+      await runRevokeApiKey(target.id);
+      setPendingRevokeKey(null);
+      setActionBanner({
+        tone: 'success',
+        text: `Revoked "${target.label}" (...${target.last4}). It can no longer be leased by any model request.`,
+      });
+      await loadAll({ background: true });
+    } catch (error) {
+      setActionBanner({
+        tone: 'error',
+        text: error instanceof Error ? error.message : 'Failed to revoke key.',
+      });
+    } finally {
+      setKeyBusy(target.id, false);
     }
   };
 
@@ -1082,19 +1260,19 @@ export function ApiKeysView({
                 role="tablist"
                 aria-label="Provider"
               >
-                {(['gemini', 'groq'] as const).map((provider) => (
+                {KEY_VAULT_PROVIDERS.map((provider) => (
                   <button
                     key={provider}
                     type="button"
                     role="tab"
                     aria-selected={providerTab === provider}
                     className={`ak-provider-tab ${providerTab === provider ? 'is-active' : ''}`}
-                    onClick={() => setProviderTab(provider)}
+                    onClick={() => handleSelectProviderTab(provider)}
                     disabled={adding || vaultDisabled}
                     data-testid={`tab-provider-${provider}`}
                   >
                     <ProviderIcon provider={provider} colored size={15} />
-                    <span>{provider === 'gemini' ? 'Gemini' : 'Groq'}</span>
+                    <span>{PROVIDER_META[provider].shortName}</span>
                   </button>
                 ))}
               </div>
@@ -1114,7 +1292,7 @@ export function ApiKeysView({
                     type="text"
                     value={labelPrefix}
                     onChange={(e) => setLabelPrefix(e.target.value)}
-                    placeholder="e.g. Project A (multiple keys become Project A #1, #2…)"
+                    placeholder="e.g. Production Key (multiple keys become #1, #2…)"
                     maxLength={64}
                     autoComplete="off"
                     spellCheck={false}
@@ -1131,11 +1309,21 @@ export function ApiKeysView({
                 <div className="ak-field">
                   <div className="ak-field-label-row">
                     <label htmlFor="ak-keys-textarea">
-                      {providerTab === 'gemini' ? 'Gemini' : 'Groq'} API keys (one per line, up to {maxKeysLimit})
+                      {PROVIDER_META[providerTab].displayName} API keys (one per line, up to {maxKeysLimit})
                     </label>
-                    <span className="ak-line-count">
-                      {parsedDraft.lines.length} / {maxKeysLimit} lines
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        className="ak-ghost-btn text-xs"
+                        onClick={() => setShowDraftKeys((v) => !v)}
+                        data-testid="button-toggle-show-draft-keys"
+                      >
+                        {showDraftKeys ? 'Hide' : 'Show'}
+                      </button>
+                      <span className="ak-line-count">
+                        {parsedDraft.lines.length} / {maxKeysLimit} lines
+                      </span>
+                    </div>
                   </div>
                   <textarea
                     ref={textareaRef}
@@ -1143,12 +1331,12 @@ export function ApiKeysView({
                     name="vault-key-lines"
                     rows={4}
                     value={draftKeysText}
-                    onChange={(e) => setDraftKeysText(e.target.value)}
-                    placeholder={
-                      providerTab === 'gemini'
-                        ? 'AIza...\nAIza...'
-                        : 'gsk_...\ngsk_...'
-                    }
+                    onChange={(e) => {
+                      setDraftKeysText(e.target.value);
+                      setValidatePreview(null);
+                    }}
+                    placeholder={`${PROVIDER_META[providerTab].placeholder}\n${PROVIDER_META[providerTab].placeholder}`}
+                    className={!showDraftKeys ? 'ak-textarea-masked' : undefined}
                     autoComplete="off"
                     spellCheck={false}
                     autoCorrect="off"
@@ -1167,10 +1355,63 @@ export function ApiKeysView({
                     </p>
                   )}
                   <p className="ak-field-hint">
-                    Keys are never stored in browser storage or drafts and the
-                    input clears immediately on submit.
+                    Keys are encrypted server-side and cleared from input immediately on submit.
                   </p>
                 </div>
+
+                {PROVIDER_META[providerTab].supportsCustomEndpoint && (
+                  <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--text)]">
+                        Compatibility &amp; custom endpoint (optional)
+                      </span>
+                      <button
+                        type="button"
+                        className="ak-ghost-btn text-xs"
+                        onClick={() => setShowEndpointOptions((v) => !v)}
+                        data-testid="button-toggle-endpoint-options"
+                      >
+                        {showEndpointOptions ? 'Hide' : 'Configure'}
+                      </button>
+                    </div>
+                    {showEndpointOptions && (
+                      <div className="mt-3 flex flex-col gap-2.5">
+                        <div className="ak-field">
+                          <label htmlFor="ak-compatibility-mode">API Protocol Mode</label>
+                          <select
+                            id="ak-compatibility-mode"
+                            value={compatibilityMode}
+                            onChange={(e) =>
+                              setCompatibilityMode(e.target.value as ProviderCompatibilityMode)
+                            }
+                            data-testid="select-compatibility-mode"
+                          >
+                            {PROVIDER_META[providerTab].supportedModes.map((mode) => (
+                              <option key={mode} value={mode}>
+                                {mode === 'native'
+                                  ? `Native (${PROVIDER_META[providerTab].shortName})`
+                                  : mode === 'openai_compatible'
+                                    ? 'OpenAI-Compatible (/v1)'
+                                    : 'Anthropic-Compatible (/v1/messages)'}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="ak-field">
+                          <label htmlFor="ak-custom-base-url">Custom HTTPS Base URL (optional)</label>
+                          <input
+                            id="ak-custom-base-url"
+                            type="url"
+                            value={customBaseUrl}
+                            onChange={(e) => setCustomBaseUrl(e.target.value)}
+                            placeholder={PROVIDER_META[providerTab].defaultBaseUrl}
+                            data-testid="input-custom-base-url"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {addError && (
                   <div
@@ -1183,7 +1424,59 @@ export function ApiKeysView({
                   </div>
                 )}
 
-                <div className="ak-add-actions">
+                {validatePreview && (
+                  <div
+                    className={`ak-inline-alert ${validatePreview.status === 'healthy' ? 'is-success' : 'is-error'}`}
+                    role="status"
+                    data-testid="panel-validate-candidate-result"
+                  >
+                    <AppIcon
+                      name={
+                        validatePreview.status === 'healthy'
+                          ? 'chrome.checkCircle'
+                          : 'states.warning'
+                      }
+                      size={14}
+                    />
+                    <div className="flex flex-col gap-1">
+                      <span>
+                        <strong>
+                          {getProviderDisplayName(validatePreview.provider, true)} (…
+                          {validatePreview.last4})
+                        </strong>
+                        : {validatePreview.status}
+                        {validatePreview.reason ? ` — ${validatePreview.reason}` : ''}
+                      </span>
+                      {validatePreview.availableModels.length > 0 && (
+                        <span className="text-[11px] opacity-85">
+                          Discovered {validatePreview.availableModels.length} model(s):{' '}
+                          {validatePreview.availableModels
+                            .slice(0, 5)
+                            .map((m) => m.id)
+                            .join(', ')}
+                          {validatePreview.availableModels.length > 5 ? '…' : ''}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="ak-add-actions flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className="ak-secondary-btn"
+                    disabled={
+                      testingCandidate ||
+                      adding ||
+                      vaultDisabled ||
+                      parsedDraft.lines.length === 0
+                    }
+                    onClick={() => void handleValidateCandidate()}
+                    data-testid="button-test-connection"
+                  >
+                    <AppIcon name="chrome.refresh" size={14} />
+                    <span>{testingCandidate ? 'Testing…' : 'Test connection'}</span>
+                  </button>
                   <button
                     type="submit"
                     className="ak-primary-btn"
@@ -1444,6 +1737,110 @@ export function ApiKeysView({
           </section>
         </div>
 
+        {/* 4b. Provider health & discovered models overview */}
+        <section
+          className="ak-card"
+          aria-labelledby="ak-provider-health-heading"
+          data-testid="panel-provider-health"
+        >
+          <div className="ak-section-head">
+            <div>
+              <span className="ak-kicker">
+                <AppIcon name="chrome.activity" size={12} /> UNIVERSAL AI PROVIDERS
+              </span>
+              <h2 id="ak-provider-health-heading">Provider health &amp; available models</h2>
+            </div>
+            {providersLoading && <span className="ak-muted text-xs">Checking…</span>}
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {(providersSummary.length > 0
+              ? providersSummary
+              : KEY_VAULT_PROVIDERS.map((p) => ({
+                  provider: p,
+                  displayName: PROVIDER_META[p].displayName,
+                  defaultBaseUrl: PROVIDER_META[p].defaultBaseUrl,
+                  supportedCompatibilityModes: PROVIDER_META[p].supportedModes,
+                  activeKeyCount: keys.filter(
+                    (k) => k.provider === p && k.status !== 'disabled' && k.status !== 'revoked',
+                  ).length,
+                  healthyKeyCount: keys.filter((k) => k.provider === p && k.status === 'healthy').length,
+                  revokedKeyCount: keys.filter((k) => k.provider === p && k.status === 'revoked').length,
+                  hasPlatformKey: false,
+                  circuitState: 'closed' as const,
+                  failureCount: 0,
+                  consecutiveRateLimits: 0,
+                  lastErrorCode: null,
+                  lastErrorMessage: null,
+                  lastCheckedAt: null,
+                  lastSuccessAt: null,
+                  openUntil: null,
+                  availableModels: [],
+                }))
+            ).map((item) => {
+              const ready = item.healthyKeyCount > 0 || item.activeKeyCount > 0 || item.hasPlatformKey;
+              return (
+                <article
+                  key={item.provider}
+                  className="flex flex-col gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-3 text-xs"
+                  data-testid={`card-provider-health-${item.provider}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 font-semibold text-[var(--text)]">
+                      <ProviderIcon provider={item.provider} colored size={15} />
+                      <span>{item.displayName}</span>
+                    </span>
+                    <span
+                      className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                        item.circuitState === 'open'
+                          ? 'bg-rose-500/15 text-rose-400'
+                          : ready
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : 'bg-[var(--surface-3)] text-[var(--muted)]'
+                      }`}
+                    >
+                      {item.circuitState === 'open'
+                        ? 'Circuit Open'
+                        : item.circuitState === 'half_open'
+                          ? 'Recovering'
+                          : ready
+                            ? 'Ready'
+                            : 'Unconfigured'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[var(--muted)]">
+                    {item.activeKeyCount} active ({item.healthyKeyCount} healthy)
+                    {item.revokedKeyCount > 0 ? ` · ${item.revokedKeyCount} revoked` : ''}
+                    {item.hasPlatformKey ? ' · Platform fallback enabled' : ''}
+                  </div>
+                  {item.lastErrorMessage && (
+                    <div className="truncate text-[11px] text-rose-400" title={item.lastErrorMessage}>
+                      {item.lastErrorMessage}
+                    </div>
+                  )}
+                  {item.availableModels.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {item.availableModels.slice(0, 4).map((m) => (
+                        <span
+                          key={m.id}
+                          className="rounded border border-[var(--line)] bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]"
+                          title={`${m.label || m.id}${m.supportsVision ? ' · Vision' : ''}${m.supportsTools ? ' · Tools' : ''}`}
+                        >
+                          {m.id}
+                        </span>
+                      ))}
+                      {item.availableModels.length > 4 && (
+                        <span className="text-[10px] text-[var(--muted)]">
+                          +{item.availableModels.length - 4} more
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        </section>
+
         {/* 5. Keys list (independent loading & error + Retry) */}
         <section
           className="ak-card"
@@ -1483,6 +1880,7 @@ export function ApiKeysView({
                 <option value="cooling_down">Cooling down</option>
                 <option value="invalid">Invalid</option>
                 <option value="disabled">Disabled</option>
+                <option value="revoked">Revoked</option>
                 <option value="unchecked">Unchecked</option>
               </select>
               <select
@@ -1593,8 +1991,9 @@ export function ApiKeysView({
                 <>
                   <strong>No personal API keys stored yet</strong>
                   <p>
-                    Paste one or more Gemini or Groq keys above to store
-                    them encrypted and enable automatic rotation.
+                    Paste one or more Gemini, Groq, NVIDIA NIM, OpenAI, or
+                    Anthropic Claude keys above to store them encrypted and
+                    enable automatic rotation.
                   </p>
                 </>
               ) : (
@@ -1640,6 +2039,7 @@ export function ApiKeysView({
                   {visibleKeys.map((key) => {
                     const displayStatus = deriveKeyDisplayStatus(key, nowMs);
                     const isDisabled = key.status === 'disabled';
+                    const isRevoked = key.status === 'revoked';
                     const isBusy = busyKeyIds.has(key.id) || bulkBusy || vaultDisabled;
                     const isEditing = editingKeyId === key.id;
                     const reqCount = key.dailyUsage?.requests ?? 0;
@@ -1647,7 +2047,7 @@ export function ApiKeysView({
                     return (
                       <tr
                         key={key.id}
-                        className={isDisabled ? 'is-row-disabled' : ''}
+                        className={isDisabled || isRevoked ? 'is-row-disabled' : ''}
                         data-testid={`row-key-${key.id}`}
                       >
                         <td className="ak-col-check">
@@ -1731,7 +2131,7 @@ export function ApiKeysView({
                               size={14}
                             />
                             <span>
-                              {key.provider === 'gemini' ? 'Gemini' : 'Groq'}
+                              {getProviderDisplayName(key.provider, true)}
                             </span>
                           </span>
                         </td>
@@ -1753,39 +2153,43 @@ export function ApiKeysView({
                         </td>
                         <td className="ak-col-actions">
                           <div className="ak-row-actions">
-                            <button
-                              type="button"
-                              className="ak-icon-btn"
-                              disabled={isBusy}
-                              onClick={() => void handleToggleEnabled(key)}
-                              aria-label={
-                                isDisabled
-                                  ? `Enable ${key.label}`
-                                  : `Disable ${key.label}`
-                              }
-                              title={isDisabled ? 'Enable key' : 'Disable key'}
-                              data-testid={`button-toggle-key-${key.id}`}
-                            >
-                              <AppIcon
-                                name={
+                            {!isRevoked && (
+                              <button
+                                type="button"
+                                className="ak-icon-btn"
+                                disabled={isBusy}
+                                onClick={() => void handleToggleEnabled(key)}
+                                aria-label={
                                   isDisabled
-                                    ? 'chrome.play'
-                                    : 'chrome.pause'
+                                    ? `Enable ${key.label}`
+                                    : `Disable ${key.label}`
                                 }
-                                size={13}
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              className="ak-icon-btn"
-                              disabled={isBusy}
-                              onClick={() => void handleTestKey(key)}
-                              aria-label={`Test ${key.label}`}
-                              title="Test key live"
-                              data-testid={`button-test-key-${key.id}`}
-                            >
-                              <AppIcon name="chrome.refresh" size={13} />
-                            </button>
+                                title={isDisabled ? 'Enable key' : 'Disable key'}
+                                data-testid={`button-toggle-key-${key.id}`}
+                              >
+                                <AppIcon
+                                  name={
+                                    isDisabled
+                                      ? 'chrome.play'
+                                      : 'chrome.pause'
+                                  }
+                                  size={13}
+                                />
+                              </button>
+                            )}
+                            {!isRevoked && (
+                              <button
+                                type="button"
+                                className="ak-icon-btn"
+                                disabled={isBusy}
+                                onClick={() => void handleTestKey(key)}
+                                aria-label={`Test ${key.label}`}
+                                title="Test key live"
+                                data-testid={`button-test-key-${key.id}`}
+                              >
+                                <AppIcon name="chrome.refresh" size={13} />
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="ak-icon-btn"
@@ -1800,6 +2204,32 @@ export function ApiKeysView({
                             >
                               <AppIcon name="chrome.edit" size={13} />
                             </button>
+                            {!isRevoked && (
+                              <button
+                                type="button"
+                                className="ak-icon-btn"
+                                disabled={isBusy}
+                                onClick={() => openEditModal(key)}
+                                aria-label={`Edit & rotate ${key.label}`}
+                                title="Edit label, endpoint, or rotate key"
+                                data-testid={`button-edit-key-${key.id}`}
+                              >
+                                <AppIcon name="chrome.sliders" size={13} />
+                              </button>
+                            )}
+                            {!isRevoked && (
+                              <button
+                                type="button"
+                                className="ak-icon-btn"
+                                disabled={isBusy}
+                                onClick={() => setPendingRevokeKey(key)}
+                                aria-label={`Revoke ${key.label}`}
+                                title="Revoke key"
+                                data-testid={`button-revoke-key-${key.id}`}
+                              >
+                                <AppIcon name="chrome.shield" size={13} />
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="ak-icon-btn is-danger"
@@ -1834,6 +2264,7 @@ export function ApiKeysView({
               {visibleKeys.map((key) => {
                 const displayStatus = deriveKeyDisplayStatus(key, nowMs);
                 const isDisabled = key.status === 'disabled';
+                const isRevoked = key.status === 'revoked';
                 const isBusy = busyKeyIds.has(key.id) || bulkBusy || vaultDisabled;
                 const isEditing = editingKeyId === key.id;
                 const reqCount = key.dailyUsage?.requests ?? 0;
@@ -1841,7 +2272,7 @@ export function ApiKeysView({
                 return (
                   <article
                     key={key.id}
-                    className={`ak-mobile-card ${isDisabled ? 'is-row-disabled' : ''}`}
+                    className={`ak-mobile-card ${isDisabled || isRevoked ? 'is-row-disabled' : ''}`}
                     data-testid={`card-key-${key.id}`}
                   >
                     <div className="ak-mobile-card-head">
@@ -1895,7 +2326,7 @@ export function ApiKeysView({
                             <strong>{key.label}</strong>
                             <span className="ak-mono ak-muted">
                               ...{key.last4} ·{' '}
-                              {key.provider === 'gemini' ? 'Gemini' : 'Groq'}
+                              {getProviderDisplayName(key.provider, true)}
                             </span>
                           </>
                         )}
@@ -1924,37 +2355,53 @@ export function ApiKeysView({
                     )}
 
                     <div className="ak-mobile-card-actions">
-                      <button
-                        type="button"
-                        className="ak-secondary-btn"
-                        disabled={isBusy}
-                        onClick={() => void handleToggleEnabled(key)}
-                        aria-label={
-                          isDisabled
-                            ? `Enable ${key.label}`
-                            : `Disable ${key.label}`
-                        }
-                        data-testid={`button-toggle-key-${key.id}`}
-                      >
-                        <AppIcon
-                          name={
-                            isDisabled ? 'chrome.play' : 'chrome.pause'
+                      {!isRevoked && (
+                        <button
+                          type="button"
+                          className="ak-secondary-btn"
+                          disabled={isBusy}
+                          onClick={() => void handleToggleEnabled(key)}
+                          aria-label={
+                            isDisabled
+                              ? `Enable ${key.label}`
+                              : `Disable ${key.label}`
                           }
-                          size={13}
-                        />
-                        <span>{isDisabled ? 'Enable' : 'Disable'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="ak-secondary-btn"
-                        disabled={isBusy}
-                        onClick={() => void handleTestKey(key)}
-                        aria-label={`Test ${key.label}`}
-                        data-testid={`button-test-key-${key.id}`}
-                      >
-                        <AppIcon name="chrome.refresh" size={13} />
-                        <span>Test</span>
-                      </button>
+                          data-testid={`button-toggle-key-${key.id}`}
+                        >
+                          <AppIcon
+                            name={
+                              isDisabled ? 'chrome.play' : 'chrome.pause'
+                            }
+                            size={13}
+                          />
+                          <span>{isDisabled ? 'Enable' : 'Disable'}</span>
+                        </button>
+                      )}
+                      {!isRevoked && (
+                        <button
+                          type="button"
+                          className="ak-secondary-btn"
+                          disabled={isBusy}
+                          onClick={() => void handleTestKey(key)}
+                          aria-label={`Test ${key.label}`}
+                          data-testid={`button-test-key-${key.id}`}
+                        >
+                          <AppIcon name="chrome.refresh" size={13} />
+                          <span>Test</span>
+                        </button>
+                      )}
+                      {!isRevoked && (
+                        <button
+                          type="button"
+                          className="ak-icon-btn"
+                          disabled={isBusy}
+                          onClick={() => openEditModal(key)}
+                          aria-label={`Edit ${key.label}`}
+                          data-testid={`button-edit-key-${key.id}`}
+                        >
+                          <AppIcon name="chrome.sliders" size={14} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="ak-icon-btn"
@@ -1968,6 +2415,18 @@ export function ApiKeysView({
                       >
                         <AppIcon name="chrome.edit" size={14} />
                       </button>
+                      {!isRevoked && (
+                        <button
+                          type="button"
+                          className="ak-icon-btn"
+                          disabled={isBusy}
+                          onClick={() => setPendingRevokeKey(key)}
+                          aria-label={`Revoke ${key.label}`}
+                          data-testid={`button-revoke-key-${key.id}`}
+                        >
+                          <AppIcon name="chrome.shield" size={14} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="ak-icon-btn is-danger"
@@ -2054,7 +2513,7 @@ export function ApiKeysView({
                       </span>
                       <div className="ak-activity-copy">
                         <strong>
-                          {ev.provider === 'gemini' ? 'Gemini' : 'Groq'} ·{' '}
+                          {getProviderDisplayName(ev.provider, true)} ·{' '}
                           <span className="ak-mono">fp:{safeFp}</span>
                         </strong>
                         <span>{ev.details ?? safeType}</span>
@@ -2172,6 +2631,187 @@ export function ApiKeysView({
               >
                 <AppIcon name="chrome.trash" size={14} />
                 <span>Delete key permanently</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit / Rotate Key Modal */}
+      {editingModalKey && (
+        <div
+          className="ak-modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !editModalSaving) {
+              setEditingModalKey(null);
+              setEditModalApiKey('');
+            }
+          }}
+        >
+          <div
+            className="ak-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ak-edit-key-title"
+            data-testid="dialog-edit-key"
+          >
+            <span className="ak-kicker">
+              EDIT {getProviderDisplayName(editingModalKey.provider, true).toUpperCase()} KEY
+            </span>
+            <h3 id="ak-edit-key-title">
+              Update "{editingModalKey.label}" (...{editingModalKey.last4})
+            </h3>
+            <form
+              className="ak-add-form mt-3"
+              autoComplete="off"
+              onSubmit={(e) => void handleSaveEditModal(e)}
+            >
+              <div className="ak-field">
+                <label htmlFor="ak-edit-label">Label</label>
+                <input
+                  id="ak-edit-label"
+                  type="text"
+                  value={editModalLabel}
+                  onChange={(e) => setEditModalLabel(e.target.value)}
+                  maxLength={80}
+                  disabled={editModalSaving}
+                  data-testid="input-edit-key-label"
+                />
+              </div>
+
+              <div className="ak-field">
+                <div className="ak-field-label-row">
+                  <label htmlFor="ak-edit-secret">Rotate API key (optional)</label>
+                  <button
+                    type="button"
+                    className="ak-ghost-btn text-xs"
+                    onClick={() => setEditModalShowSecret((v) => !v)}
+                    data-testid="button-toggle-edit-key-secret"
+                  >
+                    {editModalShowSecret ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+                <input
+                  id="ak-edit-secret"
+                  type={editModalShowSecret ? 'text' : 'password'}
+                  value={editModalApiKey}
+                  onChange={(e) => setEditModalApiKey(e.target.value)}
+                  placeholder="Leave blank to keep existing encrypted key"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={editModalSaving}
+                  data-testid="input-edit-key-secret"
+                />
+              </div>
+
+              {PROVIDER_META[editingModalKey.provider]?.supportsCustomEndpoint && (
+                <>
+                  <div className="ak-field">
+                    <label htmlFor="ak-edit-mode">API Protocol Mode</label>
+                    <select
+                      id="ak-edit-mode"
+                      value={editModalCompatibilityMode}
+                      onChange={(e) =>
+                        setEditModalCompatibilityMode(
+                          e.target.value as ProviderCompatibilityMode,
+                        )
+                      }
+                      disabled={editModalSaving}
+                      data-testid="select-edit-key-mode"
+                    >
+                      {PROVIDER_META[editingModalKey.provider].supportedModes.map((mode) => (
+                        <option key={mode} value={mode}>
+                          {mode}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="ak-field">
+                    <label htmlFor="ak-edit-base-url">Custom HTTPS Base URL</label>
+                    <input
+                      id="ak-edit-base-url"
+                      type="url"
+                      value={editModalBaseUrl}
+                      onChange={(e) => setEditModalBaseUrl(e.target.value)}
+                      placeholder={PROVIDER_META[editingModalKey.provider].defaultBaseUrl}
+                      disabled={editModalSaving}
+                      data-testid="input-edit-key-base-url"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="ak-modal-actions">
+                <button
+                  type="button"
+                  className="ak-secondary-btn"
+                  disabled={editModalSaving}
+                  onClick={() => {
+                    setEditingModalKey(null);
+                    setEditModalApiKey('');
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="ak-primary-btn"
+                  disabled={editModalSaving}
+                  data-testid="button-save-edit-key"
+                >
+                  {editModalSaving ? 'Saving…' : 'Save changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Revoke key confirmation dialog */}
+      {pendingRevokeKey && (
+        <div
+          className="ak-modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !busyKeyIds.has(pendingRevokeKey.id)) {
+              setPendingRevokeKey(null);
+            }
+          }}
+        >
+          <div
+            className="ak-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ak-revoke-single-title"
+            data-testid="dialog-revoke-single-key"
+          >
+            <span className="ak-kicker is-danger">REVOKE CREDENTIAL</span>
+            <h3 id="ak-revoke-single-title">
+              Revoke "{pendingRevokeKey.label}" (...{pendingRevokeKey.last4})?
+            </h3>
+            <p>
+              Revoking immediately blocks this credential from being leased by
+              any Eren or background worker request while preserving its audit
+              history.
+            </p>
+            <div className="ak-modal-actions">
+              <button
+                type="button"
+                className="ak-secondary-btn"
+                onClick={() => setPendingRevokeKey(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="ak-danger-btn"
+                onClick={() => void handleConfirmRevokeKey()}
+                disabled={busyKeyIds.has(pendingRevokeKey.id)}
+                data-testid="button-confirm-revoke-single"
+              >
+                <AppIcon name="chrome.shield" size={14} />
+                <span>Revoke key</span>
               </button>
             </div>
           </div>
