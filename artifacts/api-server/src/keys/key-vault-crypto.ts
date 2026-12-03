@@ -3,8 +3,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { getDbStorageMode } from "@workspace/db";
 
-export const KEY_VAULT_PROVIDERS = ["gemini", "groq"] as const;
+export const KEY_VAULT_PROVIDERS = [
+  "gemini",
+  "groq",
+  "nvidia",
+  "openai",
+  "anthropic",
+] as const;
 export type KeyVaultProvider = (typeof KEY_VAULT_PROVIDERS)[number];
+
+export const PROVIDER_COMPATIBILITY_MODES = [
+  "native",
+  "openai_compatible",
+  "anthropic_compatible",
+] as const;
+export type ProviderCompatibilityMode =
+  (typeof PROVIDER_COMPATIBILITY_MODES)[number];
 
 export const KEY_VAULT_STRATEGIES = [
   "round_robin",
@@ -18,8 +32,36 @@ export const KEY_VAULT_STATUSES = [
   "healthy",
   "invalid",
   "disabled",
+  "revoked",
 ] as const;
 export type KeyVaultStatus = (typeof KEY_VAULT_STATUSES)[number];
+
+export const PROVIDER_DISPLAY_NAMES: Record<KeyVaultProvider, string> = {
+  gemini: "Google Gemini",
+  groq: "Groq",
+  nvidia: "NVIDIA NIM",
+  openai: "OpenAI",
+  anthropic: "Anthropic Claude",
+};
+
+export const PROVIDER_DEFAULT_BASE_URLS: Record<KeyVaultProvider, string> = {
+  gemini: "https://generativelanguage.googleapis.com",
+  groq: "https://api.groq.com/openai/v1",
+  nvidia: "https://integrate.api.nvidia.com/v1",
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+};
+
+export const PROVIDER_SUPPORTED_COMPATIBILITY_MODES: Record<
+  KeyVaultProvider,
+  readonly ProviderCompatibilityMode[]
+> = {
+  gemini: ["native"],
+  groq: ["native", "openai_compatible"],
+  nvidia: ["native", "openai_compatible"],
+  openai: ["native", "openai_compatible"],
+  anthropic: ["native", "anthropic_compatible"],
+};
 
 export const KEY_VAULT_MAX_KEYS_PER_OWNER = 100;
 
@@ -428,9 +470,129 @@ export function decryptApiKey(input: {
   return decrypted.toString("utf8");
 }
 
+function isPrivateOrDisallowedHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "::1"
+  ) {
+    return true;
+  }
+
+  // IPv4 literal check
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map((v) => Number.parseInt(v, 10));
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = octets as [number, number, number, number];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+
+  // IPv6 private/link-local/mapped prefixes
+  if (host.includes(":")) {
+    if (
+      host === "::1" ||
+      host.startsWith("fe80:") ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("::ffff:127.") ||
+      host.startsWith("::ffff:10.") ||
+      host.startsWith("::ffff:192.168.") ||
+      host.startsWith("::ffff:169.254.")
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function normalizeProviderCompatibilityMode(
+  provider: KeyVaultProvider,
+  requested?: ProviderCompatibilityMode | null,
+): ProviderCompatibilityMode {
+  const supported = PROVIDER_SUPPORTED_COMPATIBILITY_MODES[provider];
+  if (requested && supported.includes(requested)) {
+    return requested;
+  }
+  return supported[0] ?? "native";
+}
+
+export function validateProviderBaseUrl(
+  rawUrl: string | null | undefined,
+  options?: { allowInsecureForTest?: boolean },
+): { ok: true; baseUrl: string | null } | { ok: false; reason: string } {
+  if (rawUrl === undefined || rawUrl === null) {
+    return { ok: true, baseUrl: null };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: true, baseUrl: null };
+  }
+  if (trimmed.length > 500 || /[\s\r\n\0]/.test(trimmed)) {
+    return {
+      ok: false,
+      reason: "Endpoint base URL must be a valid URL under 500 characters without whitespace.",
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "Endpoint base URL is malformed." };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "Endpoint base URL must not contain embedded credentials." };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, reason: "Endpoint base URL must not contain query parameters or fragments." };
+  }
+
+  const allowHttp = options?.allowInsecureForTest === true;
+  if (parsed.protocol !== "https:" && !(allowHttp && parsed.protocol === "http:")) {
+    return { ok: false, reason: "Endpoint base URL must use HTTPS." };
+  }
+  if (!allowHttp && isPrivateOrDisallowedHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      reason: "Endpoint base URL cannot target localhost or private/internal network addresses.",
+    };
+  }
+
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  return {
+    ok: true,
+    baseUrl: `${parsed.origin}${normalizedPath}`,
+  };
+}
+
 export function validateProviderKeyFormat(
   provider: KeyVaultProvider,
   rawKey: string,
+  options?: {
+    compatibilityMode?: ProviderCompatibilityMode;
+    hasCustomBaseUrl?: boolean;
+  },
 ): { ok: true; key: string } | { ok: false; reason: string } {
   const key = rawKey.trim();
   if (!key) {
@@ -439,6 +601,15 @@ export function validateProviderKeyFormat(
   if (/[\s\r\n\0]/.test(key)) {
     return { ok: false, reason: "Key contains whitespace or control characters." };
   }
+  if (key.length < 8 || key.length > 500) {
+    return { ok: false, reason: "Key length must be between 8 and 500 characters." };
+  }
+
+  const compatibleCustom =
+    Boolean(options?.hasCustomBaseUrl) &&
+    options?.compatibilityMode !== undefined &&
+    options.compatibilityMode !== "native";
+
   if (provider === "gemini") {
     if (!/^(?:AIza[0-9A-Za-z_-]{20,200}|AQ\.[0-9A-Za-z_-]{20,200})$/.test(key)) {
       return {
@@ -449,10 +620,73 @@ export function validateProviderKeyFormat(
     return { ok: true, key };
   }
   if (provider === "groq") {
+    if (compatibleCustom) {
+      if (!/^[0-9A-Za-z_.-]{12,400}$/.test(key)) {
+        return {
+          ok: false,
+          reason: "Compatible endpoint keys must be 12-400 URL-safe characters.",
+        };
+      }
+      return { ok: true, key };
+    }
     if (!/^gsk_[0-9A-Za-z_-]{20,200}$/.test(key)) {
       return {
         ok: false,
         reason: "Groq keys must begin with 'gsk_' and contain 24-204 URL-safe characters.",
+      };
+    }
+    return { ok: true, key };
+  }
+  if (provider === "nvidia") {
+    if (compatibleCustom) {
+      if (!/^[0-9A-Za-z_.-]{12,400}$/.test(key)) {
+        return {
+          ok: false,
+          reason: "NVIDIA NIM compatible keys must be 12-400 URL-safe characters.",
+        };
+      }
+      return { ok: true, key };
+    }
+    if (!/^nvapi-[0-9A-Za-z_-]{16,250}$/.test(key)) {
+      return {
+        ok: false,
+        reason: "NVIDIA NIM keys must begin with 'nvapi-' and contain valid token characters.",
+      };
+    }
+    return { ok: true, key };
+  }
+  if (provider === "openai") {
+    if (compatibleCustom) {
+      if (!/^[0-9A-Za-z_.:-]{12,400}$/.test(key)) {
+        return {
+          ok: false,
+          reason: "OpenAI-compatible endpoint keys must be 12-400 non-whitespace characters.",
+        };
+      }
+      return { ok: true, key };
+    }
+    if (!/^sk-(?:proj-|svcacct-|admin-|live-|test-)?[0-9A-Za-z_.-]{16,300}$/.test(key)) {
+      return {
+        ok: false,
+        reason: "OpenAI keys must begin with 'sk-' (or 'sk-proj-') and contain valid key characters.",
+      };
+    }
+    return { ok: true, key };
+  }
+  if (provider === "anthropic") {
+    if (compatibleCustom) {
+      if (!/^[0-9A-Za-z_.:-]{12,400}$/.test(key)) {
+        return {
+          ok: false,
+          reason: "Anthropic-compatible endpoint keys must be 12-400 non-whitespace characters.",
+        };
+      }
+      return { ok: true, key };
+    }
+    if (!/^sk-ant-(?:api\d+-|admin\d+-)?[0-9A-Za-z_-]{16,300}$/.test(key)) {
+      return {
+        ok: false,
+        reason: "Anthropic keys must begin with 'sk-ant-' and contain valid key characters.",
       };
     }
     return { ok: true, key };

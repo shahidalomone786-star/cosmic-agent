@@ -5,11 +5,12 @@ import {
   userKeyDailyUsageTable,
   userKeySettingsTable,
 } from "@workspace/db";
-import type {
-  GroqKeyHealth,
-  GroqKeyLease,
-  GroqKeyStatus,
-  KeyAttemptMetadata,
+import {
+  GroqKeyManager,
+  type GroqKeyHealth,
+  type GroqKeyLease,
+  type GroqKeyStatus,
+  type KeyAttemptMetadata,
 } from "../ai/groq-key-manager";
 import { getPlatformGeminiKeyManager } from "../ai/gemini-key-manager";
 import { getPlatformGroqKeyManager } from "../ai/groq-key-manager";
@@ -17,8 +18,10 @@ import { registerActiveSecret, redactSecrets } from "../lib/redact-secrets";
 import {
   assertKeyVaultConfigured,
   decryptApiKey,
+  normalizeProviderCompatibilityMode,
   type KeyVaultProvider,
   type KeyVaultStrategy,
+  type ProviderCompatibilityMode,
 } from "./key-vault-crypto";
 import {
   getUtcDateString,
@@ -37,10 +40,15 @@ export class UserKeysExhaustedError extends Error {
   readonly code = "user_keys_exhausted";
   readonly statusCode = 429;
   readonly retryable = false;
+  readonly retryAfterMs?: number;
+  failedAttempts?: number;
 
-  constructor(message = USER_KEYS_EXHAUSTED_MESSAGE) {
+  constructor(message = USER_KEYS_EXHAUSTED_MESSAGE, retryAfterMs?: number) {
     super(message);
     this.name = "UserKeysExhaustedError";
+    if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+      this.retryAfterMs = Math.ceil(retryAfterMs);
+    }
   }
 }
 
@@ -93,6 +101,7 @@ export interface KeyManagerLike {
     retryDelayMs?: number,
   ): void;
   recordAttempt(id: string, metadata: KeyAttemptMetadata): void;
+  getNextAvailableAt?(modelId?: string): number | undefined;
   getStatus(): {
     configured: number;
     available: number;
@@ -112,6 +121,8 @@ interface PoolKeyRecord {
   keyVersion: number;
   status: string;
   statusReason: string | null;
+  baseUrl: string | null;
+  compatibilityMode: ProviderCompatibilityMode;
   cooldowns: Record<string, { until: number; count: number }>;
   position: number;
   createdAtMs: number;
@@ -216,6 +227,7 @@ export class UserKeyPool implements KeyManagerLike {
           eq(userApiKeysTable.ownerId, this.ownerId),
           eq(userApiKeysTable.provider, this.provider),
           ne(userApiKeysTable.status, "disabled"),
+          ne(userApiKeysTable.status, "revoked"),
         ),
       )
       .orderBy(asc(userApiKeysTable.position), asc(userApiKeysTable.createdAt));
@@ -250,6 +262,11 @@ export class UserKeyPool implements KeyManagerLike {
         keyVersion: row.keyVersion,
         status: row.status,
         statusReason: row.statusReason ?? null,
+        baseUrl: row.baseUrl ?? null,
+        compatibilityMode: normalizeProviderCompatibilityMode(
+          this.provider,
+          row.compatibilityMode as ProviderCompatibilityMode | undefined,
+        ),
         cooldowns: { ...(row.cooldowns ?? {}) },
         position: row.position,
         createdAtMs:
@@ -278,7 +295,7 @@ export class UserKeyPool implements KeyManagerLike {
 
     for (let i = 0; i < this.keys.length; i += 1) {
       const k = this.keys[i]!;
-      if (k.status === "disabled" || k.status === "invalid") continue;
+      if (k.status === "disabled" || k.status === "invalid" || k.status === "revoked") continue;
       if ((coord.transientBackoffs.get(k.id) ?? 0) > now) continue;
       if (activeCooldownUntil(k.cooldowns, modelId, now)) continue;
       eligibleIndices.push(i);
@@ -340,6 +357,8 @@ export class UserKeyPool implements KeyManagerLike {
       id: picked.id,
       secret,
       label: picked.label,
+      baseUrl: picked.baseUrl,
+      compatibilityMode: picked.compatibilityMode,
     };
   }
 
@@ -386,6 +405,7 @@ export class UserKeyPool implements KeyManagerLike {
               eq(userApiKeysTable.ownerId, this.ownerId),
               eq(userApiKeysTable.provider, this.provider),
               ne(userApiKeysTable.status, "disabled"),
+              ne(userApiKeysTable.status, "revoked"),
             ),
           )
           .orderBy(asc(userApiKeysTable.position), asc(userApiKeysTable.createdAt))
@@ -417,6 +437,11 @@ export class UserKeyPool implements KeyManagerLike {
             keyVersion: row.keyVersion,
             status: row.status,
             statusReason: row.statusReason ?? null,
+            baseUrl: row.baseUrl ?? null,
+            compatibilityMode: normalizeProviderCompatibilityMode(
+              this.provider,
+              row.compatibilityMode as ProviderCompatibilityMode | undefined,
+            ),
             cooldowns: { ...(row.cooldowns ?? {}) },
             position: row.position,
             createdAtMs:
@@ -623,6 +648,28 @@ export class UserKeyPool implements KeyManagerLike {
     key.lastDurationMs = metadata.durationMs;
   }
 
+  getNextAvailableAt(modelId?: string): number | undefined {
+    const now = Date.now();
+    const coord = getCoordinator(this.ownerId, this.provider);
+    let earliest: number | undefined;
+    for (const k of this.keys) {
+      if (k.status === "invalid" || k.status === "disabled" || k.status === "revoked") continue;
+      const cd = activeCooldownUntil(k.cooldowns, modelId, now);
+      const transient = coord.transientBackoffs.get(k.id);
+      const candidates = [cd, transient].filter(
+        (v): v is number => typeof v === "number" && v > now,
+      );
+      if (candidates.length === 0) {
+        return now;
+      }
+      const keyNext = Math.max(...candidates);
+      if (earliest === undefined || keyNext < earliest) {
+        earliest = keyNext;
+      }
+    }
+    return earliest;
+  }
+
   getStatus(): {
     configured: number;
     available: number;
@@ -637,7 +684,7 @@ export class UserKeyPool implements KeyManagerLike {
       const cd = activeCooldownUntil(k.cooldowns, undefined, now);
       const transient = coord.transientBackoffs.get(k.id);
       let health: GroqKeyHealth = "available";
-      if (k.status === "invalid" || k.status === "disabled") {
+      if (k.status === "invalid" || k.status === "disabled" || k.status === "revoked") {
         health = "unavailable";
       } else if (cd && cd > now) {
         health = "rate_limited";
@@ -694,9 +741,62 @@ export async function acquireKeyLease(
   return manager.acquire(modelId);
 }
 
+function readEnvSecretsForProvider(
+  provider: "nvidia" | "openai" | "anthropic",
+): string[] {
+  const prefix =
+    provider === "nvidia"
+      ? "NVIDIA"
+      : provider === "openai"
+        ? "OPENAI"
+        : "ANTHROPIC";
+  const single = [
+    process.env[`${prefix}_API_KEY`]?.trim() ?? "",
+    ...(provider === "nvidia"
+      ? [process.env.NVIDIA_NIM_API_KEY?.trim() ?? ""]
+      : []),
+  ];
+  const numbered = Array.from(
+    { length: 5 },
+    (_, i) => process.env[`${prefix}_API_KEY_${i + 1}`]?.trim() ?? "",
+  );
+  const grouped = (process.env[`${prefix}_API_KEYS`] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Array.from(new Set([...single, ...numbered, ...grouped].filter(Boolean)));
+}
+
+const platformExtraManagers = new Map<
+  "nvidia" | "openai" | "anthropic",
+  GroqKeyManager
+>();
+
+export function getPlatformProviderKeyManager(
+  provider: KeyVaultProvider,
+): KeyManagerLike {
+  if (provider === "gemini") return getPlatformGeminiKeyManager();
+  if (provider === "groq") return getPlatformGroqKeyManager();
+  const envSecrets = readEnvSecretsForProvider(provider);
+  const existing = platformExtraManagers.get(provider);
+  if (existing && existing.getStatus().configured === envSecrets.length) {
+    return existing;
+  }
+  const manager = new GroqKeyManager(envSecrets, 30_000, provider);
+  platformExtraManagers.set(provider, manager);
+  return manager;
+}
+
+export function hasPlatformKeysForProvider(provider: KeyVaultProvider): boolean {
+  if (process.env.ALLOW_PLATFORM_KEYS?.trim().toLowerCase() === "false") {
+    return false;
+  }
+  return getPlatformProviderKeyManager(provider).getStatus().configured > 0;
+}
+
 /**
  * Resolves the authoritative key pool for an owner + provider:
- * - If owner has >= 1 enabled (status !== 'disabled') vault key, returns ONLY UserKeyPool.
+ * - If owner has >= 1 active (status !== 'disabled' && status !== 'revoked') vault key, returns ONLY UserKeyPool.
  *   Never falls back to platform keys when user keys fail.
  * - Otherwise, returns platform key manager if ALLOW_PLATFORM_KEYS !== 'false',
  *   or throws PlatformKeysDisabledError.
@@ -714,6 +814,7 @@ export async function resolveKeySource(
           eq(userApiKeysTable.ownerId, ownerId),
           eq(userApiKeysTable.provider, provider),
           ne(userApiKeysTable.status, "disabled"),
+          ne(userApiKeysTable.status, "revoked"),
         ),
       )
       .limit(1);
@@ -744,7 +845,5 @@ export async function resolveKeySource(
     throw new PlatformKeysDisabledError();
   }
 
-  return provider === "gemini"
-    ? getPlatformGeminiKeyManager()
-    : getPlatformGroqKeyManager();
+  return getPlatformProviderKeyManager(provider);
 }

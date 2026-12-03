@@ -112,20 +112,22 @@ const KNOWN_KEY_PATTERNS: Array<[RegExp, string]> = [
   [/\bAQ\.[0-9A-Za-z_-]{16,200}\b/g, REDACTED_SECRET_REPLACEMENT],
   // Groq API keys
   [/\bgsk_[0-9A-Za-z_-]{16,200}\b/g, REDACTED_SECRET_REPLACEMENT],
+  // NVIDIA NIM API keys
+  [/\bnvapi-[0-9A-Za-z_-]{16,250}\b/g, REDACTED_SECRET_REPLACEMENT],
   // OpenAI / Anthropic / generic sk- keys
-  [/\bsk-(?:proj-|svcacct-|ant-api\d+-|live-|test-)?[0-9A-Za-z_-]{16,200}\b/g, REDACTED_SECRET_REPLACEMENT],
+  [/\bsk-(?:proj-|svcacct-|admin-|ant-api\d+-|ant-admin\d+-|ant-|live-|test-)?[0-9A-Za-z_.-]{16,300}\b/g, REDACTED_SECRET_REPLACEMENT],
   // GitHub tokens
   [/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,200}\b/g, REDACTED_SECRET_REPLACEMENT],
   // URL query parameter keys (?key=... or &key=...)
   [/([?&](?:api_?key|key|access_token|token)=)[^&\s"'<>]+/gi, `$1${REDACTED_SECRET_REPLACEMENT}`],
-  // Header-style x-goog-api-key assignments
-  [/(x-goog-api-key["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, `$1${REDACTED_SECRET_REPLACEMENT}`],
+  // Header-style x-goog-api-key and x-api-key assignments
+  [/((?:x-goog-api-key|x-api-key)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, `$1${REDACTED_SECRET_REPLACEMENT}`],
   // Authorization Bearer tokens
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, `$1${REDACTED_SECRET_REPLACEMENT}`],
   // PEM private key blocks
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED_SECRET_REPLACEMENT],
   // Key/value text assignments like apiKey=... / GEMINI_API_KEY=...
-  [/(\b(?:GEMINI_API_KEY(?:_\d+)?|GROQ_API_KEY(?:_\d+)?|KEY_VAULT_MASTER_KEY|SESSION_SECRET|api_?key|ciphertext|master_?key)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, `$1${REDACTED_SECRET_REPLACEMENT}`],
+  [/(\b(?:GEMINI_API_KEY(?:_\d+)?|GROQ_API_KEY(?:_\d+)?|GROQ_API_KEYS|NVIDIA_API_KEY(?:_\d+)?|NVIDIA_NIM_API_KEY|OPENAI_API_KEY(?:_\d+)?|OPENAI_API_KEYS|ANTHROPIC_API_KEY(?:_\d+)?|ANTHROPIC_API_KEYS|KEY_VAULT_MASTER_KEY|SESSION_SECRET|api_?key|ciphertext|master_?key)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, `$1${REDACTED_SECRET_REPLACEMENT}`],
 ];
 
 /**
@@ -156,7 +158,7 @@ export function redactSecrets(
 }
 
 const SENSITIVE_FIELD_NAME_RE =
-  /^(?:api[_-]?key|secret|password|passwd|credential|authorization|cookie|set-cookie|x-goog-api-key|ciphertext|raw[_-]?key|plaintext|master[_-]?key|session[_-]?cookie)$/i;
+  /^(?:api[_-]?key|secret|password|passwd|credential|authorization|cookie|set-cookie|x-goog-api-key|x-api-key|ciphertext|raw[_-]?key|plaintext|master[_-]?key|session[_-]?cookie)$/i;
 
 /**
  * Recursively clones and redacts strings and sensitive fields in structured
