@@ -70,10 +70,32 @@ function lifecycle(proposalId: string, phase: "preview_starting" | "preview_read
 async function exists(filePath: string): Promise<boolean> {
   try { await fs.access(filePath); return true; } catch { return false; }
 }
+async function hasViteOrDevServerPackage(root: string): Promise<boolean> {
+  const pkgPath = path.join(root, "package.json");
+  if (!(await exists(pkgPath))) return false;
+  try {
+    const raw = await fs.readFile(pkgPath, "utf8");
+    const parsed = JSON.parse(raw) as {
+      scripts?: Record<string, string>;
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const deps = { ...(parsed.dependencies ?? {}), ...(parsed.devDependencies ?? {}) };
+    const scripts = parsed.scripts ?? {};
+    if ("vite" in deps) return true;
+    for (const key of ["dev", "start", "preview", "serve"]) {
+      if (typeof scripts[key] === "string" && scripts[key].trim()) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function resolvePreviewTarget(registered: NonNullable<ReturnType<typeof getRegisteredProposal>>): Promise<PreviewTarget> {
   if (registered.workspaceRoot) {
-    if (await exists(path.join(registered.workspaceRoot, "package.json"))) return { root: registered.workspaceRoot, usesDevServer: true };
-    return { root: registered.workspaceRoot, usesDevServer: false };
+    const usesDevServer = await hasViteOrDevServerPackage(registered.workspaceRoot);
+    return { root: registered.workspaceRoot, usesDevServer };
   }
   const files = registered.proposal.files.map((file) => file.path.replaceAll("\\", "/"));
   const html = files.find((file) => file.toLowerCase().endsWith(".html"));
@@ -81,7 +103,12 @@ async function resolvePreviewTarget(registered: NonNullable<ReturnType<typeof ge
     return { root: path.resolve(process.cwd(), path.dirname(html)), entryFile: path.basename(html), usesDevServer: false };
   }
   const packageFile = files.find((file) => path.posix.basename(file) === "package.json");
-  if (packageFile) return { root: path.resolve(process.cwd(), path.dirname(packageFile)), usesDevServer: true };
+  if (packageFile) {
+    const pkgRoot = path.resolve(process.cwd(), path.dirname(packageFile));
+    if (await hasViteOrDevServerPackage(pkgRoot)) {
+      return { root: pkgRoot, usesDevServer: true };
+    }
+  }
   if (html) return { root: path.resolve(process.cwd(), path.dirname(html)), usesDevServer: false };
   return { root: process.cwd(), usesDevServer: false };
 }
@@ -283,6 +310,43 @@ export async function proxyPreview(req: Request, res: Response, proposalId: stri
         }
       }
       res.setHeader("Cache-Control", "no-store");
+      const contentDisposition = String(upstream.headers["content-disposition"] ?? "").toLowerCase();
+      const canSniffHtml =
+        req.method !== "HEAD" &&
+        !isHtml &&
+        !isJs &&
+        !isCss &&
+        !contentDisposition.includes("attachment") &&
+        (!lowerCt || lowerCt.startsWith("text/plain") || lowerCt === "application/octet-stream");
+      const handleBufferedText = (rawText: string, detectedHtml: boolean) => {
+        const effectiveHtml = isHtml || detectedHtml;
+        const transformed = effectiveHtml
+          ? injectPreviewConsoleBridge(
+              rewriteRootRelativePreviewUrlsInHtml(rawText, basePrefix, subpathNoQuery),
+              basePrefix,
+            )
+          : isJs
+            ? rewriteRootRelativePreviewUrlsInJs(rawText, basePrefix)
+            : rewriteRootRelativePreviewUrlsInCss(rawText, basePrefix);
+        const accept = String(req.headers.accept ?? "").toLowerCase();
+        const bypassWarmup =
+          effectiveHtml &&
+          (upstreamStatus === 502 || upstreamStatus === 503 || upstreamStatus === 504) &&
+          accept.includes("text/html");
+        res.status(bypassWarmup ? 200 : upstreamStatus);
+        if (bypassWarmup) res.setHeader("X-Preview-Status", String(upstreamStatus));
+        res.type(
+          detectedHtml
+            ? "text/html; charset=utf-8"
+            : contentType ||
+                (isHtml
+                  ? "text/html; charset=utf-8"
+                  : isJs
+                    ? "application/javascript; charset=utf-8"
+                    : "text/css; charset=utf-8"),
+        );
+        res.send(Buffer.from(transformed, "utf8"));
+      };
       if (req.method !== "HEAD" && (isHtml || isJs || isCss)) {
         const chunks: Buffer[] = [];
         let total = 0;
@@ -291,25 +355,52 @@ export async function proxyPreview(req: Request, res: Response, proposalId: stri
           if (total <= 15 * 1024 * 1024) chunks.push(chunk);
         });
         upstream.on("end", () => {
-          const rawText = Buffer.concat(chunks).toString("utf8");
-          const transformed = isHtml
-            ? injectPreviewConsoleBridge(
-                rewriteRootRelativePreviewUrlsInHtml(rawText, basePrefix, subpathNoQuery),
-                basePrefix,
-              )
-            : isJs
-              ? rewriteRootRelativePreviewUrlsInJs(rawText, basePrefix)
-              : rewriteRootRelativePreviewUrlsInCss(rawText, basePrefix);
-          const accept = String(req.headers.accept ?? "").toLowerCase();
-          const bypassWarmup =
-            isHtml &&
-            (upstreamStatus === 502 || upstreamStatus === 503 || upstreamStatus === 504) &&
-            accept.includes("text/html");
-          res.status(bypassWarmup ? 200 : upstreamStatus);
-          if (bypassWarmup) res.setHeader("X-Preview-Status", String(upstreamStatus));
-          res.type(contentType || (isHtml ? "text/html; charset=utf-8" : isJs ? "application/javascript; charset=utf-8" : "text/css; charset=utf-8"));
-          res.send(Buffer.from(transformed, "utf8"));
+          handleBufferedText(Buffer.concat(chunks).toString("utf8"), false);
         });
+        return;
+      }
+      if (canSniffHtml) {
+        const peekChunks: Buffer[] = [];
+        let peekBytes = 0;
+        let resolvedAsStream = false;
+        const looksLikeHtmlDoc = (buf: Buffer): boolean => {
+          const lead = buf.toString("utf8").replace(/^\uFEFF/, "").trimStart();
+          return /^(?:<!doctype\s+html\b|<html\b)/i.test(lead);
+        };
+        const onData = (chunk: Buffer) => {
+          if (resolvedAsStream) return;
+          if (peekBytes < 15 * 1024 * 1024) {
+            peekChunks.push(chunk);
+          }
+          peekBytes += chunk.length;
+          const combined = Buffer.concat(peekChunks);
+          const trimmed = combined.toString("utf8").replace(/^\uFEFF/, "").trimStart();
+          if (trimmed.length >= 16 || peekBytes >= 4096) {
+            if (looksLikeHtmlDoc(combined)) {
+              // Keep buffering remainder for full HTML bridge + URL rewrite
+              return;
+            }
+            resolvedAsStream = true;
+            upstream.removeListener("data", onData);
+            upstream.removeListener("end", onEnd);
+            res.status(upstreamStatus);
+            res.write(combined);
+            upstream.pipe(res);
+          }
+        };
+        const onEnd = () => {
+          if (resolvedAsStream) return;
+          const combined = Buffer.concat(peekChunks);
+          if (looksLikeHtmlDoc(combined)) {
+            handleBufferedText(combined.toString("utf8"), true);
+          } else {
+            res.status(upstreamStatus);
+            if (combined.length > 0) res.write(combined);
+            res.end();
+          }
+        };
+        upstream.on("data", onData);
+        upstream.on("end", onEnd);
         return;
       }
       res.status(upstreamStatus);

@@ -147,8 +147,6 @@ const BLOCKED_PREVIEW_SEGMENTS =
   /(^|\/)(\.git|node_modules|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
 const BLOCKED_DEV_PROXY_SEGMENTS =
   /(^|\/)(\.git|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
-const PROTECTED_AUTH_FILE =
-  /(^|\/)(authStore|AuthContext|auth-[^/]+)\.(ts|tsx|js|jsx|mjs|cjs)$/i;
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -383,8 +381,7 @@ export function safePreviewRelativePath(
     normalized.startsWith("../") ||
     path.posix.isAbsolute(normalized) ||
     /^[a-zA-Z]:/.test(slashed) ||
-    blockedPattern.test(normalized) ||
-    (!options?.forDevServerProxy && PROTECTED_AUTH_FILE.test(normalized))
+    blockedPattern.test(normalized)
   ) {
     throw new Error("Unsafe or blocked preview path rejected.");
   }
@@ -714,6 +711,14 @@ export function injectPreviewConsoleBridge(
     return raw;
   }
   window.__EREN_RESOLVE_API_URL__ = resolvePreviewUrl;
+  window.__EREN_RESOLVE_PREVIEW_URL__ = resolvePreviewUrl;
+  window.__EREN_RESOLVE_SHARE_URL__ = function(raw) {
+    var resolved = resolvePreviewUrl(raw);
+    if (typeof resolved !== "string") return resolved;
+    if (/^https?:\\/\\//i.test(resolved)) return resolved;
+    var origin = getHttpOrigin();
+    return origin ? (origin + (resolved.charAt(0) === "/" ? resolved : "/" + resolved)) : resolved;
+  };
   function rewriteDomUrlAttr(el, attr) {
     if (!el || !el.getAttribute) return;
     var cur = el.getAttribute(attr);
@@ -744,8 +749,10 @@ export function injectPreviewConsoleBridge(
         }).join(",");
         if (nextSet !== rawSet) node.setAttribute("srcset", nextSet);
       }
-    } else if (tag === "LINK") {
+    } else if (tag === "LINK" || (tag === "A" && !node.hasAttribute("download"))) {
       rewriteDomUrlAttr(node, "href");
+    } else if (tag === "FORM") {
+      rewriteDomUrlAttr(node, "action");
     }
   }
   if (typeof MutationObserver === "function" && !window.__erenDomUrlObserver) {
@@ -761,7 +768,7 @@ export function injectPreviewConsoleBridge(
               if (added && added.nodeType === 1) {
                 rewriteElementAssets(added);
                 if (added.querySelectorAll) {
-                  var kids = added.querySelectorAll("img,source,video,audio,track,script,link");
+                  var kids = added.querySelectorAll("img,source,video,audio,track,script,link,a,form");
                   for (var k = 0; k < kids.length; k++) rewriteElementAssets(kids[k]);
                 }
               }
@@ -773,11 +780,38 @@ export function injectPreviewConsoleBridge(
         subtree: true,
         childList: true,
         attributes: true,
-        attributeFilter: ["src", "poster", "srcset", "href"]
+        attributeFilter: ["src", "poster", "srcset", "href", "action"]
       });
       window.__erenDomUrlObserver = obs;
     } catch (_) {}
   }
+  if (!window.__erenOpenWrapped && typeof window.open === "function") {
+    window.__erenOpenWrapped = true;
+    var origWindowOpen = window.open.bind(window);
+    window.open = function(url, target, features) {
+      var next = typeof url === "string" ? resolvePreviewUrl(url) : url;
+      return origWindowOpen(next, target, features);
+    };
+  }
+  try {
+    if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function" && !window.__erenClipboardWrapped) {
+      window.__erenClipboardWrapped = true;
+      var origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = function(text) {
+        var nextText = text;
+        if (typeof text === "string") {
+          var trimmedText = text.trim();
+          var origin = getHttpOrigin();
+          if (origin && trimmedText.indexOf(origin + "/") === 0 && trimmedText.indexOf("/api/eren/preview/") === -1) {
+            try { nextText = resolvePreviewUrl(trimmedText); } catch (_) {}
+          } else if (trimmedText.charAt(0) === "/" && trimmedText.charAt(1) !== "/" && trimmedText.indexOf("/api/eren/preview/") !== 0) {
+            try { nextText = window.__EREN_RESOLVE_SHARE_URL__(trimmedText); } catch (_) {}
+          }
+        }
+        return origWriteText(nextText);
+      };
+    }
+  } catch (_) {}
   if (!window.__erenNavListenersAttached) {
     window.__erenNavListenersAttached = true;
     document.addEventListener("click", function(event) {
@@ -1505,6 +1539,44 @@ async function proxyToLocalDevServer(input: {
             preserveScopedSetCookie: sanitizedSetCookies.length > 0,
           });
 
+          const sendTransformedText = (rawText: string, detectedHtml: boolean) => {
+            const effectiveHtml = isHtml || detectedHtml;
+            let transformed = rawText;
+            if (effectiveHtml) {
+              transformed = injectPreviewConsoleBridge(
+                rewriteRootRelativePreviewUrlsInHtml(rawText, baseTokenPrefix, targetUrl.pathname),
+                baseTokenPrefix,
+              );
+            } else if (isJs) {
+              transformed = rewriteRootRelativePreviewUrlsInJs(rawText, baseTokenPrefix);
+            } else if (isCss) {
+              transformed = rewriteRootRelativePreviewUrlsInCss(rawText, baseTokenPrefix);
+            }
+            const buf = Buffer.from(transformed, "utf8");
+            res.setHeader(
+              "Content-Type",
+              detectedHtml
+                ? "text/html; charset=utf-8"
+                : contentType ||
+                    (isHtml
+                      ? "text/html; charset=utf-8"
+                      : isJs
+                        ? "application/javascript; charset=utf-8"
+                        : "text/css; charset=utf-8"),
+            );
+            res.setHeader("Content-Length", String(buf.byteLength));
+            const upstreamErrorStatus =
+              effectiveHtml &&
+              (statusCode === 502 || statusCode === 503 || statusCode === 504) &&
+              isBrowserHtmlPreviewNavigation(req);
+            res.statusCode = upstreamErrorStatus ? 200 : statusCode;
+            if (upstreamErrorStatus) {
+              res.setHeader("X-Eren-Preview-Status", String(statusCode));
+            }
+            res.end(buf);
+            resolve("done");
+          };
+
           if (shouldRewriteText) {
             const chunks: Buffer[] = [];
             let total = 0;
@@ -1515,39 +1587,7 @@ async function proxyToLocalDevServer(input: {
               }
             });
             upstreamRes.on("end", () => {
-              const rawText = Buffer.concat(chunks).toString("utf8");
-              let transformed = rawText;
-              if (isHtml) {
-                transformed = injectPreviewConsoleBridge(
-                  rewriteRootRelativePreviewUrlsInHtml(rawText, baseTokenPrefix, targetUrl.pathname),
-                  baseTokenPrefix,
-                );
-              } else if (isJs) {
-                transformed = rewriteRootRelativePreviewUrlsInJs(rawText, baseTokenPrefix);
-              } else if (isCss) {
-                transformed = rewriteRootRelativePreviewUrlsInCss(rawText, baseTokenPrefix);
-              }
-              const buf = Buffer.from(transformed, "utf8");
-              res.setHeader(
-                "Content-Type",
-                contentType ||
-                  (isHtml
-                    ? "text/html; charset=utf-8"
-                    : isJs
-                      ? "application/javascript; charset=utf-8"
-                      : "text/css; charset=utf-8"),
-              );
-              res.setHeader("Content-Length", String(buf.byteLength));
-              const upstreamErrorStatus =
-                isHtml &&
-                (statusCode === 502 || statusCode === 503 || statusCode === 504) &&
-                isBrowserHtmlPreviewNavigation(req);
-              res.statusCode = upstreamErrorStatus ? 200 : statusCode;
-              if (upstreamErrorStatus) {
-                res.setHeader("X-Eren-Preview-Status", String(statusCode));
-              }
-              res.end(buf);
-              resolve("done");
+              sendTransformedText(Buffer.concat(chunks).toString("utf8"), false);
             });
             upstreamRes.on("error", () => {
               if (!res.headersSent) {
@@ -1565,6 +1605,66 @@ async function proxyToLocalDevServer(input: {
                   baseTokenPrefix,
                 ),
               );
+              resolve("done");
+            });
+            return;
+          }
+
+          const contentDisposition = String(upstreamRes.headers["content-disposition"] ?? "").toLowerCase();
+          const canSniffHtml =
+            method !== "HEAD" &&
+            !contentDisposition.includes("attachment") &&
+            (!lowerCt || lowerCt.startsWith("text/plain") || lowerCt === "application/octet-stream");
+
+          if (canSniffHtml) {
+            const peekChunks: Buffer[] = [];
+            let peekBytes = 0;
+            let resolvedAsStream = false;
+            const looksLikeHtmlDoc = (buf: Buffer): boolean => {
+              const lead = buf.toString("utf8").replace(/^\uFEFF/, "").trimStart();
+              return /^(?:<!doctype\s+html\b|<html\b)/i.test(lead);
+            };
+            const onPeekData = (chunk: Buffer) => {
+              if (resolvedAsStream) return;
+              if (peekBytes < 15 * 1024 * 1024) {
+                peekChunks.push(chunk);
+              }
+              peekBytes += chunk.length;
+              const combined = Buffer.concat(peekChunks);
+              const trimmed = combined.toString("utf8").replace(/^\uFEFF/, "").trimStart();
+              if (trimmed.length >= 16 || peekBytes >= 4096) {
+                if (looksLikeHtmlDoc(combined)) {
+                  return;
+                }
+                resolvedAsStream = true;
+                upstreamRes.removeListener("data", onPeekData);
+                upstreamRes.removeListener("end", onPeekEnd);
+                const rawLen = upstreamRes.headers["content-length"];
+                if (rawLen) res.setHeader("Content-Length", rawLen);
+                res.statusCode = statusCode;
+                res.write(combined);
+                upstreamRes.pipe(res);
+              }
+            };
+            const onPeekEnd = () => {
+              if (resolvedAsStream) return;
+              const combined = Buffer.concat(peekChunks);
+              if (looksLikeHtmlDoc(combined)) {
+                sendTransformedText(combined.toString("utf8"), true);
+              } else {
+                const rawLen = upstreamRes.headers["content-length"];
+                if (rawLen) res.setHeader("Content-Length", rawLen);
+                res.statusCode = statusCode;
+                if (combined.length > 0) res.write(combined);
+                res.end();
+                resolve("done");
+              }
+            };
+            upstreamRes.on("data", onPeekData);
+            upstreamRes.on("end", onPeekEnd);
+            upstreamRes.on("error", () => {
+              if (!res.headersSent) res.statusCode = 502;
+              res.end();
               resolve("done");
             });
             return;
@@ -2189,10 +2289,7 @@ export async function serveErenPreviewRequest(input: {
     for (const entry of entriesRaw.sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.isSymbolicLink()) continue;
       const candidateRel = safeRel ? `${safeRel}/${entry.name}` : entry.name;
-      if (
-        BLOCKED_PREVIEW_SEGMENTS.test(candidateRel) ||
-        PROTECTED_AUTH_FILE.test(candidateRel)
-      ) {
+      if (BLOCKED_PREVIEW_SEGMENTS.test(candidateRel)) {
         continue;
       }
       if (entry.isDirectory()) {
@@ -2241,10 +2338,12 @@ async function sendStaticFile(input: {
   }
 
   const mime = getMimeTypeForPath(absolutePath);
+  const ext = path.extname(absolutePath).toLowerCase();
   const isHtml =
-    mime.startsWith("text/html") ||
-    path.extname(absolutePath).toLowerCase() === ".html" ||
-    path.extname(absolutePath).toLowerCase() === ".htm";
+    mime.startsWith("text/html") || ext === ".html" || ext === ".htm";
+  const isJs =
+    ext === ".js" || ext === ".mjs" || mime.includes("javascript");
+  const isCss = ext === ".css" || mime.startsWith("text/css");
 
   if (isHtml) {
     const rawHtml = await fs.readFile(absolutePath, "utf8");
@@ -2255,6 +2354,30 @@ async function sendStaticFile(input: {
     const buf = Buffer.from(bridgedHtml, "utf8");
     res.statusCode = 200;
     res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Content-Length", String(buf.byteLength));
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    res.end(buf);
+    return;
+  }
+
+  const rangeHeaderRaw =
+    typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+  if (
+    baseTokenPrefix &&
+    !rangeHeaderRaw &&
+    stat.size <= 5 * 1024 * 1024 &&
+    (isJs || isCss)
+  ) {
+    const rawText = await fs.readFile(absolutePath, "utf8");
+    const transformed = isJs
+      ? rewriteRootRelativePreviewUrlsInJs(rawText, baseTokenPrefix)
+      : rewriteRootRelativePreviewUrlsInCss(rawText, baseTokenPrefix);
+    const buf = Buffer.from(transformed, "utf8");
+    res.statusCode = 200;
+    res.setHeader("Content-Type", mime);
     res.setHeader("Content-Length", String(buf.byteLength));
     if (req.method === "HEAD") {
       res.end();
@@ -2796,10 +2919,7 @@ export async function listPreviewWorkspaceTree(
       if (out.length >= maxEntries) break;
       if (entry.isSymbolicLink()) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (
-        BLOCKED_PREVIEW_SEGMENTS.test(rel) ||
-        PROTECTED_AUTH_FILE.test(rel)
-      ) {
+      if (BLOCKED_PREVIEW_SEGMENTS.test(rel)) {
         continue;
       }
       if (entry.isDirectory()) {
@@ -2975,7 +3095,14 @@ export async function getErenPreviewProjectInfo(
       role: runningProc.role ?? runtime.startPlan?.role,
       framework: runningProc.framework ?? runtime.framework,
       state: tcpAlive ? "listening" : runningProc.state,
-      healthStatus: tcpAlive ? "healthy" : runningProc.healthStatus,
+      healthStatus:
+        runningProc.healthStatus === "unhealthy" ||
+        httpHealthStatus === "degraded" ||
+        httpHealthStatus === "unreachable"
+          ? "unhealthy"
+          : tcpAlive
+            ? "healthy"
+            : runningProc.healthStatus,
       httpHealthStatus,
       httpStatusCode,
       lastHealthLatencyMs: latencyMs,

@@ -123,19 +123,34 @@ export function resolvePreviewApiUrl(
     return resolvePreviewBasePrefix(context) || "/";
   }
 
-  // External HTTP(S), protocol-relative, data/blob/mailto/hash URLs pass through untouched
+  const basePrefix = resolvePreviewBasePrefix(context);
+  const activeTokenInfo = extractPreviewTokenPrefix(basePrefix);
+  const injected = getInjectedPreviewContext();
+  const activeOrigin = (context?.origin ?? injected?.origin ?? "").trim();
+
+  // External HTTP(S), protocol-relative, data/blob/mailto/hash URLs
   if (EXTERNAL_OR_SPECIAL_SCHEME_RE.test(raw)) {
-    // Check if an explicit same-origin preview URL attempts cross-token escape
     if (/^https?:\/\//i.test(raw)) {
       try {
         const parsed = new URL(raw);
         const targetToken = extractPreviewTokenPrefix(parsed.pathname);
-        const activeBase = resolvePreviewBasePrefix(context);
-        const activeToken = extractPreviewTokenPrefix(activeBase);
-        if (targetToken && activeToken && targetToken.token !== activeToken.token) {
+        if (targetToken && activeTokenInfo && targetToken.token !== activeTokenInfo.token) {
           throw new PreviewUrlSecurityError(
-            `Cross-token preview request rejected ('${targetToken.token}' !== '${activeToken.token}').`,
+            `Cross-token preview request rejected ('${targetToken.token}' !== '${activeTokenInfo.token}').`,
           );
+        }
+        // Prevent host-root leak when a same-origin URL omits the active preview prefix
+        if (
+          activeOrigin &&
+          parsed.origin === activeOrigin &&
+          basePrefix &&
+          !targetToken
+        ) {
+          const cleanBase = `/${basePrefix.replace(/^\/+|\/+$/g, "")}`;
+          const cleanPathname = normalizePathSegments(parsed.pathname || "/");
+          if (cleanPathname !== cleanBase && !cleanPathname.startsWith(`${cleanBase}/`)) {
+            return `${parsed.origin}${cleanBase}${cleanPathname === "/" ? "/" : cleanPathname}${parsed.search}${parsed.hash}`;
+          }
         }
       } catch (err) {
         if (err instanceof PreviewUrlSecurityError) throw err;
@@ -143,9 +158,6 @@ export function resolvePreviewApiUrl(
     }
     return raw;
   }
-
-  const basePrefix = resolvePreviewBasePrefix(context);
-  const activeTokenInfo = extractPreviewTokenPrefix(basePrefix);
 
   // Split query/hash carefully before normalizing path
   const qIdx = raw.indexOf("?");
@@ -197,6 +209,61 @@ export function resolvePreviewApiUrl(
   }
 
   return `${cleanBase}${cleanAppPath === "/" ? "/" : cleanAppPath}${suffix}`;
+}
+
+function resolveAppPathnameFromContext(context?: PreviewUrlContext): string {
+  const injected = getInjectedPreviewContext();
+  const basePrefix = resolvePreviewBasePrefix(context);
+  const rawPathname = String(context?.currentPathname ?? injected?.currentPathname ?? "/").trim() || "/";
+  if (basePrefix && !/^https?:\/\//i.test(basePrefix)) {
+    const cleanBase = `/${basePrefix.replace(/^\/+|\/+$/g, "")}`;
+    if (rawPathname === cleanBase) return "/";
+    if (rawPathname.startsWith(`${cleanBase}/`)) {
+      return rawPathname.slice(cleanBase.length) || "/";
+    }
+  }
+  return rawPathname.startsWith("/") ? rawPathname : `/${rawPathname}`;
+}
+
+export function resolvePreviewNavigationUrl(
+  target: string,
+  context?: PreviewUrlContext,
+): string {
+  const raw = typeof target === "string" ? target.trim() : "";
+  if (!raw || raw.startsWith("#")) return raw || resolvePreviewBasePrefix(context) || "/";
+  if (EXTERNAL_OR_SPECIAL_SCHEME_RE.test(raw)) {
+    return resolvePreviewApiUrl(raw, context);
+  }
+  const basePrefix = resolvePreviewBasePrefix(context);
+  const currentAppPath = resolveAppPathnameFromContext(context);
+
+  if (raw.startsWith("?")) {
+    const cleanBase = basePrefix ? `/${basePrefix.replace(/^\/+|\/+$/g, "")}` : "";
+    return `${cleanBase}${currentAppPath}${raw}`;
+  }
+  if (raw.startsWith("/") || extractPreviewTokenPrefix(raw)) {
+    return resolvePreviewApiUrl(raw, context);
+  }
+  // Preserve relative navigation against nested SPA path (e.g. "edit" from "/links/42/" -> "/links/42/edit")
+  const resolvedRelative = new URL(raw, `http://eren.preview${currentAppPath}`);
+  return resolvePreviewApiUrl(
+    `${resolvedRelative.pathname}${resolvedRelative.search}${resolvedRelative.hash}`,
+    context,
+  );
+}
+
+export function buildPreviewShareUrl(
+  target: string,
+  context?: PreviewUrlContext,
+): string {
+  const resolved = resolvePreviewNavigationUrl(target, context);
+  if (/^https?:\/\//i.test(resolved) || /^(?:\/\/|data:|blob:|mailto:|tel:|javascript:)/i.test(resolved)) {
+    return resolved;
+  }
+  const injected = getInjectedPreviewContext();
+  const origin = (context?.origin ?? injected?.origin ?? "").trim().replace(/\/+$/, "");
+  if (!origin || origin === "null") return resolved;
+  return `${origin}${resolved.startsWith("/") ? resolved : `/${resolved}`}`;
 }
 
 export type PreviewHeadersInput = Headers | Record<string, string> | Array<[string, string]>;

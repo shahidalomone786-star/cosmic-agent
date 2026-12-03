@@ -19,7 +19,6 @@ export const EREN_DOWNLOAD_FILE_TIMEOUT_MS = 20_000;
 
 const BLOCKED_WORKSPACE_PATHS =
   /(^|\/)(\.git|node_modules|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt|p8|jks|keystore)$/i;
-const PROTECTED_AUTH_PATHS = /(^|\/)(authStore|AuthContext)\.(ts|tsx|js|jsx)$/;
 const DISALLOWED_DOWNLOAD_EXTENSIONS = /\.(exe|dll|so|dylib|bat|cmd|msi|com|scr|vbs|ps1)$/i;
 const RASTER_IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp|ico|avif|bmp)$/i;
 
@@ -1080,7 +1079,7 @@ export function assertErenSafeBinaryPath(input: unknown): string {
     throw new Error(`Path traversal rejected for download_file target '${raw}'.`);
   }
 
-  if (BLOCKED_WORKSPACE_PATHS.test(normalized) || PROTECTED_AUTH_PATHS.test(normalized)) {
+  if (BLOCKED_WORKSPACE_PATHS.test(normalized)) {
     throw new Error(`Protected path '${normalized}' cannot be written by download_file.`);
   }
 

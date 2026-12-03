@@ -439,19 +439,20 @@ function findNodeEntryScriptCommand(dir: string): { file: string; command: strin
     if (!fsSync.existsSync(abs)) continue;
     const text = safeReadText(abs, 16 * 1024);
     const looksLikeServer =
-      /createServer|http\.Server|express\s*\(|fastify\s*\(|Hono\s*\(|\.listen\s*\(/.test(text);
-    if (!looksLikeServer && (rel === "index.js" || rel === "index.ts" || rel === "src/index.ts")) {
+      /\bcreateServer\b|http\.Server|https\.Server|net\.createServer|\bexpress\s*\(|\bfastify\s*\(|\bHono\s*\(|\bKoa\s*\(|\.listen\s*\(|Deno\.serve|Bun\.serve/.test(
+        text,
+      );
+    // Require verified server signals so static client scripts (e.g. app.js/app.mjs) are never misclassified as Node servers.
+    if (!looksLikeServer) {
       continue;
     }
-    if (looksLikeServer || rel.startsWith("server.") || rel.startsWith("src/server.") || rel.startsWith("app.")) {
-      const isTs = /\.tsx?$/i.test(rel);
-      const isExpress = /\bexpress\b/i.test(text);
-      return {
-        file: rel,
-        command: isTs ? `npx tsx ${rel}` : `node ${rel}`,
-        isExpress,
-      };
-    }
+    const isTs = /\.tsx?$/i.test(rel);
+    const isExpress = /\bexpress\b/i.test(text);
+    return {
+      file: rel,
+      command: isTs ? `npx tsx ${rel}` : `node ${rel}`,
+      isExpress,
+    };
   }
   return null;
 }
@@ -717,6 +718,11 @@ export async function detectPreviewProjectRuntime(
     const depCheck = checkNodeModulesMissing(subAbs, rootDir, frontendPkg);
     const effectivePm = frontendPm === "none" ? "npm" : frontendPm;
 
+    const rootDeps = {
+      ...(frontendPkg?.dependencies ?? {}),
+      ...(frontendPkg?.devDependencies ?? {}),
+    };
+
     let command = "";
     if (scriptSpec) {
       command = formatRunScriptCommand(effectivePm, scriptSpec.scriptName);
@@ -728,17 +734,16 @@ export async function detectPreviewProjectRuntime(
       command = "npx ng serve";
     } else if (frontendDet.framework === "astro") {
       command = "npx astro dev";
-    } else if (frontendDet.framework === "sveltekit" || frontendDet.framework.includes("vite")) {
+    } else if (
+      (frontendDet.framework === "sveltekit" || frontendDet.framework.includes("vite")) &&
+      ("vite" in rootDeps || "@sveltejs/kit" in rootDeps || Boolean(frontendDet.configFile))
+    ) {
       command = "npx vite";
     } else if (frontendNodeEntry) {
       command = frontendNodeEntry.command;
     }
 
     // Detect single-package full-stack: e.g. React/Vite + Express or concurrently in root package.json
-    const rootDeps = {
-      ...(frontendPkg?.dependencies ?? {}),
-      ...(frontendPkg?.devDependencies ?? {}),
-    };
     const isSinglePackageFullStack =
       Boolean(backendStartPlan) ||
       (("express" in rootDeps || "fastify" in rootDeps || "hono" in rootDeps) &&

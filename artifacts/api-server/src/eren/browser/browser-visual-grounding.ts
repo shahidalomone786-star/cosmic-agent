@@ -7,10 +7,12 @@ import {
 import { acquireKeyLease, resolveKeySource } from "../../keys/user-key-pool";
 import { redactSecrets, runWithRedactedSecrets } from "../../lib/redact-secrets";
 import {
+  getCapabilitySpecForModelId,
   ModelCapabilityError,
   selectModelForTask,
   type ModelRoutingCategory,
 } from "../model-router";
+import { defaultErenUniversalClient } from "../eren-universal-client";
 import { compareScreenshotBuffers } from "./browser-observation";
 import { scrubUntrustedBrowserText } from "./browser-policy";
 import type {
@@ -132,15 +134,62 @@ export function selectVisionCapableModel(input: {
 export async function runGeminiVisionInference(
   input: VisionModelInferenceInput,
 ): Promise<VisionModelInferenceOutput> {
-  const spec = getFreeCodingModel(input.modelId);
-  if (spec && !spec.supportsVision) {
+  const freeSpec = getFreeCodingModel(input.modelId);
+  const capSpec = getCapabilitySpecForModelId(input.modelId);
+  if (freeSpec && !freeSpec.supportsVision) {
     throw new VisionModelRequiredError(input.modelId);
   }
-  if (/gemma/i.test(input.modelId) && !spec) {
+  if (capSpec && !capSpec.supportsVision) {
+    throw new VisionModelRequiredError(input.modelId);
+  }
+  if (!freeSpec && !capSpec) {
     throw new VisionModelRequiredError(input.modelId);
   }
 
-  const primaryApiModelId = spec?.apiModelId ?? input.modelId;
+  if (
+    capSpec &&
+    capSpec.provider !== "gemini" &&
+    capSpec.provider !== "gemma" &&
+    capSpec.provider !== "fixture"
+  ) {
+    const startedAt = Date.now();
+    const res = await defaultErenUniversalClient.generateTurn({
+      model: capSpec.modelId,
+      systemInstruction: "Respond strictly with valid JSON matching the requested schema.",
+      tools: [],
+      deadlineAt: startedAt + 30_000,
+      ownerId: input.userId,
+      allowModelFallback: false,
+      strictModelPolicy: true,
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: input.prompt },
+            {
+              inlineData: {
+                mimeType: input.mimeType,
+                data: input.screenshotBase64,
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const text = (res.content.parts ?? [])
+      .filter((p) => typeof p.text === "string" && !p.thought)
+      .map((p) => p.text!)
+      .join("");
+    return {
+      text,
+      modelUsed: res.effectiveModel ?? capSpec.apiModelId,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      inputTokens: res.usage?.inputTokens,
+      outputTokens: res.usage?.outputTokens,
+    };
+  }
+
+  const primaryApiModelId = freeSpec?.apiModelId ?? capSpec?.apiModelId ?? input.modelId;
   const fallbackSpec = getFreeCodingModel(FALLBACK_COMPLEX_VISION_MODEL_ID);
   const candidateModels =
     fallbackSpec && fallbackSpec.apiModelId !== primaryApiModelId

@@ -136,6 +136,8 @@ export interface FunctionalTestScenario {
   route?: string;
   viewports?: FunctionalQaViewportKey[];
   allowHttpStatuses?: number[];
+  requiredSelectors?: string[];
+  minInteractiveCount?: number;
   steps?: FunctionalQaInteractionStep[];
   priority?: "critical" | "high" | "medium";
 }
@@ -198,6 +200,8 @@ export interface FunctionalQaScenarioRunResult {
     bodyTextLength: number;
     interactiveCount: number;
     formCount: number;
+    brokenImages?: number;
+    missingControls?: string[];
     horizontalOverflow: boolean;
     scrollWidth: number;
     innerWidth: number;
@@ -746,6 +750,25 @@ export async function deriveFunctionalTestPlan(input: {
         ...(typeof sc.route === "string" && sc.route.trim() ? { route: sc.route.trim() } : {}),
         ...(Array.isArray(sc.viewports)
           ? { viewports: normalizeViewportProfiles(sc.viewports) }
+          : {}),
+        ...(Array.isArray(sc.allowHttpStatuses ?? sc.allow_http_statuses)
+          ? {
+              allowHttpStatuses: ((sc.allowHttpStatuses ?? sc.allow_http_statuses) as unknown[])
+                .map((n) => Number(n))
+                .filter((n) => Number.isInteger(n) && n >= 100 && n < 600),
+            }
+          : {}),
+        ...(Array.isArray(sc.requiredSelectors ?? sc.required_selectors)
+          ? {
+              requiredSelectors: ((sc.requiredSelectors ?? sc.required_selectors) as unknown[])
+                .map((s) => String(s).trim())
+                .filter(Boolean)
+                .slice(0, 20),
+            }
+          : {}),
+        ...(typeof (sc.minInteractiveCount ?? sc.min_interactive_count) === "number" &&
+        Number.isFinite(Number(sc.minInteractiveCount ?? sc.min_interactive_count))
+          ? { minInteractiveCount: Math.max(0, Math.floor(Number(sc.minInteractiveCount ?? sc.min_interactive_count))) }
           : {}),
         ...(Array.isArray(sc.steps)
           ? { steps: sc.steps.filter((x): x is FunctionalQaInteractionStep => Boolean(x && typeof x === "object")) }
@@ -1562,25 +1585,107 @@ export function buildFunctionalQaReport(input: {
   // 1. Browser scenario results
   for (const sr of input.scenarioResults) {
     const wf = wfById.get(sr.id);
+    const allowSet = new Set(wf?.allowHttpStatuses ?? []);
+    const netEvents = sr.networkEvents ?? [];
+    let lastAuthRecoveryIdx = -1;
+    for (let i = 0; i < netEvents.length; i += 1) {
+      const ev = netEvents[i];
+      if (
+        ev &&
+        ev.ok &&
+        ev.status !== null &&
+        ev.status >= 200 &&
+        ev.status < 300 &&
+        /\/(login|register|signup|signin|session|me|auth|token)\b/i.test(ev.url)
+      ) {
+        lastAuthRecoveryIdx = i;
+      }
+    }
+    const disallowedNetEvent = netEvents.find((ev, i) => {
+      if (!ev || ev.ok || ev.status === null || ev.status < 400) return false;
+      if (allowSet.has(ev.status)) return false;
+      if (ev.status === 404 && /\/favicon\.ico(?:$|\?)/i.test(ev.url)) return false;
+      if ((ev.status === 401 || ev.status === 403) && i < lastAuthRecoveryIdx) return false;
+      if (
+        lastAuthRecoveryIdx === -1 &&
+        ev.method === "GET" &&
+        (ev.status === 401 || ev.status === 403) &&
+        /\/(?:me|session|whoami|current-user|auth\/(?:me|session|status))(?:\?|$)/i.test(ev.url)
+      ) {
+        return false;
+      }
+      const isRequiredAsset =
+        ev.resourceType === "script" ||
+        ev.resourceType === "stylesheet" ||
+        ev.resourceType === "font" ||
+        ev.resourceType === "media" ||
+        ev.resourceType === "manifest" ||
+        (ev.resourceType === "image" && !/\/favicon\.ico(?:$|\?)/i.test(ev.url));
+      return (
+        ev.resourceType === "xhr" ||
+        ev.resourceType === "fetch" ||
+        ev.resourceType === "document" ||
+        isRequiredAsset ||
+        /\/api\//i.test(ev.url)
+      );
+    });
     const hasOverflow =
       sr.domSummary?.horizontalOverflow &&
       (sr.suite === "responsive_interaction" || sr.viewport.includes("390") || sr.viewport.includes("768"));
     const hasUnrenderedMath = Boolean(sr.domSummary?.mathCheck?.hasUnrenderedMath);
     const hasSecurityErrorConsole = (sr.consoleErrors ?? []).some((c) => /SecurityError/i.test(c));
-    const hasCriticalHttpStatus = typeof sr.httpStatus === "number" && sr.httpStatus >= 500;
+    const hasUncaughtPageError = (sr.pageErrors ?? []).length > 0;
+    const hasEmptyDom = Boolean(sr.domSummary && sr.domSummary.bodyTextLength === 0);
+    const hasBrokenImages = Boolean(sr.domSummary && (sr.domSummary.brokenImages ?? 0) > 0);
+    const missingControls = sr.domSummary?.missingControls ?? [];
+    const hasMissingInteractiveControls =
+      missingControls.length > 0 ||
+      Boolean(
+        sr.domSummary &&
+          typeof wf?.minInteractiveCount === "number" &&
+          sr.domSummary.interactiveCount < wf.minInteractiveCount,
+      ) ||
+      Boolean(
+        sr.domSummary &&
+          (sr.suite === "interactive_components" || sr.suite === "authentication") &&
+          sr.domSummary.interactiveCount === 0,
+      );
+    const hasDisallowedHttpError =
+      (typeof sr.httpStatus === "number" && sr.httpStatus >= 400 && !allowSet.has(sr.httpStatus)) ||
+      Boolean(disallowedNetEvent);
     const scenarioPassed =
-      sr.ok && !hasOverflow && !hasUnrenderedMath && !hasSecurityErrorConsole && !hasCriticalHttpStatus;
+      sr.ok &&
+      !hasOverflow &&
+      !hasUnrenderedMath &&
+      !hasSecurityErrorConsole &&
+      !hasUncaughtPageError &&
+      !hasEmptyDom &&
+      !hasBrokenImages &&
+      !hasMissingInteractiveControls &&
+      !hasDisallowedHttpError;
     const errText =
       sr.error ||
-      (hasCriticalHttpStatus
+      (typeof sr.httpStatus === "number" && sr.httpStatus >= 400 && !allowSet.has(sr.httpStatus)
         ? `Page load returned HTTP ${sr.httpStatus}.`
-        : hasSecurityErrorConsole
-          ? `Console SecurityError detected: ${sr.consoleErrors.find((c) => /SecurityError/i.test(c))}`
-          : hasUnrenderedMath
-            ? `Unrendered LaTeX delimiters detected: ${(sr.domSummary?.mathCheck?.unrenderedTokens ?? []).join(", ")}`
-            : hasOverflow
-              ? `Horizontal overflow detected (${sr.domSummary?.scrollWidth}px > ${sr.domSummary?.innerWidth}px) at ${sr.viewport}.`
-              : undefined);
+        : disallowedNetEvent
+          ? `Disallowed HTTP ${disallowedNetEvent.status} on ${disallowedNetEvent.method} ${disallowedNetEvent.url}.`
+          : hasUncaughtPageError
+            ? `Uncaught page error: ${sr.pageErrors[0]}`
+            : hasSecurityErrorConsole
+              ? `Console SecurityError detected: ${sr.consoleErrors.find((c) => /SecurityError/i.test(c))}`
+              : hasEmptyDom
+                ? "Rendered page body was empty (0 visible characters)."
+                : hasBrokenImages
+                  ? `${sr.domSummary?.brokenImages} broken image(s) detected on rendered page.`
+                  : hasMissingInteractiveControls
+                    ? missingControls.length > 0
+                      ? `Missing required interactive control(s): ${missingControls.join(", ")}.`
+                      : `Missing required interactive controls (interactiveCount=${sr.domSummary?.interactiveCount ?? 0}).`
+                    : hasUnrenderedMath
+                      ? `Unrendered LaTeX delimiters detected: ${(sr.domSummary?.mathCheck?.unrenderedTokens ?? []).join(", ")}`
+                      : hasOverflow
+                        ? `Horizontal overflow detected (${sr.domSummary?.scrollWidth}px > ${sr.domSummary?.innerWidth}px) at ${sr.viewport}.`
+                        : undefined);
 
     const expected =
       wf?.expected_outcome || "Scenario completes cleanly without errors.";
@@ -1612,6 +1717,12 @@ export function buildFunctionalQaReport(input: {
               bodyTextLength: sr.domSummary.bodyTextLength,
               interactiveCount: sr.domSummary.interactiveCount,
               formCount: sr.domSummary.formCount,
+              ...(typeof sr.domSummary.brokenImages === "number"
+                ? { brokenImages: sr.domSummary.brokenImages }
+                : {}),
+              ...(sr.domSummary.missingControls && sr.domSummary.missingControls.length > 0
+                ? { missingControls: sr.domSummary.missingControls }
+                : {}),
               horizontalOverflow: sr.domSummary.horizontalOverflow,
               scrollWidth: sr.domSummary.scrollWidth,
               innerWidth: sr.domSummary.innerWidth,
@@ -2286,6 +2397,8 @@ export async function executeFunctionalQaSession(input: {
             route: wf.route || targetUrl,
             viewport: vpSpec,
             ...(wf.allowHttpStatuses ? { allowHttpStatuses: wf.allowHttpStatuses } : {}),
+            ...(wf.requiredSelectors ? { requiredSelectors: wf.requiredSelectors } : {}),
+            ...(typeof wf.minInteractiveCount === "number" ? { minInteractiveCount: wf.minInteractiveCount } : {}),
             steps: (wf.steps ?? []).map((st) => dataManager.interpolateValue(st)),
             captureScreenshotOnFailure: true,
           });

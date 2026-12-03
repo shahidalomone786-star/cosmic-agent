@@ -651,6 +651,8 @@ export interface ErenBrowserFunctionalQaScenarioInput {
   route?: string;
   viewport?: ErenViewportSpec;
   allowHttpStatuses?: number[];
+  requiredSelectors?: string[];
+  minInteractiveCount?: number;
   steps: ErenBrowserFunctionalQaStepInput[];
   captureScreenshotOnFailure?: boolean;
 }
@@ -687,6 +689,8 @@ export interface ErenBrowserFunctionalQaScenarioResult {
     bodyTextSnapshot: string;
     interactiveCount: number;
     formCount: number;
+    brokenImages?: number;
+    missingControls?: string[];
     horizontalOverflow: boolean;
     scrollWidth: number;
     innerWidth: number;
@@ -1545,7 +1549,8 @@ async function main() {
 
           finalUrl = page.url();
           const metrics = await readLayoutMetrics(page);
-          const pageStats = await page.evaluate(() => {
+          const reqSelectors = Array.isArray(sc.requiredSelectors) ? sc.requiredSelectors : [];
+          const pageStats = await page.evaluate((selectorsToCheck) => {
             const txt = document.body ? (document.body.innerText || "").trim() : "";
             const hasRenderedMath = document.querySelectorAll(".katex, .MathJax, mjx-container").length > 0;
             const visibleProseChunks = [];
@@ -1582,24 +1587,39 @@ async function main() {
                 }
               }
             }
+            const imgs = Array.from(document.querySelectorAll("img"));
+            const brokenImages = imgs.filter((img) => !img.complete || img.naturalWidth === 0).length;
+            const missingControls = [];
+            for (const sel of (Array.isArray(selectorsToCheck) ? selectorsToCheck : [])) {
+              if (typeof sel !== "string" || !sel.trim()) continue;
+              try {
+                if (!document.querySelector(sel)) missingControls.push(sel);
+              } catch {
+                missingControls.push(sel);
+              }
+            }
             return {
               title: document.title || "",
               bodyTextLength: txt.length,
               bodyTextSnapshot: txt.slice(0, 600),
               interactiveCount: document.querySelectorAll("button, a[href], input, select, textarea, [role='button']").length,
               formCount: document.querySelectorAll("form").length,
+              brokenImages,
+              missingControls,
               mathCheck: {
                 hasRenderedMath,
                 hasUnrenderedMath: unrenderedTokens.length > 0,
                 unrenderedTokens,
               },
             };
-          }).catch(() => ({
+          }, reqSelectors).catch(() => ({
             title: "",
             bodyTextLength: 0,
             bodyTextSnapshot: "",
             interactiveCount: 0,
             formCount: 0,
+            brokenImages: 0,
+            missingControls: [],
             mathCheck: { hasRenderedMath: false, hasUnrenderedMath: false, unrenderedTokens: [] },
           }));
           domSummary = {
@@ -1651,6 +1671,7 @@ async function main() {
           const failingNet = scNetwork.find((ev, i) => {
             if (!ev || ev.ok) return false;
             if (ev.status !== null && allowSet.has(ev.status)) return false;
+            if (/\\/favicon\\.ico(?:$|\\?)/i.test(ev.url) && (ev.status === 404 || ev.status === null)) return false;
             if ((ev.status === 401 || ev.status === 403) && i < lastAuthRecoveryIdx) return false;
             if (
               lastAuthRecoveryIdx === -1 &&
@@ -1660,7 +1681,20 @@ async function main() {
             ) {
               return false;
             }
-            return ev.resourceType === "xhr" || ev.resourceType === "fetch" || ev.resourceType === "document" || /\\/api\\//i.test(ev.url);
+            const isRequiredAsset =
+              ev.resourceType === "script" ||
+              ev.resourceType === "stylesheet" ||
+              ev.resourceType === "font" ||
+              ev.resourceType === "media" ||
+              ev.resourceType === "manifest" ||
+              (ev.resourceType === "image" && !/\\/favicon\\.ico(?:$|\\?)/i.test(ev.url));
+            return (
+              ev.resourceType === "xhr" ||
+              ev.resourceType === "fetch" ||
+              ev.resourceType === "document" ||
+              isRequiredAsset ||
+              /\\/api\\//i.test(ev.url)
+            );
           });
           if (failingNet) {
             scOk = false;
@@ -1671,6 +1705,25 @@ async function main() {
         if (scOk && domSummary.bodyTextLength === 0) {
           scOk = false;
           scError = "Rendered page body was empty (0 visible characters).";
+        }
+
+        if (scOk && (domSummary.brokenImages || 0) > 0) {
+          scOk = false;
+          scError = "Broken image(s) detected on rendered page (" + domSummary.brokenImages + ").";
+        }
+
+        if (scOk && Array.isArray(domSummary.missingControls) && domSummary.missingControls.length > 0) {
+          scOk = false;
+          scError = "Missing required interactive control(s): " + domSummary.missingControls.join(", ");
+        }
+
+        if (
+          scOk &&
+          ((typeof sc.minInteractiveCount === "number" && domSummary.interactiveCount < sc.minInteractiveCount) ||
+            ((sc.suite === "interactive_components" || sc.suite === "authentication") && domSummary.interactiveCount === 0))
+        ) {
+          scOk = false;
+          scError = "Missing required interactive controls (interactiveCount=" + domSummary.interactiveCount + ").";
         }
 
         if (scOk && domSummary.mathCheck && domSummary.mathCheck.hasUnrenderedMath) {
