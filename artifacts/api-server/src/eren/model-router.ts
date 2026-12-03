@@ -10,8 +10,17 @@ import {
   mobileAutonomyModelDecisionsTable,
   type ModelRoutingCategory,
 } from "@workspace/db";
-import { acquireKeyLease, resolveKeySource } from "../keys/user-key-pool";
-import { defaultErenGeminiClient, isGemmaModel } from "./eren-gemini-client";
+import { resolveKeySource } from "../keys/user-key-pool";
+import { KEY_VAULT_PROVIDERS, type KeyVaultProvider } from "../keys/key-vault-crypto";
+import { canAttemptModel, canAttemptProvider } from "../ai/provider-resilience";
+import {
+  ALL_MODELS,
+  describeModelForDiscovery,
+  getApprovedModel,
+} from "../ai/model-registry";
+import { parseProviderPrefixedModelId } from "../ai/provider-manager";
+import { isGemmaModel } from "./eren-gemini-client";
+import { defaultErenUniversalClient } from "./eren-universal-client";
 import type {
   ErenModelClient,
   ErenModelTurnRequest,
@@ -41,16 +50,41 @@ export type ModelTaskType =
   | "high_stakes_planning"
   | "complex_recovery"
   | "deep_browser_reasoning"
-  | "escalation";
+  | "escalation"
+  | "planning"
+  | "research"
+  | "coding"
+  | "tool_execution"
+  | "vision"
+  | "long_context_synthesis";
+
+export type ModelWorkloadKind =
+  | "planning"
+  | "research"
+  | "coding"
+  | "tool_execution"
+  | "vision"
+  | "long_context_synthesis";
 
 export interface ModelCapabilitySpec {
   modelId: string;
   apiModelId: string;
   displayName: string;
   category: ModelRoutingCategory;
-  provider: "gemini" | "gemma" | "fixture";
+  provider:
+    | "gemini"
+    | "gemma"
+    | "groq"
+    | "nvidia"
+    | "openai"
+    | "anthropic"
+    | "freellmapi"
+    | "omniroute"
+    | "universal"
+    | "fixture";
   supportsVision: boolean;
   supportsTools: boolean;
+  supportsParallelTools: boolean;
   supportsStructuredOutput: boolean;
   supportsBrowserInteraction: boolean;
   maxInputTokens: number;
@@ -122,7 +156,15 @@ export interface RoutedModelCallResult {
 }
 
 export interface RoutedModelAdapter {
-  provider: "gemini" | "gemma" | "fixture";
+  provider:
+    | "gemini"
+    | "gemma"
+    | "groq"
+    | "nvidia"
+    | "openai"
+    | "anthropic"
+    | "universal"
+    | "fixture";
   executeTurn(input: {
     spec: ModelCapabilitySpec;
     request: ErenModelTurnRequest;
@@ -210,6 +252,7 @@ export function buildModelCapabilityRegistry(): Record<
       provider: isGemma ? "gemma" : "gemini",
       supportsVision,
       supportsTools: reg?.supportsTools ?? true,
+      supportsParallelTools: true,
       supportsStructuredOutput: true,
       supportsBrowserInteraction: !isGemma,
       maxInputTokens: reg?.contextWindow ?? 128_000,
@@ -245,34 +288,101 @@ export function getCapabilitySpecForModelId(
     }
   }
   const reg = getFreeCodingModel(modelId);
-  if (!reg) return null;
-  const category: ModelRoutingCategory =
-    reg.family === "gemma-4"
-      ? "gemma"
-      : reg.tier === 2
-        ? "flash_lite"
-        : reg.id === DEFAULT_FLAGSHIP_MODEL_ID || reg.tier === 1
-          ? reg.supportsVision && reg.id.includes("flash") && reg.id !== "gemini-3.8-flash"
-            ? "vision"
-            : "advanced"
-          : "flash_lite";
-  const pricing = defaultPricingForCategory(category);
-  return {
-    modelId: reg.id,
-    apiModelId: reg.apiModelId,
-    displayName: reg.displayName,
-    category,
-    provider: reg.family === "gemma-4" ? "gemma" : "gemini",
-    supportsVision: reg.supportsVision,
-    supportsTools: reg.supportsTools,
-    supportsStructuredOutput: true,
-    supportsBrowserInteraction: reg.family !== "gemma-4",
-    maxInputTokens: reg.contextWindow,
-    maxPayloadTokens: Math.min(reg.contextWindow, 128_000),
-    stripSamplingParams: Boolean(reg.stripSamplingParams),
-    ...pricing,
-    tierPriority: category === "gemma" ? 1 : category === "flash_lite" ? 2 : category === "vision" ? 3 : 4,
-  };
+  if (reg) {
+    const category: ModelRoutingCategory =
+      reg.family === "gemma-4"
+        ? "gemma"
+        : reg.tier === 2
+          ? "flash_lite"
+          : reg.id === DEFAULT_FLAGSHIP_MODEL_ID || reg.tier === 1
+            ? reg.supportsVision && reg.id.includes("flash") && reg.id !== "gemini-3.8-flash"
+              ? "vision"
+              : "advanced"
+            : "flash_lite";
+    const pricing = defaultPricingForCategory(category);
+    return {
+      modelId: reg.id,
+      apiModelId: reg.apiModelId,
+      displayName: reg.displayName,
+      category,
+      provider: reg.family === "gemma-4" ? "gemma" : "gemini",
+      supportsVision: reg.supportsVision,
+      supportsTools: reg.supportsTools,
+      supportsParallelTools: true,
+      supportsStructuredOutput: true,
+      supportsBrowserInteraction: reg.family !== "gemma-4",
+      maxInputTokens: reg.contextWindow,
+      maxPayloadTokens: Math.min(reg.contextWindow, 128_000),
+      stripSamplingParams: Boolean(reg.stripSamplingParams),
+      ...pricing,
+      tierPriority: category === "gemma" ? 1 : category === "flash_lite" ? 2 : category === "vision" ? 3 : 4,
+    };
+  }
+
+  const prefixed = parseProviderPrefixedModelId(modelId);
+  const approved = getApprovedModel(prefixed ? prefixed.rawModelId : modelId);
+  if (approved && approved.provider !== "antigravity" && (!prefixed || approved.provider === prefixed.provider)) {
+    const supportsVision = Boolean(approved.supportsVision || approved.capabilities.includes("vision"));
+    const category: ModelRoutingCategory = supportsVision
+      ? "vision"
+      : approved.tier === 1
+        ? "advanced"
+        : "flash_lite";
+    const fallbackPricing = defaultPricingForCategory(category);
+    const inputMicroUsdPer1M =
+      typeof approved.pricing?.inputPerMillionUsd === "number"
+        ? Math.round(approved.pricing.inputPerMillionUsd * 1_000_000)
+        : fallbackPricing.inputMicroUsdPer1M;
+    const outputMicroUsdPer1M =
+      typeof approved.pricing?.outputPerMillionUsd === "number"
+        ? Math.round(approved.pricing.outputPerMillionUsd * 1_000_000)
+        : fallbackPricing.outputMicroUsdPer1M;
+    const contextWin = approved.contextWindow ?? 128_000;
+    return {
+      modelId: prefixed ? `${prefixed.provider}::${approved.id}` : approved.id,
+      apiModelId: approved.apiModelId ?? approved.id,
+      displayName: approved.displayName,
+      category,
+      provider: approved.provider,
+      supportsVision,
+      supportsTools: Boolean(approved.supportsTools),
+      supportsParallelTools: approved.supportsParallelTools ?? true,
+      supportsStructuredOutput: Boolean(approved.supportsStructuredOutput ?? approved.supportsTools),
+      supportsBrowserInteraction: supportsVision,
+      maxInputTokens: contextWin,
+      maxPayloadTokens: Math.min(contextWin, 128_000),
+      stripSamplingParams: false,
+      inputMicroUsdPer1M,
+      outputMicroUsdPer1M,
+      tierPriority: category === "vision" ? 3 : category === "advanced" ? 4 : 2,
+    };
+  }
+
+  if (prefixed) {
+    const described = describeModelForDiscovery(prefixed.provider, prefixed.rawModelId);
+    const category: ModelRoutingCategory = described.supportsVision ? "vision" : "flash_lite";
+    const pricing = defaultPricingForCategory(category);
+    const contextWin = described.contextWindow ?? 128_000;
+    return {
+      modelId: `${prefixed.provider}::${prefixed.rawModelId}`,
+      apiModelId: prefixed.rawModelId,
+      displayName: described.label || prefixed.rawModelId,
+      category,
+      provider: prefixed.provider,
+      supportsVision: Boolean(described.supportsVision),
+      supportsTools: Boolean(described.supportsTools),
+      supportsParallelTools: true,
+      supportsStructuredOutput: Boolean(described.supportsStructuredOutput),
+      supportsBrowserInteraction: Boolean(described.supportsVision),
+      maxInputTokens: contextWin,
+      maxPayloadTokens: Math.min(contextWin, 128_000),
+      stripSamplingParams: false,
+      ...pricing,
+      tierPriority: category === "vision" ? 3 : 2,
+    };
+  }
+
+  return null;
 }
 
 export function contentsContainImages(contents: GeminiContent[]): boolean {
@@ -342,6 +452,116 @@ export function checkModelCapabilityRequirements(
   return { ok: true };
 }
 
+export interface ErenModelSuitabilityAssessment {
+  modelId: string;
+  suitable: boolean;
+  severity: "none" | "advisory" | "warning";
+  message?: string;
+  reasons: string[];
+  recommendedModels: string[];
+}
+
+export function assessModelSuitabilityForEffort(input: {
+  modelId: string;
+  effortTier: "conversation" | "small_execution" | "standard_engineering" | "deep_engineering" | "long_horizon_engineering";
+  requiresVision?: boolean;
+  requiresTools?: boolean;
+  hasUiScope?: boolean;
+  hasDatabaseScope?: boolean;
+  allowModelFallback?: boolean;
+}): ErenModelSuitabilityAssessment {
+  const modelId = (input.modelId || "").trim();
+  if (!modelId || input.effortTier === "conversation" || input.effortTier === "small_execution") {
+    return {
+      modelId,
+      suitable: true,
+      severity: "none",
+      reasons: [],
+      recommendedModels: [],
+    };
+  }
+
+  const spec = getCapabilitySpecForModelId(modelId);
+  const reasons: string[] = [];
+  const registry = buildModelCapabilityRegistry();
+  const isDeepTier =
+    input.effortTier === "deep_engineering" || input.effortTier === "long_horizon_engineering";
+
+  if (!spec) {
+    return {
+      modelId,
+      suitable: !isDeepTier,
+      severity: isDeepTier ? "advisory" : "none",
+      reasons: isDeepTier
+        ? [`Model '${modelId}' has unverified capability metadata for deep engineering.`]
+        : [],
+      recommendedModels: [registry.advanced.modelId, registry.vision.modelId],
+      ...(isDeepTier
+        ? {
+            message: `Selected model '${modelId}' is not in the verified capability catalog; for complex deep engineering consider '${registry.advanced.modelId}'. Keeping your selected model.`,
+          }
+        : {}),
+    };
+  }
+
+  if (input.requiresTools && !spec.supportsTools) {
+    reasons.push(`Model '${spec.modelId}' does not support native tool/function calling.`);
+  }
+  if ((input.requiresVision || input.hasUiScope) && !spec.supportsVision) {
+    reasons.push(
+      `Model '${spec.modelId}' lacks multimodal vision input support for inspecting visual QA screenshots.`,
+    );
+  }
+  if (isDeepTier && spec.maxInputTokens < 64_000) {
+    reasons.push(
+      `Model '${spec.modelId}' has a compact context window (${spec.maxInputTokens} tokens); deep engineering workflows benefit from >= 64K tokens.`,
+    );
+  }
+  if (isDeepTier && (spec.category === "gemma" || spec.provider === "gemma" || /flash-lite|mini|7b|8b/i.test(spec.modelId))) {
+    reasons.push(
+      `Model '${spec.modelId}' is a lightweight/fast tier model; sustained multi-file architecture & verification may benefit from '${registry.advanced.modelId}'.`,
+    );
+  }
+
+  if (reasons.length === 0) {
+    return {
+      modelId: spec.modelId,
+      suitable: true,
+      severity: "none",
+      reasons: [],
+      recommendedModels: [],
+    };
+  }
+
+  const recommended = Array.from(
+    new Set(
+      [
+        input.hasUiScope || input.requiresVision ? registry.vision.modelId : registry.advanced.modelId,
+        registry.advanced.modelId,
+      ].filter((id) => id && id !== spec.modelId),
+    ),
+  );
+
+  const severity: "advisory" | "warning" =
+    reasons.some((r) => r.includes("does not support") || r.includes("compact context"))
+      ? "warning"
+      : "advisory";
+
+  const respectPolicy =
+    input.allowModelFallback === false
+      ? "Strict user model selection is active (no automatic switch performed)."
+      : "Respecting your selected model for foreground execution unless explicit escalation is triggered.";
+
+  return {
+    modelId: spec.modelId,
+    suitable: false,
+    severity,
+    message: `Capability advisory for '${spec.modelId}' on ${input.effortTier}: ${reasons.join(" ")} Recommended: ${recommended.join(", ")}. ${respectPolicy}`,
+    reasons,
+    recommendedModels: recommended,
+  };
+}
+
 function inferRequestedCategory(req: ModelRoutingRequest): {
   category: ModelRoutingCategory;
   reason: string;
@@ -369,6 +589,7 @@ function inferRequestedCategory(req: ModelRoutingRequest): {
 
   if (
     req.requiresVision ||
+    req.taskType === "vision" ||
     req.taskType === "screenshot_understanding" ||
     req.taskType === "visual_grounding" ||
     req.taskType === "ambiguous_ui_disambiguation" ||
@@ -386,11 +607,13 @@ function inferRequestedCategory(req: ModelRoutingRequest): {
     req.taskType === "high_stakes_planning" ||
     req.taskType === "complex_recovery" ||
     req.taskType === "deep_browser_reasoning" ||
+    req.taskType === "planning" ||
+    req.taskType === "long_context_synthesis" ||
     req.taskType === "escalation"
   ) {
     return {
       category: "advanced",
-      reason: `High-complexity or high-stakes task '${req.taskType}' routed to advanced Gemini.`,
+      reason: `High-complexity or high-stakes task '${req.taskType}' routed to advanced tier.`,
     };
   }
 
@@ -409,8 +632,106 @@ function inferRequestedCategory(req: ModelRoutingRequest): {
 
   return {
     category: "flash_lite",
-    reason: `Routine orchestration task '${req.taskType}' routed to Gemini Flash-Lite.`,
+    reason: `Routine orchestration task '${req.taskType}' routed to workhorse tier.`,
   };
+}
+
+export function selectCapableModelForWorkload(input: {
+  ownerId?: string;
+  workload: ModelWorkloadKind;
+  requiresVision?: boolean;
+  requiresTools?: boolean;
+  requiresStructuredOutput?: boolean;
+  minContextWindow?: number;
+  preferredModelId?: string;
+  allowModelFallback?: boolean;
+}): ModelCapabilitySpec {
+  const requiresVision = Boolean(input.requiresVision || input.workload === "vision");
+  const requiresTools = input.requiresTools ?? input.workload === "tool_execution";
+  const minContextWindow =
+    input.minContextWindow ??
+    (input.workload === "long_context_synthesis" ? 200_000 : 32_000);
+
+  if (input.preferredModelId?.trim()) {
+    const explicitSpec = getCapabilitySpecForModelId(input.preferredModelId.trim());
+    if (!explicitSpec) {
+      throw new ModelCapabilityError(
+        input.preferredModelId.trim(),
+        "Requested model is not in the approved model capability registry.",
+      );
+    }
+    const check = checkModelCapabilityRequirements(explicitSpec, {
+      requiresVision,
+      requiresTools,
+      requiresStructuredOutput: input.requiresStructuredOutput,
+      estimatedInputTokens: minContextWindow > explicitSpec.maxInputTokens ? minContextWindow : undefined,
+    });
+    if (check.ok) {
+      return explicitSpec;
+    }
+    if (input.allowModelFallback === false) {
+      throw new ModelCapabilityError(explicitSpec.modelId, check.reason!);
+    }
+  }
+
+  if (input.allowModelFallback === false && !input.preferredModelId?.trim()) {
+    throw new ModelCapabilityError(
+      "unspecified",
+      "Strict model policy enabled with no explicit model selected.",
+    );
+  }
+
+  const workloadTagMap: Record<ModelWorkloadKind, string[]> = {
+    planning: ["reasoning", "long_context"],
+    research: ["research", "long_context", "reasoning"],
+    coding: ["coding", "agentic_tools"],
+    tool_execution: ["agentic_tools", "coding"],
+    vision: ["vision", "multimodal"],
+    long_context_synthesis: ["long_context", "research"],
+  };
+  const desiredTags = workloadTagMap[input.workload] ?? ["coding"];
+  const keyVaultProviders = new Set(["gemini", "groq", "nvidia", "openai", "anthropic"]);
+
+  const candidates = ALL_MODELS.filter((m) => m.enabled && m.provider !== "antigravity")
+    .map((m) => ({ model: m, spec: getCapabilitySpecForModelId(m.id) }))
+    .filter((item): item is { model: typeof ALL_MODELS[number]; spec: ModelCapabilitySpec } => Boolean(item.spec))
+    .filter(({ spec }) => {
+      const check = checkModelCapabilityRequirements(spec, {
+        requiresVision,
+        requiresTools,
+        requiresStructuredOutput: input.requiresStructuredOutput,
+      });
+      if (!check.ok || spec.maxInputTokens < minContextWindow) return false;
+      if (keyVaultProviders.has(spec.provider)) {
+        const providerAttempt = canAttemptProvider(input.ownerId, spec.provider as KeyVaultProvider);
+        if (!providerAttempt.allowed) return false;
+        const modelAttempt = canAttemptModel(input.ownerId, spec.provider as KeyVaultProvider, spec.apiModelId);
+        if (!modelAttempt.allowed) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const aTagHits = desiredTags.filter((tag) => a.model.workloadTags?.includes(tag as never)).length;
+      const bTagHits = desiredTags.filter((tag) => b.model.workloadTags?.includes(tag as never)).length;
+      if (bTagHits !== aTagHits) return bTagHits - aTagHits;
+      if (Number(b.model.recommended) !== Number(a.model.recommended)) {
+        return Number(b.model.recommended) - Number(a.model.recommended);
+      }
+      return b.spec.maxInputTokens - a.spec.maxInputTokens;
+    });
+
+  if (candidates.length > 0) {
+    return candidates[0]!.spec;
+  }
+
+  const fallbackDecision = selectModelForTask({
+    taskType: input.workload,
+    requiresVision,
+    requiresTools,
+    requiresStructuredOutput: input.requiresStructuredOutput,
+    allowEscalation: input.allowModelFallback !== false,
+  });
+  return fallbackDecision.selectedSpec;
 }
 
 export function selectModelForTask(
@@ -561,11 +882,11 @@ export function selectModelForTask(
   };
 }
 
-export function createGeminiAndGemmaAdapter(
-  modelClient: ErenModelClient = defaultErenGeminiClient,
+export function createUniversalErenAdapter(
+  modelClient: ErenModelClient = defaultErenUniversalClient,
 ): RoutedModelAdapter {
   return {
-    provider: "gemini",
+    provider: "universal",
     async executeTurn({ spec, request }) {
       if (!spec.supportsVision && contentsContainImages(request.contents)) {
         throw new ModelCapabilityError(
@@ -575,11 +896,17 @@ export function createGeminiAndGemmaAdapter(
       }
       return modelClient.generateTurn({
         ...request,
-        model: spec.apiModelId,
+        model: spec.modelId,
         tools: spec.supportsTools ? request.tools : [],
       });
     },
   };
+}
+
+export function createGeminiAndGemmaAdapter(
+  modelClient: ErenModelClient = defaultErenUniversalClient,
+): RoutedModelAdapter {
+  return createUniversalErenAdapter(modelClient);
 }
 
 export async function recordModelRoutingDecision(input: {
@@ -633,7 +960,7 @@ export async function executeRoutedModelTurn(
     ...input,
     requiresVision: effectiveRequiresVision,
   });
-  const adapter = input.adapter ?? createGeminiAndGemmaAdapter();
+  const adapter = input.adapter ?? createUniversalErenAdapter();
 
   const candidateDecisions: ModelRoutingDecision[] = [primaryDecision];
   if (input.allowEscalation !== false) {
@@ -658,6 +985,17 @@ export async function executeRoutedModelTurn(
         estimatedInputTokens: input.estimatedInputTokens,
       });
       if (!capCheck.ok) continue;
+      if (
+        (altSpec.provider === "gemini" ||
+          altSpec.provider === "groq" ||
+          altSpec.provider === "nvidia" ||
+          altSpec.provider === "openai" ||
+          altSpec.provider === "anthropic") &&
+        (!canAttemptProvider(input.userId, altSpec.provider).allowed ||
+          !canAttemptModel(input.userId, altSpec.provider, altSpec.apiModelId).allowed)
+      ) {
+        continue;
+      }
       candidateDecisions.push({
         requestedCategory: primaryDecision.requestedCategory,
         selectedCategory: cat,
@@ -681,6 +1019,8 @@ export async function executeRoutedModelTurn(
           ...input.turnRequest,
           ownerId: input.turnRequest.ownerId ?? input.userId,
           model: decision.selectedSpec.apiModelId,
+          allowModelFallback: input.allowEscalation !== false,
+          strictModelPolicy: input.allowEscalation === false,
         },
       });
       const latencyMs = Math.max(0, Date.now() - startedAt);
@@ -825,10 +1165,29 @@ export function listAllSupportedModelCapabilities(): ModelCapabilitySpec[] {
   for (const reg of FREE_CODING_MODEL_REGISTRY) {
     if (!seen.has(reg.id)) {
       const spec = getCapabilitySpecForModelId(reg.id);
-      if (spec) byCat.push(spec);
+      if (spec) {
+        byCat.push(spec);
+        seen.add(spec.modelId);
+      }
+    }
+  }
+  for (const model of ALL_MODELS) {
+    if (model.provider === "antigravity" || seen.has(model.id)) continue;
+    const spec = getCapabilitySpecForModelId(model.id);
+    if (spec) {
+      byCat.push(spec);
+      seen.add(spec.modelId);
     }
   }
   return byCat;
+}
+
+export interface ProviderRuntimeReadinessEntry {
+  provider: KeyVaultProvider;
+  ready: boolean;
+  credentialSource: "user_vault" | "platform_env" | "none";
+  usableKeyCount: number;
+  circuitState: "closed" | "open" | "half_open";
 }
 
 export interface ModelRuntimeReadinessReport {
@@ -837,6 +1196,7 @@ export interface ModelRuntimeReadinessReport {
   credentialSource: "user_vault" | "platform_env" | "none";
   errorCode: "MISSING_MODEL_CREDENTIALS" | null;
   message: string;
+  providers?: Partial<Record<KeyVaultProvider, ProviderRuntimeReadinessEntry>>;
   tiers: Record<
     ModelRoutingCategory,
     {
@@ -849,46 +1209,68 @@ export interface ModelRuntimeReadinessReport {
 }
 
 /**
- * Runtime credential discovery for Eren / Phase 6B-6C models.
+ * Runtime credential discovery across all 5 AI providers (Gemini, Groq, NVIDIA NIM, OpenAI, Anthropic).
  * Never exposes or logs raw API keys; returns honest MISSING_MODEL_CREDENTIALS
- * when neither user vault nor platform Gemini credentials are usable.
+ * when neither user vault nor platform credentials are usable.
  */
 export async function checkModelRuntimeReadiness(
   userId?: string,
 ): Promise<ModelRuntimeReadinessReport> {
   const registry = buildModelCapabilityRegistry();
-  let hasCredentials = false;
-  let credentialSource: "user_vault" | "platform_env" | "none" = "none";
-  let detailMessage =
-    "Gemini / Gemma API credentials are not configured in user vault or server environment.";
+  const normalizedOwnerId = userId?.trim() || undefined;
+  const providerEntries: Partial<Record<KeyVaultProvider, ProviderRuntimeReadinessEntry>> = {};
+  const readyProviders: ProviderRuntimeReadinessEntry[] = [];
 
-  try {
-    const keySource = await resolveKeySource(userId?.trim() || undefined, "gemini");
-    const status = keySource.getStatus();
-    if (status.usableKeyCount > 0) {
-      hasCredentials = true;
-      credentialSource = keySource.isUserKeyPool ? "user_vault" : "platform_env";
-      detailMessage = `Model runtime ready (${status.usableKeyCount} usable Gemini key${
-        status.usableKeyCount === 1 ? "" : "s"
-      } via ${credentialSource}).`;
-    } else {
-      const probeLease = await acquireKeyLease(
-        keySource,
-        registry.flash_lite.apiModelId,
-      ).catch(() => undefined);
-      if (probeLease) {
-        hasCredentials = true;
-        credentialSource = keySource.isUserKeyPool ? "user_vault" : "platform_env";
-        detailMessage = `Model runtime ready via ${credentialSource}.`;
-      } else {
-        detailMessage =
-          "Gemini API keys are configured but currently unavailable or cooling down (MISSING_MODEL_CREDENTIALS).";
+  await Promise.all(
+    KEY_VAULT_PROVIDERS.map(async (provider) => {
+      try {
+        const keySource = await resolveKeySource(normalizedOwnerId, provider);
+        const status = keySource.getStatus();
+        const circuit = canAttemptProvider(normalizedOwnerId, provider);
+        const usableKeyCount = status.usableKeyCount;
+        const ready = usableKeyCount > 0 && circuit.allowed;
+        const entry: ProviderRuntimeReadinessEntry = {
+          provider,
+          ready,
+          credentialSource:
+            usableKeyCount > 0
+              ? keySource.isUserKeyPool
+                ? "user_vault"
+                : "platform_env"
+              : "none",
+          usableKeyCount,
+          circuitState: circuit.state,
+        };
+        providerEntries[provider] = entry;
+        if (ready) {
+          readyProviders.push(entry);
+        }
+      } catch {
+        providerEntries[provider] = {
+          provider,
+          ready: false,
+          credentialSource: "none",
+          usableKeyCount: 0,
+          circuitState: "closed",
+        };
       }
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Model credential check failed.";
-    detailMessage = `Model credentials unavailable: ${msg}`;
-  }
+    }),
+  );
+
+  const geminiEntry = providerEntries.gemini;
+  const hasCredentials = readyProviders.length > 0;
+  const credentialSource: "user_vault" | "platform_env" | "none" =
+    readyProviders.some((p) => p.credentialSource === "user_vault")
+      ? "user_vault"
+      : readyProviders.length > 0
+        ? "platform_env"
+        : "none";
+
+  const detailMessage = hasCredentials
+    ? `Model runtime ready (${readyProviders.map((p) => `${p.provider}:${p.usableKeyCount}`).join(", ")} via ${credentialSource}).`
+    : "No active AI provider API credentials are configured in user vault or server environment (MISSING_MODEL_CREDENTIALS).";
+
+  const geminiReady = Boolean(geminiEntry?.ready);
 
   return {
     available: hasCredentials,
@@ -896,30 +1278,31 @@ export async function checkModelRuntimeReadiness(
     credentialSource,
     errorCode: hasCredentials ? null : "MISSING_MODEL_CREDENTIALS",
     message: detailMessage,
+    providers: providerEntries,
     tiers: {
       gemma: {
         modelId: registry.gemma.modelId,
         apiModelId: registry.gemma.apiModelId,
         supportsVision: registry.gemma.supportsVision,
-        ready: hasCredentials,
+        ready: geminiReady || hasCredentials,
       },
       flash_lite: {
         modelId: registry.flash_lite.modelId,
         apiModelId: registry.flash_lite.apiModelId,
         supportsVision: registry.flash_lite.supportsVision,
-        ready: hasCredentials,
+        ready: geminiReady || hasCredentials,
       },
       vision: {
         modelId: registry.vision.modelId,
         apiModelId: registry.vision.apiModelId,
         supportsVision: registry.vision.supportsVision,
-        ready: hasCredentials,
+        ready: geminiReady || hasCredentials,
       },
       advanced: {
         modelId: registry.advanced.modelId,
         apiModelId: registry.advanced.apiModelId,
         supportsVision: registry.advanced.supportsVision,
-        ready: hasCredentials,
+        ready: geminiReady || hasCredentials,
       },
     },
   };

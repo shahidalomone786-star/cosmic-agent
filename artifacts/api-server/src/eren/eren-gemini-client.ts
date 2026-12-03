@@ -35,8 +35,122 @@ import type {
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 const REQUEST_TIMEOUT_MS = 45_000;
 const MAX_ATTEMPTS = 12;
+const DEFAULT_SINGLE_KEY_RETRY_LIMIT = 3;
 const RETRY_BASE_DELAY_MS = 25;
 const RETRY_MAX_DELAY_MS = 500;
+const MAX_INLINE_RETRY_AFTER_MS = 2_000;
+
+export function stripLeakedReasoningPrefixes(
+  text: string,
+  options?: { hasFunctionCalls?: boolean },
+): string {
+  if (!text) return "";
+  let cleaned = text
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, "")
+    .replace(/<thought\b[^>]*>[\s\S]*$/gi, "")
+    .trim();
+
+  if (!cleaned) return "";
+
+  const reasoningHeaderRe =
+    /^(?:thought|thinking\s+process|internal\s+reasoning)\s*(?::\s*|\r?\n)([\s\S]*)$/i;
+  const scratchpadCueRe =
+    /^(?:let\s+me|i\s+should|i\s+will|i['’]ll|first\b|checking\b|thinking\b|wait\b|okay\b|ok\b|we\s+need\s+to|the\s+user\b|step\s+\d+:)/i;
+
+  for (let pass = 0; pass < 4; pass += 1) {
+    const leakedHeaderMatch = cleaned.match(reasoningHeaderRe);
+    if (!leakedHeaderMatch) break;
+    const rest = (leakedHeaderMatch[1] ?? "").trim();
+    if (!rest) return "";
+
+    if (options?.hasFunctionCalls) {
+      const paragraphBreak = rest.search(/\r?\n\s*\r?\n/);
+      if (paragraphBreak === -1) return "";
+      cleaned = rest.slice(paragraphBreak).trim();
+      continue;
+    }
+
+    const paragraphBreak = rest.search(/\r?\n\s*\r?\n/);
+    if (paragraphBreak !== -1) {
+      const firstPara = rest.slice(0, paragraphBreak).trim();
+      const afterPara = rest.slice(paragraphBreak).trim();
+      if (afterPara && firstPara.length > 0) {
+        cleaned = afterPara;
+        continue;
+      }
+    }
+
+    // Handle single-newline separated reasoning line followed by real user summary line(s)
+    const lines = rest.split(/\r?\n/);
+    if (lines.length > 1) {
+      let dropIdx = 0;
+      while (dropIdx < lines.length - 1 && scratchpadCueRe.test(lines[dropIdx]!.trim())) {
+        dropIdx += 1;
+      }
+      if (dropIdx > 0) {
+        const remaining = lines.slice(dropIdx);
+        if (remaining.every((l) => !l.trim() || scratchpadCueRe.test(l.trim()))) {
+          return "";
+        }
+        cleaned = remaining.join("\n").trim();
+        continue;
+      }
+    }
+
+    // Single unseparated line (or unseparated lines with no scratchpad->summary boundary) after a `thought` header is leaked internal reasoning
+    return "";
+  }
+
+  // Also strip any trailing/embedded paragraph that begins with an explicit `thought\n` header
+  const embeddedThoughtIdx = cleaned.search(
+    /\r?\n\s*\r?\n\s*(?:thought|thinking\s+process|internal\s+reasoning)\s*(?::|\r?\n)/i,
+  );
+  if (embeddedThoughtIdx !== -1) {
+    cleaned = cleaned.slice(0, embeddedThoughtIdx).trim();
+  }
+
+  if (/^(?:thought|thinking\s+process|internal\s+reasoning)\b\s*(?::|\r?\n|$)/i.test(cleaned)) {
+    return "";
+  }
+
+  return cleaned;
+}
+
+export function sanitizeUserFacingModelText(
+  parts: GeminiPart[],
+  options?: { hasFunctionCalls?: boolean },
+): string {
+  const safeSegments: string[] = [];
+  for (const part of parts) {
+    if (!part || part.thought || typeof part.text !== "string") continue;
+    const stripped = stripLeakedReasoningPrefixes(part.text, options);
+    if (stripped) safeSegments.push(stripped);
+  }
+  return safeSegments.join("\n").trim();
+}
+
+export function computeJitteredBackoffDelayMs(input: {
+  attempt: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  retryAfterMs?: number;
+}): number {
+  const base = Math.max(1, Math.floor(input.baseDelayMs ?? RETRY_BASE_DELAY_MS));
+  const max = Math.max(base, Math.floor(input.maxDelayMs ?? RETRY_MAX_DELAY_MS));
+  const exp = Math.min(max, base * 2 ** Math.max(0, input.attempt));
+  const jitterFactor = 0.75 + Math.random() * 0.5;
+  const jittered = Math.min(max, Math.max(1, Math.round(exp * jitterFactor)));
+  if (
+    typeof input.retryAfterMs === "number" &&
+    Number.isFinite(input.retryAfterMs) &&
+    input.retryAfterMs > 0
+  ) {
+    const retryCap = input.maxDelayMs !== undefined ? max : Math.max(max, MAX_INLINE_RETRY_AFTER_MS);
+    return Math.min(retryCap, Math.max(jittered, Math.ceil(input.retryAfterMs)));
+  }
+  return jittered;
+}
 
 interface RawGeminiGenerateContentResponse {
   responseId?: string;
@@ -408,6 +522,7 @@ export function prepareErenModelRequest(input: {
   thinkingOptions?: GeminiThinkingOptions;
   responseMimeType?: string;
   temperature?: number;
+  allowEscalation?: boolean;
 }): PreparedErenModelRequest {
   const spec = getFreeCodingModel(input.model);
   const requestedModel = spec?.id ?? input.model;
@@ -454,6 +569,13 @@ export function prepareErenModelRequest(input: {
       }
 
       if (!fitted) {
+        if (input.allowEscalation === false) {
+          throw new GroqProviderError(
+            "context_limit",
+            `Payload (~${lastEstimate} tokens after compaction) exceeds ${spec?.displayName ?? requestedModel} 16K TPM safe threshold (${GEMMA_4_TPM_SAFE_THRESHOLD} tokens) and model escalation is disallowed by routing policy.`,
+            false,
+          );
+        }
         effectiveModel = DEFAULT_WORKHORSE_MODEL_ID;
         contentsToSend = structuredClone(input.contents);
         escalation = {
@@ -576,6 +698,11 @@ export class ErenGeminiClient implements ErenModelClient {
     thinkingOptions?: GeminiThinkingOptions;
     responseMimeType?: string;
     temperature?: number;
+    allowModelFallback?: boolean;
+    allowEscalation?: boolean;
+    strictModelPolicy?: boolean;
+    rateLimitBaseDelayMs?: number;
+    rateLimitMaxDelayMs?: number;
     onNarrationChunk?: (chunk: string) => void;
   }): Promise<ErenModelTurnResponse> {
     const keyManager = await resolveActiveKeyManager(
@@ -593,6 +720,11 @@ export class ErenGeminiClient implements ErenModelClient {
       );
     }
 
+    const allowEscalation =
+      input.allowEscalation !== false && input.strictModelPolicy !== true;
+    const allowFallback =
+      input.allowModelFallback !== false && input.strictModelPolicy !== true;
+
     const prepared = prepareErenModelRequest({
       model: input.model,
       systemInstruction: input.systemInstruction,
@@ -601,18 +733,25 @@ export class ErenGeminiClient implements ErenModelClient {
       thinkingOptions: input.thinkingOptions,
       responseMimeType: input.responseMimeType,
       temperature: input.temperature,
+      allowEscalation,
     });
 
-    const candidateModels = [
-      prepared.effectiveModel,
-      ...getSameTierFallbackModels(prepared.effectiveModel).map((m) => m.id),
-    ];
+    const candidateModels = allowFallback
+      ? [
+          prepared.effectiveModel,
+          ...getSameTierFallbackModels(prepared.effectiveModel).map((m) => m.id),
+        ]
+      : [prepared.effectiveModel];
 
-    const attemptLimit = Math.min(configured, MAX_ATTEMPTS);
+    const attemptLimit =
+      configured === 1 ? DEFAULT_SINGLE_KEY_RETRY_LIMIT : Math.min(configured, MAX_ATTEMPTS);
     let lastError: GroqProviderError | undefined;
     let lastRateLimitError: GroqProviderError | undefined;
     let sawRateLimitOrCooldown = false;
+    let maxCooldownRetryAfterMs = 0;
     let totalAttemptsMade = 0;
+    let failedAttempts = 0;
+    const retryDelaysMs: number[] = [];
 
     for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
       const candidateModelId = candidateModels[modelIdx]!;
@@ -657,16 +796,25 @@ export class ErenGeminiClient implements ErenModelClient {
         }
         const remainingBeforeAttempt = input.deadlineAt - Date.now();
         if (remainingBeforeAttempt <= 0) {
-          throw new GroqProviderError(
+          const timeoutErr = new GroqProviderError(
             "timeout",
             "Eren run exceeded its wall-clock deadline before calling the model.",
             false,
-          );
+          ) as GroqProviderError & { failedAttempts?: number };
+          timeoutErr.failedAttempts = failedAttempts;
+          throw timeoutErr;
         }
 
         const lease = await acquireKeyLease(keyManager, candidateModelId);
         if (!lease) {
           sawRateLimitOrCooldown = true;
+          const nextAvail = keyManager.getNextAvailableAt?.(candidateModelId);
+          if (typeof nextAvail === "number" && nextAvail > Date.now()) {
+            maxCooldownRetryAfterMs = Math.max(
+              maxCooldownRetryAfterMs,
+              nextAvail - Date.now(),
+            );
+          }
           moveToNextModel = true;
           break;
         }
@@ -775,6 +923,8 @@ export class ErenGeminiClient implements ErenModelClient {
             effectiveModel: candidateModelId,
             keyId: lease.id,
             keyLabel: lease.label,
+            ...(failedAttempts > 0 ? { failedAttempts, recoveryCalls: failedAttempts } : {}),
+            ...(retryDelaysMs.length > 0 ? { retryDelaysMs } : {}),
             ...(prepared.escalation ? { escalation: prepared.escalation } : {}),
             ...(fallback ? { fallback } : {}),
           };
@@ -782,6 +932,7 @@ export class ErenGeminiClient implements ErenModelClient {
           if (error instanceof DOMException && error.name === "AbortError") {
             throw error;
           }
+          failedAttempts += 1;
           const rawMsg =
             error instanceof Error ? error.message : "Gemini request failed.";
           lastError =
@@ -820,22 +971,48 @@ export class ErenGeminiClient implements ErenModelClient {
             "Eren Gemini key attempt failed",
           );
 
-          if (lastError.code === "rate_limited") {
+          if (lastError.code === "invalid_configuration") {
+            keyManager.markFailure(lease.id, true, metadata);
+            if (configured <= 1 || attempt + 1 >= attemptLimit) {
+              (lastError as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
+              throw lastError;
+            }
+            continue;
+          }
+          if (lastError.code === "model_unavailable") {
+            keyManager.recordAttempt?.(lease.id, metadata);
+            moveToNextModel = true;
+            break;
+          }
+
+          const hasInlineRetry = attempt + 1 < attemptLimit;
+          const canRetryInlineSingleKey =
+            configured === 1 &&
+            hasInlineRetry &&
+            lastError.retryable &&
+            (lastError.retryAfterMs == null || lastError.retryAfterMs <= MAX_INLINE_RETRY_AFTER_MS);
+
+          if (canRetryInlineSingleKey) {
+            if (lastError.code === "rate_limited") {
+              sawRateLimitOrCooldown = true;
+              lastRateLimitError = lastError;
+              if (typeof lastError.retryAfterMs === "number" && lastError.retryAfterMs > 0) {
+                maxCooldownRetryAfterMs = Math.max(maxCooldownRetryAfterMs, lastError.retryAfterMs);
+              }
+            }
+            keyManager.recordAttempt?.(lease.id, metadata);
+          } else if (lastError.code === "rate_limited") {
             sawRateLimitOrCooldown = true;
             lastRateLimitError = lastError;
+            if (typeof lastError.retryAfterMs === "number" && lastError.retryAfterMs > 0) {
+              maxCooldownRetryAfterMs = Math.max(maxCooldownRetryAfterMs, lastError.retryAfterMs);
+            }
             keyManager.markRateLimited(
               lease.id,
               metadata,
               candidateModelId,
               lastError.retryAfterMs,
             );
-          } else if (lastError.code === "invalid_configuration") {
-            sawRateLimitOrCooldown = true;
-            keyManager.markFailure(lease.id, true, metadata);
-          } else if (lastError.code === "model_unavailable") {
-            keyManager.recordAttempt?.(lease.id, metadata);
-            moveToNextModel = true;
-            break;
           } else if (lastError.retryable) {
             keyManager.markFailure(lease.id, false, metadata);
           } else {
@@ -843,33 +1020,45 @@ export class ErenGeminiClient implements ErenModelClient {
           }
 
           if (lastError.code === "timeout" && Date.now() >= input.deadlineAt) {
+            (lastError as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
             throw lastError;
           }
 
           const keySpecificFailure =
-            lastError.code === "invalid_configuration" ||
             lastError.code === "rate_limited" ||
             lastError.retryable;
-          if (!keySpecificFailure) throw lastError;
+          if (!keySpecificFailure) {
+            (lastError as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
+            throw lastError;
+          }
 
-          if (attempt + 1 < attemptLimit) {
-            const delayMs = Math.min(
-              RETRY_MAX_DELAY_MS,
-              RETRY_BASE_DELAY_MS * 2 ** attempt,
-            );
+          if (hasInlineRetry) {
+            const delayMs = computeJitteredBackoffDelayMs({
+              attempt,
+              baseDelayMs: input.rateLimitBaseDelayMs ?? RETRY_BASE_DELAY_MS,
+              ...(input.rateLimitMaxDelayMs !== undefined ? { maxDelayMs: input.rateLimitMaxDelayMs } : {}),
+              retryAfterMs:
+                lastError.retryAfterMs !== undefined
+                  ? Math.min(lastError.retryAfterMs, MAX_INLINE_RETRY_AFTER_MS)
+                  : undefined,
+            });
             if (Date.now() + delayMs >= input.deadlineAt) {
-              throw new GroqProviderError(
+              const timeoutErr = new GroqProviderError(
                 "timeout",
                 "Eren run exceeded its wall-clock deadline during provider retry.",
                 false,
-              );
+              ) as GroqProviderError & { failedAttempts?: number };
+              timeoutErr.failedAttempts = failedAttempts;
+              throw timeoutErr;
             }
-            await new Promise((r) => setTimeout(r, delayMs));
+            retryDelaysMs.push(delayMs);
+            await sleepWithSignal(delayMs, input.signal);
           }
         }
       }
 
       const allowFallbackToNextModel =
+        allowFallback &&
         (moveToNextModel ||
           lastError?.code === "rate_limited" ||
           lastError?.code === "model_unavailable" ||
@@ -882,6 +1071,11 @@ export class ErenGeminiClient implements ErenModelClient {
       }
     }
 
+    const effectiveRetryAfterMs =
+      maxCooldownRetryAfterMs > 0
+        ? maxCooldownRetryAfterMs
+        : lastRateLimitError?.retryAfterMs;
+
     if (
       keyManager.isUserKeyPool &&
       (!modelAttemptedAny(totalAttemptsMade, lastError) ||
@@ -889,14 +1083,35 @@ export class ErenGeminiClient implements ErenModelClient {
         lastError?.code === "rate_limited" ||
         lastError?.code === "invalid_configuration")
     ) {
-      throw new UserKeysExhaustedError();
+      const exhaustedErr = new UserKeysExhaustedError(undefined, effectiveRetryAfterMs);
+      exhaustedErr.failedAttempts = failedAttempts;
+      throw exhaustedErr;
     }
 
-    if (sawRateLimitOrCooldown && lastRateLimitError) {
-      throw lastRateLimitError;
+    if (sawRateLimitOrCooldown) {
+      const rateLimitErr =
+        lastRateLimitError
+          ? new GroqProviderError(
+              "rate_limited",
+              lastRateLimitError.message,
+              true,
+              lastRateLimitError.httpStatus,
+              lastRateLimitError.providerDetail,
+              effectiveRetryAfterMs ?? lastRateLimitError.retryAfterMs,
+            )
+          : new GroqProviderError(
+              "rate_limited",
+              `All configured Gemini keys are currently cooling down on '${prepared.effectiveModel}'.`,
+              true,
+              429,
+              undefined,
+              effectiveRetryAfterMs,
+            );
+      (rateLimitErr as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
+      throw rateLimitErr;
     }
 
-    throw (
+    const finalErr =
       lastError ??
       new GroqProviderError(
         "temporary_failure",
@@ -904,8 +1119,9 @@ export class ErenGeminiClient implements ErenModelClient {
           ? `All configured Gemini keys failed after ${totalAttemptsMade} attempt(s).`
           : "All configured Gemini keys are temporarily unavailable.",
         true,
-      )
-    );
+      );
+    (finalErr as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
+    throw finalErr;
   }
 
   async groundedSearch(input: {
@@ -914,6 +1130,7 @@ export class ErenGeminiClient implements ErenModelClient {
     deadlineAt?: number;
     ownerId?: string;
     signal?: AbortSignal;
+    allowModelFallback?: boolean;
   }): Promise<ErenWebSearchResult> {
     const keyManager = await resolveActiveKeyManager(
       input.ownerId,
@@ -932,22 +1149,28 @@ export class ErenGeminiClient implements ErenModelClient {
 
     const startSpec = getFreeCodingModel(input.model);
     const startModelId = startSpec?.id ?? input.model;
-    const rawCandidates = [
-      startModelId,
-      ...getSameTierFallbackModels(startModelId).map((m) => m.id),
-      ...(startSpec?.tier === 3 || startModelId.toLowerCase().includes("gemma")
-        ? [DEFAULT_WORKHORSE_MODEL_ID]
-        : []),
-    ];
+    const allowFallback = input.allowModelFallback !== false;
+    const rawCandidates = allowFallback
+      ? [
+          startModelId,
+          ...getSameTierFallbackModels(startModelId).map((m) => m.id),
+          ...(startSpec?.tier === 3 || startModelId.toLowerCase().includes("gemma")
+            ? [DEFAULT_WORKHORSE_MODEL_ID]
+            : []),
+        ]
+      : [startModelId];
     const candidateModels = [...new Set(rawCandidates)];
 
     const startedAt = Date.now();
     const deadlineAt = input.deadlineAt ?? startedAt + 20_000;
-    const attemptLimit = Math.min(configured, MAX_ATTEMPTS);
+    const attemptLimit =
+      configured === 1 ? DEFAULT_SINGLE_KEY_RETRY_LIMIT : Math.min(configured, MAX_ATTEMPTS);
     let lastError: GroqProviderError | undefined;
     let lastRateLimitError: GroqProviderError | undefined;
     let sawRateLimitOrCooldown = false;
+    let maxCooldownRetryAfterMs = 0;
     let totalAttemptsMade = 0;
+    let failedAttempts = 0;
 
     for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
       const candidateModelId = candidateModels[modelIdx]!;
@@ -961,16 +1184,22 @@ export class ErenGeminiClient implements ErenModelClient {
         }
         const remainingMs = deadlineAt - Date.now();
         if (remainingMs <= 0) {
-          throw new GroqProviderError(
+          const timeoutErr = new GroqProviderError(
             "timeout",
             "Gemini web_search exceeded its wall-clock deadline.",
             false,
-          );
+          ) as GroqProviderError & { failedAttempts?: number };
+          timeoutErr.failedAttempts = failedAttempts;
+          throw timeoutErr;
         }
 
         const lease = await acquireKeyLease(keyManager, candidateModelId);
         if (!lease) {
           sawRateLimitOrCooldown = true;
+          const nextAvail = keyManager.getNextAvailableAt?.(candidateModelId);
+          if (typeof nextAvail === "number" && nextAvail > Date.now()) {
+            maxCooldownRetryAfterMs = Math.max(maxCooldownRetryAfterMs, nextAvail - Date.now());
+          }
           moveToNextModel = true;
           break;
         }
@@ -1018,12 +1247,7 @@ export class ErenGeminiClient implements ErenModelClient {
           const raw = (await response.json()) as RawGeminiGenerateContentResponse;
           const candidate = raw.candidates?.[0];
           const answer = redactSecrets(
-            (candidate?.content?.parts ?? [])
-              .filter((p) => !p.thought && typeof p.text === "string")
-              .map((p) => p.text!.trim())
-              .filter(Boolean)
-              .join("\n")
-              .trim(),
+            sanitizeUserFacingModelText(candidate?.content?.parts ?? []),
             [lease.secret],
           );
 
@@ -1075,12 +1299,14 @@ export class ErenGeminiClient implements ErenModelClient {
             effectiveModel: candidateModelId,
             keyId: lease.id,
             keyLabel: lease.label,
+            ...(failedAttempts > 0 ? { failedAttempts } : {}),
             ...(fallback ? { fallback } : {}),
           };
         } catch (err) {
           if (input.signal?.aborted) {
             throw new DOMException("Eren web_search was cancelled.", "AbortError");
           }
+          failedAttempts += 1;
           if (err instanceof DOMException && err.name === "AbortError") {
             lastError = new GroqProviderError(
               "timeout",
@@ -1132,50 +1358,82 @@ export class ErenGeminiClient implements ErenModelClient {
             "Eren web_search key attempt failed",
           );
 
-          if (lastError.code === "rate_limited") {
+          if (lastError.code === "invalid_configuration") {
+            keyManager.markFailure(lease.id, true, metadata);
+            if (configured <= 1 || attempt + 1 >= attemptLimit) {
+              (lastError as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
+              throw lastError;
+            }
+            continue;
+          }
+          if (lastError.code === "model_unavailable") {
+            keyManager.recordAttempt?.(lease.id, metadata);
+            moveToNextModel = true;
+            break;
+          }
+
+          const hasInlineRetry = attempt + 1 < attemptLimit;
+          const canRetryInlineSingleKey =
+            configured === 1 &&
+            hasInlineRetry &&
+            lastError.retryable &&
+            (lastError.retryAfterMs == null || lastError.retryAfterMs <= MAX_INLINE_RETRY_AFTER_MS);
+
+          if (canRetryInlineSingleKey) {
+            if (lastError.code === "rate_limited") {
+              sawRateLimitOrCooldown = true;
+              lastRateLimitError = lastError;
+              if (typeof lastError.retryAfterMs === "number" && lastError.retryAfterMs > 0) {
+                maxCooldownRetryAfterMs = Math.max(maxCooldownRetryAfterMs, lastError.retryAfterMs);
+              }
+            }
+            keyManager.recordAttempt?.(lease.id, metadata);
+          } else if (lastError.code === "rate_limited") {
             sawRateLimitOrCooldown = true;
             lastRateLimitError = lastError;
+            if (typeof lastError.retryAfterMs === "number" && lastError.retryAfterMs > 0) {
+              maxCooldownRetryAfterMs = Math.max(maxCooldownRetryAfterMs, lastError.retryAfterMs);
+            }
             keyManager.markRateLimited(
               lease.id,
               metadata,
               candidateModelId,
               lastError.retryAfterMs,
             );
-          } else if (lastError.code === "invalid_configuration") {
-            sawRateLimitOrCooldown = true;
-            keyManager.markFailure(lease.id, true, metadata);
-          } else if (lastError.code === "model_unavailable") {
-            keyManager.recordAttempt?.(lease.id, metadata);
-            moveToNextModel = true;
-            break;
           } else if (lastError.retryable) {
             keyManager.markFailure(lease.id, false, metadata);
           } else {
             keyManager.recordAttempt?.(lease.id, metadata);
             // If Gemma or unsupported model rejects googleSearch tool (HTTP 400 provider_error), fall back across candidates
-            if (modelIdx + 1 < candidateModels.length) {
+            if (allowFallback && modelIdx + 1 < candidateModels.length) {
               moveToNextModel = true;
               break;
             }
           }
 
           if (lastError.code === "timeout" && Date.now() >= deadlineAt) {
+            (lastError as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
             throw lastError;
           }
 
           const keySpecificFailure =
-            lastError.code === "invalid_configuration" ||
             lastError.code === "rate_limited" ||
             lastError.retryable;
-          if (!keySpecificFailure) throw lastError;
+          if (!keySpecificFailure) {
+            (lastError as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
+            throw lastError;
+          }
 
-          if (attempt + 1 < attemptLimit) {
-            const delayMs = Math.min(
-              RETRY_MAX_DELAY_MS,
-              RETRY_BASE_DELAY_MS * 2 ** attempt,
-            );
+          if (hasInlineRetry) {
+            const delayMs = computeJitteredBackoffDelayMs({
+              attempt,
+              retryAfterMs:
+                lastError.retryAfterMs !== undefined
+                  ? Math.min(lastError.retryAfterMs, MAX_INLINE_RETRY_AFTER_MS)
+                  : undefined,
+            });
             if (Date.now() + delayMs < deadlineAt) {
-              await new Promise((r) => setTimeout(r, delayMs));
+              await sleepWithSignal(delayMs, input.signal);
             }
           }
         } finally {
@@ -1184,7 +1442,8 @@ export class ErenGeminiClient implements ErenModelClient {
         }
       }
 
-      const allowFallback =
+      const allowFallbackStep =
+        allowFallback &&
         (moveToNextModel ||
           lastError?.code === "rate_limited" ||
           lastError?.code === "model_unavailable" ||
@@ -1192,10 +1451,15 @@ export class ErenGeminiClient implements ErenModelClient {
           !modelAttempted) &&
         modelIdx + 1 < candidateModels.length;
 
-      if (!allowFallback) {
+      if (!allowFallbackStep) {
         break;
       }
     }
+
+    const effectiveRetryAfterMs =
+      maxCooldownRetryAfterMs > 0
+        ? maxCooldownRetryAfterMs
+        : lastRateLimitError?.retryAfterMs;
 
     if (
       keyManager.isUserKeyPool &&
@@ -1204,14 +1468,17 @@ export class ErenGeminiClient implements ErenModelClient {
         lastError?.code === "rate_limited" ||
         lastError?.code === "invalid_configuration")
     ) {
-      throw new UserKeysExhaustedError();
+      const exhaustedErr = new UserKeysExhaustedError(undefined, effectiveRetryAfterMs);
+      exhaustedErr.failedAttempts = failedAttempts;
+      throw exhaustedErr;
     }
 
     if (sawRateLimitOrCooldown && lastRateLimitError) {
+      (lastRateLimitError as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
       throw lastRateLimitError;
     }
 
-    throw (
+    const finalErr =
       lastError ??
       new GroqProviderError(
         "temporary_failure",
@@ -1219,8 +1486,9 @@ export class ErenGeminiClient implements ErenModelClient {
           ? `All configured Gemini keys failed web_search after ${totalAttemptsMade} attempt(s).`
           : "No Gemini API key currently available for grounded search.",
         true,
-      )
-    );
+      );
+    (finalErr as GroqProviderError & { failedAttempts?: number }).failedAttempts = failedAttempts;
+    throw finalErr;
   }
 
   private async buildHttpError(
@@ -1440,6 +1708,73 @@ function createGeminiStreamAccumulator(
   let promptFeedback: RawGeminiGenerateContentResponse["promptFeedback"];
   let usageMetadata: RawGeminiGenerateContentResponse["usageMetadata"];
 
+  // Stream-level leak shield: buffers only while leading text could still be a
+  // `<thought>...` or `thought\n` prefix, emitting normal prose chunks immediately.
+  let streamHeaderResolved = false;
+  let insideXmlThought = false;
+  let skippingThoughtLinePrefix = false;
+  let leadBuffer = "";
+
+  const emitCleanChunk = (rawChunk: string) => {
+    if (!onNarrationChunk || !rawChunk) return;
+    let toProcess = `${leadBuffer}${rawChunk}`;
+    leadBuffer = "";
+
+    if (!streamHeaderResolved) {
+      const trimmedLead = toProcess.trimStart().toLowerCase();
+      if (!trimmedLead) {
+        leadBuffer = toProcess;
+        return;
+      }
+      const candidates = ["<thought", "thought\n", "thought\r", "thought:", "thinking process", "internal reasoning"];
+      const couldMatchPrefix = candidates.some(
+        (c) => c.startsWith(trimmedLead) || trimmedLead.startsWith(c),
+      );
+      if (couldMatchPrefix && trimmedLead.length < 24 && !trimmedLead.includes("\n") && !trimmedLead.includes(":")) {
+        leadBuffer = toProcess;
+        return;
+      }
+      streamHeaderResolved = true;
+      if (/^\s*<thought\b/i.test(toProcess)) {
+        insideXmlThought = true;
+        toProcess = toProcess.replace(/^\s*<thought\b[^>]*>/i, "");
+      } else if (/^\s*(?:thought|thinking\s+process|internal\s+reasoning)\s*(?::|\r?\n)/i.test(toProcess)) {
+        skippingThoughtLinePrefix = true;
+        toProcess = toProcess.replace(
+          /^\s*(?:thought|thinking\s+process|internal\s+reasoning)\s*(?::|\r?\n)/i,
+          "",
+        );
+      }
+    }
+
+    if (insideXmlThought) {
+      const closeMatch = /<\/thought>/i.exec(toProcess);
+      if (!closeMatch) return;
+      insideXmlThought = false;
+      toProcess = toProcess.slice(closeMatch.index + closeMatch[0].length);
+    }
+
+    if (skippingThoughtLinePrefix) {
+      const paraBreak = /\r?\n\s*\r?\n/.exec(toProcess);
+      if (!paraBreak) {
+        leadBuffer = toProcess.slice(-8);
+        return;
+      }
+      skippingThoughtLinePrefix = false;
+      toProcess = toProcess.slice(paraBreak.index + paraBreak[0].length).trimStart();
+    }
+
+    const sanitized = toProcess
+      .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, "")
+      .replace(/<thought\b[^>]*>[\s\S]*$/gi, "");
+    if (!sanitized) return;
+    try {
+      onNarrationChunk(sanitized);
+    } catch {
+      // Never break LLM stream parsing if UI callback throws
+    }
+  };
+
   return {
     pushChunk(chunk: RawGeminiGenerateContentResponse) {
       if (!chunk || typeof chunk !== "object") return;
@@ -1492,11 +1827,7 @@ function createGeminiStreamAccumulator(
         if (typeof rawPart.text === "string" && !rawPart.inlineData) {
           const isThought = Boolean(rawPart.thought);
           if (!isThought && rawPart.text.length > 0 && onNarrationChunk) {
-            try {
-              onNarrationChunk(rawPart.text);
-            } catch {
-              // Never break LLM stream parsing if UI callback throws
-            }
+            emitCleanChunk(rawPart.text);
           }
 
           const prev = aggregatedParts[aggregatedParts.length - 1];
@@ -1525,6 +1856,17 @@ function createGeminiStreamAccumulator(
     },
 
     finalize(): RawGeminiGenerateContentResponse {
+      if (onNarrationChunk && leadBuffer && !streamHeaderResolved && !insideXmlThought && !skippingThoughtLinePrefix) {
+        const cleanedLead = stripLeakedReasoningPrefixes(leadBuffer);
+        leadBuffer = "";
+        if (cleanedLead) {
+          try {
+            onNarrationChunk(cleanedLead);
+          } catch {
+            // ignore
+          }
+        }
+      }
       return {
         ...(responseId ? { responseId } : {}),
         ...(modelVersion ? { modelVersion } : {}),
@@ -1555,6 +1897,15 @@ export async function parseGeminiSseStream(
 ): Promise<RawGeminiGenerateContentResponse> {
   const accumulator = createGeminiStreamAccumulator(options?.onNarrationChunk);
 
+  const handleParsedItem = (item: unknown) => {
+    if (!item || typeof item !== "object") return;
+    const maybeErr = (item as { error?: { code?: number; message?: string; status?: string } }).error;
+    if (maybeErr && typeof maybeErr === "object") {
+      throw classifySseStreamError(maybeErr);
+    }
+    accumulator.pushChunk(item as RawGeminiGenerateContentResponse);
+  };
+
   const processEventBlock = (rawBlock: string): void => {
     const dataLines: string[] = [];
     for (const rawLine of rawBlock.split("\n")) {
@@ -1568,19 +1919,22 @@ export async function parseGeminiSseStream(
     if (dataLines.length === 0) return;
     const payload = dataLines.join("\n").trim();
     if (!payload || payload === "[DONE]") return;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(payload) as
-        | RawGeminiGenerateContentResponse
-        | RawGeminiGenerateContentResponse[];
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          accumulator.pushChunk(item);
-        }
-      } else {
-        accumulator.pushChunk(parsed);
-      }
+      parsed = JSON.parse(payload);
     } catch {
-      // Ignore malformed/incomplete trailing keepalive frames
+      throw new GroqProviderError(
+        "incomplete_response",
+        "Gemini SSE stream contained a malformed JSON frame.",
+        true,
+      );
+    }
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        handleParsedItem(item);
+      }
+    } else {
+      handleParsedItem(parsed);
     }
   };
 
@@ -1631,15 +1985,18 @@ export async function parseGeminiSseStream(
       if (trailing.startsWith("data:")) {
         processEventBlock(trailing);
       } else if (trailing.startsWith("{") || trailing.startsWith("[")) {
+        let parsed: unknown;
         try {
-          const parsed = JSON.parse(trailing) as
-            | RawGeminiGenerateContentResponse
-            | RawGeminiGenerateContentResponse[];
-          for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
-            accumulator.pushChunk(item);
-          }
+          parsed = JSON.parse(trailing);
         } catch {
-          // ignore trailing non-JSON
+          throw new GroqProviderError(
+            "incomplete_response",
+            "Gemini SSE stream ended with an incomplete JSON payload.",
+            true,
+          );
+        }
+        for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+          handleParsedItem(item);
         }
       }
     }
@@ -1652,6 +2009,90 @@ export async function parseGeminiSseStream(
   }
 
   return accumulator.finalize();
+}
+
+function classifySseStreamError(errorPayload: {
+  code?: number;
+  message?: string;
+  status?: string;
+}): GroqProviderError {
+  const status = typeof errorPayload.code === "number" ? errorPayload.code : 500;
+  const rawMessage =
+    typeof errorPayload.message === "string"
+      ? errorPayload.message
+      : "Gemini stream returned an error payload.";
+  const safeDetail = redactSecrets(
+    rawMessage.replace(/(?:key|token|secret|password)\s*[=:]\s*\S+/gi, "[redacted]"),
+  ).slice(0, 240);
+  const isApiKeyInvalid = /API_KEY_INVALID|INVALID_API_KEY|API key not valid/i.test(rawMessage);
+  if (
+    status === 401 ||
+    isApiKeyInvalid ||
+    (status === 403 && !/(quota|rate limit|resource exhausted|capacity)/i.test(rawMessage))
+  ) {
+    return new GroqProviderError(
+      "invalid_configuration",
+      "Gemini provider configuration is invalid.",
+      false,
+      status,
+      safeDetail,
+    );
+  }
+  if (status === 404) {
+    return new GroqProviderError(
+      "model_unavailable",
+      "The requested Gemini model is unavailable.",
+      false,
+      status,
+      safeDetail,
+    );
+  }
+  if (status === 429 || (status === 403 && /(quota|rate limit|resource exhausted|capacity)/i.test(rawMessage))) {
+    return new GroqProviderError(
+      "rate_limited",
+      `Gemini rate limit exceeded (HTTP ${status})${safeDetail ? `: ${safeDetail}` : "."}`,
+      true,
+      status,
+      safeDetail,
+    );
+  }
+  if (status === 408 || status >= 500) {
+    return new GroqProviderError(
+      "temporary_failure",
+      `Gemini is temporarily unavailable (HTTP ${status})${safeDetail ? `: ${safeDetail}` : "."}`,
+      true,
+      status,
+      safeDetail,
+    );
+  }
+  return new GroqProviderError(
+    "provider_error",
+    `Gemini stream failed (HTTP ${status}): ${safeDetail || status}`,
+    false,
+    status,
+    safeDetail,
+  );
+}
+
+async function sleepWithSignal(
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException("Eren request was cancelled.", "AbortError");
+  }
+  if (delayMs <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Eren request was cancelled.", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function modelAttemptedAny(
