@@ -539,6 +539,82 @@ function createMockDb(): NodePgDatabase<typeof schema> {
               throw err;
             }
           }
+          if (tableName === "eren_background_continuations") {
+            const dup = rows.find((r) => r.idempotencyKey === item.idempotencyKey);
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_background_continuations_idem_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
+          if (tableName === "eren_background_steps") {
+            const dup = rows.find(
+              (r) => r.runId === item.runId && r.stepKey === item.stepKey,
+            );
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_background_steps_run_key_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
+          if (tableName === "eren_background_checkpoints") {
+            const dup = rows.find(
+              (r) => r.runId === item.runId && r.sequence === item.sequence,
+            );
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_background_checkpoints_run_seq_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
+          if (tableName === "eren_background_events") {
+            const dup = rows.find(
+              (r) => r.runId === item.runId && r.sequence === item.sequence,
+            );
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_background_events_run_seq_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
+          if (tableName === "eren_background_runs" && item.idempotencyKey != null) {
+            const dup = rows.find(
+              (r) =>
+                r.userId === item.userId &&
+                r.idempotencyKey != null &&
+                r.idempotencyKey === item.idempotencyKey,
+            );
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_background_runs_user_idem_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
+          if (tableName === "eren_background_artifacts" && item.idempotencyKey != null) {
+            const dup = rows.find(
+              (r) =>
+                r.runId === item.runId &&
+                r.idempotencyKey != null &&
+                r.idempotencyKey === item.idempotencyKey,
+            );
+            if (dup && !conflictSet && !ignoreConflict) {
+              const err: any = new Error(
+                "duplicate key value violates unique constraint eren_background_artifacts_run_idem_unique",
+              );
+              err.code = "23505";
+              throw err;
+            }
+          }
           if (tableName === "user_api_keys") {
             const dup = rows.find(
               (r) =>
@@ -587,6 +663,11 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 item.day &&
                 r.keyId === item.keyId &&
                 r.day === item.day) ||
+              (tableName === "provider_health_states" &&
+                item.ownerScope &&
+                item.provider &&
+                r.ownerScope === item.ownerScope &&
+                r.provider === item.provider) ||
               (tableName === "visual_asset_metadata" && item.assetId && r.assetId === item.assetId) ||
               (tableName === "visual_license_records" && item.assetId && r.assetId === item.assetId) ||
               (tableName === "visual_user_favorites" &&
@@ -673,7 +754,36 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 item.hostId &&
                 item.serial &&
                 r.hostId === item.hostId &&
-                r.serial === item.serial),
+                r.serial === item.serial) ||
+              (tableName === "eren_background_runs" &&
+                item.idempotencyKey != null &&
+                r.userId === item.userId &&
+                r.idempotencyKey === item.idempotencyKey) ||
+              (tableName === "eren_background_artifacts" &&
+                item.idempotencyKey != null &&
+                r.runId === item.runId &&
+                r.idempotencyKey === item.idempotencyKey) ||
+              (tableName === "eren_background_steps" &&
+                item.runId &&
+                item.stepKey &&
+                r.runId === item.runId &&
+                r.stepKey === item.stepKey) ||
+              (tableName === "eren_background_checkpoints" &&
+                item.runId &&
+                item.sequence !== undefined &&
+                r.runId === item.runId &&
+                r.sequence === item.sequence) ||
+              (tableName === "eren_background_events" &&
+                item.runId &&
+                item.sequence !== undefined &&
+                r.runId === item.runId &&
+                r.sequence === item.sequence) ||
+              (tableName === "eren_background_continuations" &&
+                item.idempotencyKey &&
+                r.idempotencyKey === item.idempotencyKey) ||
+              (tableName === "eren_worker_leases" &&
+                item.workerId &&
+                r.workerId === item.workerId),
           );
           if (existingIdx >= 0) {
             if (conflictSet) {
@@ -789,6 +899,8 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 "user_key_settings",
                 "user_key_events",
                 "user_key_daily_usage",
+                "provider_health_states",
+                "user_model_preferences",
                 "cloud_browser_timeline_events",
                 "cloud_browser_observations",
                 "cloud_browser_tabs",
@@ -819,6 +931,12 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                 "android_devices",
                 "android_device_hosts",
                 "android_pairing_codes",
+                "eren_background_continuations",
+                "eren_background_artifacts",
+                "eren_background_events",
+                "eren_background_checkpoints",
+                "eren_background_steps",
+                "eren_background_runs",
               ]) {
                 const childRows = tables.get(childTableName);
                 if (!childRows) continue;
@@ -826,6 +944,21 @@ function createMockDb(): NodePgDatabase<typeof schema> {
                   if (childRows[j]?.ownerId === del.id || childRows[j]?.userId === del.id) {
                     childRows.splice(j, 1);
                   }
+                }
+              }
+            }
+            if (tableName === "eren_background_runs" && del?.id) {
+              for (const childTableName of [
+                "eren_background_steps",
+                "eren_background_checkpoints",
+                "eren_background_events",
+                "eren_background_artifacts",
+                "eren_background_continuations",
+              ]) {
+                const childRows = tables.get(childTableName);
+                if (!childRows) continue;
+                for (let j = childRows.length - 1; j >= 0; j -= 1) {
+                  if (childRows[j]?.runId === del.id) childRows.splice(j, 1);
                 }
               }
             }
@@ -944,7 +1077,22 @@ function createMockDb(): NodePgDatabase<typeof schema> {
 
     execute: async () => ({ rows: [{ "?column?": 1 }], rowCount: 1 }),
     transaction: async (fn: (tx: any) => Promise<any>) => {
-      const run = txQueue.catch(() => undefined).then(() => fn(mock));
+      const run = txQueue.catch(() => undefined).then(async () => {
+        const snapshot = new Map<string, AnyRecord[]>();
+        for (const [tableName, tableRows] of tables.entries()) {
+          snapshot.set(tableName, structuredClone(tableRows));
+        }
+        try {
+          return await fn(mock);
+        } catch (err) {
+          tables.clear();
+          for (const [tableName, tableRows] of snapshot.entries()) {
+            tables.set(tableName, tableRows);
+          }
+          saveMockTables(tables);
+          throw err;
+        }
+      });
       txQueue = run;
       return run;
     },

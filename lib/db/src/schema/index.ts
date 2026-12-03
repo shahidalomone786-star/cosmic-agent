@@ -10,3 +10,4 @@ export * from "./cloud-browser";
 export * from "./personal-memory";
 export * from "./mcp";
 export * from "./android-host";
+export * from "./deepwork";
