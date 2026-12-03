@@ -80,7 +80,7 @@ type Snapshot = {
 type Session = {
   proposal: ChangeProposal;
   repository?: RepositoryRef;
-  provider?: "groq" | "gemini" | "freellmapi" | "omniroute";
+  provider?: "groq" | "gemini" | "nvidia" | "openai" | "anthropic" | "freellmapi" | "omniroute";
   snapshots: Snapshot[];
   applied: boolean;
   undoAvailable: boolean;
@@ -123,7 +123,7 @@ const sessionsCommands = [
 export function registerProposal(
   proposal: ChangeProposal,
   repository?: RepositoryRef,
-  provider?: "groq" | "gemini" | "freellmapi" | "omniroute",
+  provider?: "groq" | "gemini" | "nvidia" | "openai" | "anthropic" | "freellmapi" | "omniroute",
   workspaceRoot?: string,
   ownerId?: string,
   projectId?: string,
@@ -159,7 +159,7 @@ export function registerProposal(
 export function getRegisteredProposal(proposalId: string): {
   proposal: ChangeProposal;
   repository?: RepositoryRef;
-  provider?: "groq" | "gemini" | "freellmapi" | "omniroute";
+  provider?: "groq" | "gemini" | "nvidia" | "openai" | "anthropic" | "freellmapi" | "omniroute";
   workspaceRoot?: string;
   ownerId?: string;
   projectId?: string;

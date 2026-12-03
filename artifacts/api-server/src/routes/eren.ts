@@ -65,6 +65,20 @@ import {
   createAutonomousWorkflow,
 } from "../eren/workflows/workflow-orchestrator";
 import type { WorkflowDomain } from "../eren/workflows/types";
+import { getApprovedModel } from "../ai/model-registry";
+import { parseProviderPrefixedModelId } from "../ai/provider-manager";
+import { listOwnerKeys } from "../keys/key-vault-service";
+import {
+  cancelDeepWorkRunForUser,
+  getDeepWorkReportForUser,
+  getDeepWorkRunDetailForUser,
+  listDeepWorkRunsForUser,
+  pauseDeepWorkRunForUser,
+  resolveDeepWorkApprovalForUser,
+  resumeDeepWorkRunForUser,
+  subscribeDeepWorkRunEventsForUser,
+  updateDeepWorkBudgetForUser,
+} from "../eren/deepwork";
 
 const router: IRouter = Router();
 
@@ -77,24 +91,50 @@ function requireUserId(req: Request, res: Response): string | null {
   return userId;
 }
 
-function resolveRequestedErenModel(
+async function isSupportedUniversalModel(
+  trimmed: string,
+  ownerId: string,
+): Promise<{ ok: true; model: string } | { ok: false; error: string }> {
+  const freeSpec = getFreeCodingModel(trimmed);
+  if (freeSpec) {
+    return { ok: true, model: freeSpec.id };
+  }
+
+  const prefixed = parseProviderPrefixedModelId(trimmed);
+  if (prefixed) {
+    return { ok: true, model: `${prefixed.provider}::${prefixed.rawModelId}` };
+  }
+
+  const approved = getApprovedModel(trimmed);
+  if (approved && approved.provider !== "antigravity") {
+    return { ok: true, model: approved.id };
+  }
+
+  const ownerKeys = await listOwnerKeys(ownerId).catch(() => []);
+  for (const key of ownerKeys) {
+    if (key.status === "disabled" || key.status === "revoked") continue;
+    if (key.availableModels?.some((m) => m.id === trimmed)) {
+      return { ok: true, model: `${key.provider}::${trimmed}` };
+    }
+  }
+
+  return {
+    ok: false,
+    error: `Model '${trimmed}' is not in the approved AI model registry or your active discovered provider models.`,
+  };
+}
+
+async function resolveRequestedErenModel(
   raw: unknown,
-): { ok: true; model: string } | { ok: false; error: string } {
+  ownerId: string,
+): Promise<{ ok: true; model: string } | { ok: false; error: string }> {
   if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
     return { ok: true, model: EREN_DEFAULT_MODEL };
   }
   if (typeof raw !== "string") {
     return { ok: false, error: "Invalid model parameter: expected a string model ID." };
   }
-  const trimmed = raw.trim();
-  const spec = getFreeCodingModel(trimmed);
-  if (!spec) {
-    return {
-      ok: false,
-      error: `Model '${trimmed}' is not in the approved free coding model registry.`,
-    };
-  }
-  return { ok: true, model: spec.id };
+  return isSupportedUniversalModel(raw.trim(), ownerId);
 }
 
 type RouteStartOutcome = {
@@ -121,12 +161,23 @@ router.post("/eren/sessions", async (req, res) => {
         : typeof req.body?.goal === "string"
           ? req.body.goal.trim()
           : "";
-    const resolvedModel = resolveRequestedErenModel(req.body?.model);
+    const resolvedModel = await resolveRequestedErenModel(req.body?.model, userId);
     if (!resolvedModel.ok) {
       res.status(400).json({ error: resolvedModel.error, code: "invalid_model" });
       return;
     }
     const model = resolvedModel.model;
+    const rawSelectedModelId =
+      typeof req.body?.selectedModelId === "string" && req.body.selectedModelId.trim()
+        ? req.body.selectedModelId.trim()
+        : undefined;
+    const resolvedSelectedModel = rawSelectedModelId
+      ? await isSupportedUniversalModel(rawSelectedModelId, userId)
+      : null;
+    const selectedDeepWorkModelId =
+      resolvedSelectedModel && resolvedSelectedModel.ok
+        ? resolvedSelectedModel.model
+        : undefined;
     const clientRequestId =
       typeof req.body?.clientRequestId === "string" &&
       req.body.clientRequestId.trim()
@@ -292,6 +343,17 @@ router.post("/eren/sessions", async (req, res) => {
         return;
       }
 
+      const allowModelFallback = req.body?.allowModelFallback !== false;
+      const taskEffortOverride =
+        req.body?.taskEffortOverride === "conversation" ||
+        req.body?.taskEffortOverride === "small_execution" ||
+        req.body?.taskEffortOverride === "standard_engineering" ||
+        req.body?.taskEffortOverride === "deep_engineering" ||
+        req.body?.taskEffortOverride === "long_horizon_engineering"
+          ? req.body.taskEffortOverride
+          : undefined;
+      const strictQualityGate = req.body?.strictQualityGate === true ? true : undefined;
+
       const startedResult = await startErenSession({
         ownerId: userId,
         projectId,
@@ -299,10 +361,17 @@ router.post("/eren/sessions", async (req, res) => {
         turnOrder,
         task,
         model,
+        selectedDeepWorkModelId,
         priorTurns,
         priorDismissedPopupKeys: Array.from(priorDismissedKeys),
         clientRequestId,
-        config: { enableModelRouting: true },
+        config: {
+          enableModelRouting: allowModelFallback,
+          allowModelFallback,
+          ...(allowModelFallback ? {} : { allowModelEscalation: false }),
+          ...(taskEffortOverride ? { taskEffortOverride } : {}),
+          ...(strictQualityGate !== undefined ? { strictQualityGate } : {}),
+        },
       });
 
       const {
@@ -1804,6 +1873,302 @@ router.get("/eren/preview/diagnostics", async (req, res) => {
   } catch (error) {
     res.status(500).json({
       error: error instanceof Error ? error.message : "Failed to collect preview diagnostics.",
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Eren DeepWork Background Runs API (owner-scoped)
+// ---------------------------------------------------------------------------
+
+router.get("/eren/deepwork", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const conversationId =
+    typeof req.query.conversationId === "string" && req.query.conversationId.trim()
+      ? req.query.conversationId.trim()
+      : undefined;
+  const workspaceId =
+    typeof req.query.workspaceId === "string" && req.query.workspaceId.trim()
+      ? req.query.workspaceId.trim()
+      : undefined;
+  const limitRaw =
+    typeof req.query.limit === "string" ? Number(req.query.limit) : undefined;
+  const limit =
+    typeof limitRaw === "number" && Number.isFinite(limitRaw)
+      ? Math.max(1, Math.min(100, Math.floor(limitRaw)))
+      : 30;
+
+  try {
+    const runs = await listDeepWorkRunsForUser({
+      userId,
+      conversationId,
+      workspaceId,
+      limit,
+    });
+    res.status(200).json({ runs });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : "Failed to list DeepWork runs.",
+    });
+  }
+});
+
+router.get("/eren/deepwork/:runId", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  try {
+    const detail = await getDeepWorkRunDetailForUser(userId, req.params.runId);
+    if (!detail) {
+      res.status(404).json({ error: "DeepWork run not found." });
+      return;
+    }
+    res.status(200).json(detail);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : "Failed to load DeepWork run detail.",
+    });
+  }
+});
+
+router.get("/eren/deepwork/:runId/report", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  try {
+    const detail = await getDeepWorkRunDetailForUser(userId, req.params.runId);
+    if (!detail) {
+      res.status(404).json({ error: "DeepWork run not found." });
+      return;
+    }
+    const report = await getDeepWorkReportForUser(userId, req.params.runId);
+    res.status(200).json({
+      runId: detail.run.id,
+      status: detail.run.status,
+      reportVersion: detail.run.reportVersion,
+      report,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : "Failed to load DeepWork report.",
+    });
+  }
+});
+
+router.get("/eren/deepwork/:runId/events", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+
+  const afterSeqHeader = req.header("last-event-id") ?? req.query.afterSequence;
+  const afterSequence =
+    typeof afterSeqHeader === "string" && /^\d+$/.test(afterSeqHeader.trim())
+      ? Number(afterSeqHeader.trim())
+      : undefined;
+
+  let clientClosed = false;
+  req.on("close", () => {
+    clientClosed = true;
+  });
+
+  try {
+    const sub = await subscribeDeepWorkRunEventsForUser(
+      userId,
+      req.params.runId,
+      afterSequence,
+      (event) => {
+        if (clientClosed || res.writableEnded) return;
+        try {
+          const safeEvent = redactSecretsInObject(event);
+          res.write(`id: ${safeEvent.sequence}\n`);
+          res.write(`event: ${safeEvent.type}\n`);
+          res.write(`data: ${JSON.stringify(safeEvent)}\n\n`);
+        } catch {
+          // Ignore closed socket
+        }
+      },
+    );
+
+    if (!sub) {
+      if (!res.writableEnded) {
+        res.status(404).json({ error: "DeepWork run not found." });
+      }
+      return;
+    }
+
+    if (clientClosed || res.writableEnded) {
+      sub.unsubscribe();
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    for (const event of sub.replay) {
+      if (clientClosed || res.writableEnded) break;
+      const safeEvent = redactSecretsInObject(event);
+      res.write(`id: ${safeEvent.sequence}\n`);
+      res.write(`event: ${safeEvent.type}\n`);
+      res.write(`data: ${JSON.stringify(safeEvent)}\n\n`);
+    }
+
+    const pingTimer = setInterval(() => {
+      if (clientClosed || res.writableEnded) return;
+      try {
+        res.write(": ping\n\n");
+      } catch {
+        // Ignore closed socket
+      }
+    }, 15_000);
+    pingTimer.unref?.();
+
+    req.on("close", () => {
+      clientClosed = true;
+      clearInterval(pingTimer);
+      sub.unsubscribe();
+    });
+  } catch (err) {
+    if (!res.headersSent && !res.writableEnded) {
+      res.status(500).json({
+        error: redactSecrets(
+          err instanceof Error ? err.message : "Failed to subscribe to DeepWork events.",
+        ),
+      });
+    }
+  }
+});
+
+router.post("/eren/deepwork/:runId/pause", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  const reason =
+    typeof req.body?.reason === "string" && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : undefined;
+  try {
+    const run = await pauseDeepWorkRunForUser(userId, req.params.runId, reason);
+    if (!run) {
+      res.status(404).json({ error: "DeepWork run not found." });
+      return;
+    }
+    res.status(200).json({ run });
+  } catch (err) {
+    res.status(500).json({
+      error: redactSecrets(
+        err instanceof Error ? err.message : "Failed to pause DeepWork run.",
+      ),
+    });
+  }
+});
+
+router.post("/eren/deepwork/:runId/resume", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  try {
+    const run = await resumeDeepWorkRunForUser(userId, req.params.runId);
+    if (!run) {
+      res.status(404).json({ error: "DeepWork run not found." });
+      return;
+    }
+    res.status(200).json({ run });
+  } catch (err) {
+    res.status(500).json({
+      error: redactSecrets(
+        err instanceof Error ? err.message : "Failed to resume DeepWork run.",
+      ),
+    });
+  }
+});
+
+router.post("/eren/deepwork/:runId/cancel", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  const reason =
+    typeof req.body?.reason === "string" && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : undefined;
+  try {
+    const run = await cancelDeepWorkRunForUser(userId, req.params.runId, reason);
+    if (!run) {
+      res.status(404).json({ error: "DeepWork run not found." });
+      return;
+    }
+    res.status(200).json({ run });
+  } catch (err) {
+    res.status(500).json({
+      error: redactSecrets(
+        err instanceof Error ? err.message : "Failed to cancel DeepWork run.",
+      ),
+    });
+  }
+});
+
+router.patch("/eren/deepwork/:runId/budget", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  const patch = {
+    ...(typeof req.body?.maxDurationMs === "number"
+      ? { maxDurationMs: req.body.maxDurationMs }
+      : {}),
+    ...(typeof req.body?.maxTokens === "number"
+      ? { maxTokens: req.body.maxTokens }
+      : {}),
+    ...(typeof req.body?.maxSteps === "number"
+      ? { maxSteps: req.body.maxSteps }
+      : {}),
+    ...(typeof req.body?.maxCostUsd === "number"
+      ? { maxCostUsd: req.body.maxCostUsd }
+      : {}),
+  };
+  try {
+    const run = await updateDeepWorkBudgetForUser(userId, req.params.runId, patch);
+    if (!run) {
+      res.status(404).json({ error: "DeepWork run not found." });
+      return;
+    }
+    res.status(200).json({ run });
+  } catch (err) {
+    res.status(500).json({
+      error: redactSecrets(
+        err instanceof Error ? err.message : "Failed to update DeepWork budget.",
+      ),
+    });
+  }
+});
+
+router.post("/eren/deepwork/:runId/approve", async (req, res) => {
+  const userId = requireUserId(req, res);
+  if (!userId) return;
+  const decision =
+    req.body?.decision === "approved" || req.body?.decision === "rejected"
+      ? req.body.decision
+      : null;
+  if (!decision) {
+    res.status(400).json({ error: "decision must be 'approved' or 'rejected'." });
+    return;
+  }
+  const note =
+    typeof req.body?.note === "string" && req.body.note.trim()
+      ? req.body.note.trim()
+      : undefined;
+  try {
+    const run = await resolveDeepWorkApprovalForUser({
+      userId,
+      runId: req.params.runId,
+      decision,
+      note,
+    });
+    if (!run) {
+      res.status(404).json({ error: "DeepWork run not found." });
+      return;
+    }
+    res.status(200).json({ run });
+  } catch (err) {
+    res.status(500).json({
+      error: redactSecrets(
+        err instanceof Error ? err.message : "Failed to resolve DeepWork approval.",
+      ),
     });
   }
 });

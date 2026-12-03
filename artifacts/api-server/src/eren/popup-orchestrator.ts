@@ -64,6 +64,7 @@ export function popupDismissalKey(
     | "serverId"
     | "capabilityId"
     | "relatedTool"
+    | "paramsHash"
   >,
 ): string {
   if (popup.popupType === "question_popup" || popup.popupType === "visual_demo_popup") {
@@ -80,6 +81,9 @@ export function popupDismissalKey(
     popup.capabilityId ||
     popup.relatedTool ||
     "default";
+  if (popup.popupType === "permission_approval" && popup.paramsHash) {
+    return `${popup.popupType}:${scope.toLowerCase()}:${popup.paramsHash}`;
+  }
   return `${popup.popupType}:${scope.toLowerCase()}`;
 }
 
@@ -247,17 +251,19 @@ function getPopupTemplateDefaults(
   const providerLabel =
     opts.provider === "groq"
       ? "Groq"
-      : opts.provider === "openai"
-        ? "OpenAI"
-        : opts.provider === "anthropic"
-          ? "Anthropic"
-          : opts.provider === "google_workspace"
-            ? "Google Workspace"
-            : opts.provider === "instagram_professional"
-              ? "Instagram Professional"
-              : opts.provider === "github"
-                ? "GitHub"
-                : "Gemini";
+      : opts.provider === "nvidia"
+        ? "NVIDIA NIM"
+        : opts.provider === "openai"
+          ? "OpenAI"
+          : opts.provider === "anthropic"
+            ? "Anthropic"
+            : opts.provider === "google_workspace"
+              ? "Google Workspace"
+              : opts.provider === "instagram_professional"
+                ? "Instagram Professional"
+                : opts.provider === "github"
+                  ? "GitHub"
+                  : "Gemini";
 
   switch (popupType) {
     case "api_key_config":
@@ -281,8 +287,9 @@ function getPopupTemplateDefaults(
             options: [
               { value: "gemini", label: "Google Gemini" },
               { value: "groq", label: "Groq" },
+              { value: "nvidia", label: "NVIDIA NIM" },
               { value: "openai", label: "OpenAI" },
-              { value: "anthropic", label: "Anthropic" },
+              { value: "anthropic", label: "Anthropic Claude" },
             ],
           },
           {
@@ -326,6 +333,7 @@ function getPopupTemplateDefaults(
             options: [
               { value: "gemini", label: "Google Gemini (Flash / Pro / Vision)" },
               { value: "groq", label: "Groq Inference" },
+              { value: "nvidia", label: "NVIDIA NIM" },
               { value: "openai", label: "OpenAI" },
               { value: "anthropic", label: "Anthropic Claude" },
             ],
@@ -1293,11 +1301,19 @@ export async function getErenLiveStatusSnapshot(
 const INFORMATIONAL_OR_QUESTION_RE =
   /^\s*(?:what\s+is|what\s+are|how\s+does|how\s+do|why\s+does|why\s+do|explain|tell\s+me\s+about|describe|define|can\s+you\s+explain)\b/i;
 
+// Software-building / engineering task detector: mentioning OAuth, Webhook, MCP, Gmail, API keys, etc.
+// inside an application-building prompt must NOT open Cosmic configuration popups unless user explicitly commands it.
+const SOFTWARE_ENGINEERING_BUILD_RE =
+  /\b(?:build|create|implement|develop|design|scaffold|code|write|generate|make|refactor|fix|debug|test|simulate|inspect|audit|build\s+out)\b[^\n.!?]{0,160}\b(?:app|application|website|web\s*app|site|page|dashboard|portal|tool|service|server|backend|frontend|api|endpoint|route|webhook(?:\s+(?:receiver|endpoint|inspector|server|handler|simulator|app|application))?|oauth(?:\s+(?:flow|server|client|app|application|handler|endpoint|provider|system|login))?|mcp(?:\s+(?:server|client|inspector|app|application|library|sdk))?|sse|inspector|handler|client|component|widget|module|library|sdk|script|project|flow|system|database|auth(?:entication)?|shortener)\b/i;
+
+const EXPLICIT_POPUP_OR_ACCOUNT_CONNECT_COMMAND_RE =
+  /(?:\b(?:open|show|trigger|launch|display)\b[^\n.!?]{0,60}\b(?:pop[\s_-]?up|popup|modal|settings\s+(?:pop[\s_-]?up|popup)|pairing\s+(?:pop[\s_-]?up|popup)|config(?:uration)?\s+(?:pop[\s_-]?up|popup))\b|\b(?:connect|link|authorize|sign\s+in\s+to|authenticate|pair|rotate)\s+(?:my|our)\b|\b(?:add|paste|save|enter|update|configure|set\s*up|setup)\s+my\s+(?:(?:(?:google\s+)?gemini|groq|nvidia(?:\s+nim)?|openai|anthropic(?:\s+claude)?|claude)\s+(?:api[\s_-]?)?key|api[\s_-]?key|google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram(?:\s+professional)?|github|android(?:\s+(?:phone|device|emulator|host))?|mcp(?:\s+server)?)\b|\bui\s+me(?:in)?\b.*\bpop[\s_-]?up\b)/i;
+
 const EXPLICIT_API_KEY_REQUEST_RE =
-  /\b(?:add|connect|configure|set\s*up|setup|update|save|enter|rotate|use|paste)\s+(?:my\s+|an?\s+|new\s+)?(?:gemini\s+|groq\s+|openai\s+|anthropic\s+)?api[\s_-]?keys?\b|\bapi[\s_-]?key\s+(?:popup|modal|settings|config)\b/i;
+  /\b(?:add|connect|configure|set\s*up|setup|update|save|enter|rotate|use|paste)\s+(?:my\s+|an?\s+|new\s+)?(?:(?:(?:google\s+)?gemini|groq|nvidia(?:\s+nim)?|openai|anthropic(?:\s+claude)?|claude)\s+(?:api[\s_-]?)?key|api[\s_-]?keys?)\b|\bapi[\s_-]?key\s+(?:config(?:uration)?\s*)?(?:pop[\s_-]?up|popup|modal|settings|config(?:uration)?)\b|\b(?:open|show|launch|display)\b[^\n.!?]{0,50}\b(?:api[\s_-]?key|gemini\s+key|groq\s+key|nvidia\s+key|openai\s+key|anthropic\s+(?:claude\s+)?key|claude\s+key)\b[^\n.!?]{0,40}\b(?:pop[\s_-]?up|popup|modal|settings|config)\b/i;
 
 const EXPLICIT_GEMINI_OR_PROVIDER_REQUEST_RE =
-  /\b(?:connect|configure|set\s*up|setup|link|enable|add)\s+(?:my\s+|to\s+)?(?:gemini|groq|openai|anthropic|ai\s+(?:model|provider))\b/i;
+  /\b(?:connect|configure|set\s*up|setup|link|enable|add)\s+(?:my\s+)(?:(?:google\s+)?gemini|groq|nvidia(?:\s+nim)?|openai|anthropic(?:\s+claude)?|claude|ai\s+(?:model|provider))\b|\b(?:connect|link)\s+(?:to\s+)?(?:(?:google\s+)?gemini|groq|nvidia(?:\s+nim)?|openai|anthropic(?:\s+claude)?|claude|ai\s+(?:model|provider))\b/i;
 
 const EXPLICIT_ANDROID_PAIR_REQUEST_RE =
   /\b(?:pair|pairing|link|attach)\b.*\b(?:android(?:\s+(?:phone|device|emulator|host))?|phone|mobile\s+device)\b|\b(?:connect|set\s*up|setup)\s+(?:my\s+|an?\s+)?(?:android\s+(?:phone|device|emulator|host)|android\s+device\s+host)\b|\b(?:android(?:\s+device)?\s+pairing|live\s+cockpit\s*(?:->|to)?\s*android)\b.*\b(?:pop[\s_-]?up|popup|modal|open|show|kholo|dikhao|do)?\b|\b(?:open|show|trigger|kholo|dikhao)\b.*\b(?:android(?:\s+device)?\s+pairing|pairing\s+(?:pop[\s_-]?up|popup|modal))\b/i;
@@ -1331,17 +1347,19 @@ function inferPopupHintFromText(text: string): InferredPopupHint | null {
     };
   }
   if (
-    /\b(?:api[\s_-]?key|gemini\s+key|groq\s+key|openai\s+key|anthropic\s+key|key\s+vault)\b/i.test(
+    /\b(?:api[\s_-]?key|gemini\s+key|groq\s+key|nvidia\s+key|openai\s+key|anthropic\s+key|claude\s+key|key\s+vault)\b/i.test(
       clean,
     )
   ) {
     const provider = /\bgroq\b/i.test(clean)
       ? "groq"
-      : /\bopenai\b/i.test(clean)
-        ? "openai"
-        : /\banthropic|claude\b/i.test(clean)
-          ? "anthropic"
-          : "gemini";
+      : /\bnvidia|\bnim\b/i.test(clean)
+        ? "nvidia"
+        : /\bopenai\b/i.test(clean)
+          ? "openai"
+          : /\banthropic|claude\b/i.test(clean)
+            ? "anthropic"
+            : "gemini";
     return {
       popupType: "api_key_config",
       provider,
@@ -1430,10 +1448,10 @@ export function inferPopupTypeFromContext(input: {
 }
 
 const EXPLICIT_MCP_CONNECT_REQUEST_RE =
-  /\b(?:connect|add|configure|set\s*up|setup|register)\s+(?:an?\s+|my\s+)?mcp(?:\s+server)?\b/i;
+  /\b(?:connect|add|configure|set\s*up|setup|register|open)\s+(?:an?\s+|my\s+)?mcp(?:\s+server)?\b/i;
 
 const EXPLICIT_OAUTH_REQUEST_RE =
-  /\b(?:connect|authorize|link|sign\s+in|authenticate|set\s*up|setup)\s+(?:my\s+|with\s+)?(?:oauth|google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram\s+professional|github)\b/i;
+  /\b(?:connect|authorize|link|sign\s+in\s+to|authenticate)\s+(?:my\s+|with\s+)?(?:oauth|google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram\s+professional|github)\b|\b(?:set\s*up|setup|configure|open)\s+(?:my\s+)?(?:google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram\s+professional)\b(?:\s+(?:account|oauth|connection|integration|pop[\s_-]?up|popup))?|\b(?:open|show)\b[^\n.!?]{0,40}\boauth\b[^\n.!?]{0,30}\b(?:pop[\s_-]?up|popup)\b/i;
 
 const EXPLICIT_CLOUD_BROWSER_CONFIG_RE =
   /\b(?:configure|set\s*up|setup|launch|open)\s+(?:the\s+)?cloud\s+browser\b/i;
@@ -1445,13 +1463,13 @@ const EXPLICIT_FEATURE_SETTINGS_RE =
   /\b(?:open|change|update|configure)\s+(?:eren\s+)?(?:feature\s+settings|key\s+rotation\s+settings|fallback\s+settings)\b/i;
 
 const EXPLICIT_WORKFLOW_CONFIG_RE =
-  /\b(?:configure|set\s*up|setup)\s+(?:an?\s+)?(?:autonomous\s+)?workflow\b/i;
+  /\b(?:configure|set\s*up|setup)\s+(?:my\s+|the\s+)?(?:autonomous\s+)?workflow\s+(?:settings|config(?:uration)?|pop[\s_-]?up|popup)\b/i;
 
 const EXPLICIT_MCP_TASK_RE =
-  /\bmcp\s+(?:server|tool|integration)\b|\busing\s+mcp\b|\bvia\s+mcp\b/i;
+  /\b(?:using|via|from|on|with)\s+(?:my\s+)?mcp(?:\s+(?:server|tool|integration))?\b|\b(?:call|run|execute|invoke|use)\s+(?:an?\s+|my\s+)?mcp\s+tool\b/i;
 
 const EXPLICIT_OAUTH_TASK_RE =
-  /\b(?:google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram\s+professional|webhook)\b/i;
+  /\b(?:read|send|list|check|fetch|search|post|publish|reply|schedule|sync|access|check\s+my|open\s+my)\b[^\n.!?]{0,80}\b(?:my\s+)?(?:google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram\s+professional)\b|\b(?:on|in|from|to)\s+my\s+(?:google\s+workspace|gmail|google\s+drive|google\s+calendar|instagram\s+professional)\b/i;
 
 export async function evaluateContextualPopupForPrompt(input: {
   session: ErenSessionState;
@@ -1474,6 +1492,10 @@ export async function evaluateContextualPopupForPrompt(input: {
     return { queue: [] };
   }
 
+  const isPureEngineeringTask =
+    SOFTWARE_ENGINEERING_BUILD_RE.test(prompt) &&
+    !EXPLICIT_POPUP_OR_ACCOUNT_CONNECT_COMMAND_RE.test(prompt);
+
   const dismissed = new Set(session.dismissedPopupKeys ?? []);
   const liveStatus = await getErenLiveStatusSnapshot(userId);
   const queue: ErenPopupRequest[] = [];
@@ -1491,15 +1513,17 @@ export async function evaluateContextualPopupForPrompt(input: {
     queue.push(req);
   };
 
-  // 1. Explicit configuration/setup requests from user
-  if (EXPLICIT_API_KEY_REQUEST_RE.test(prompt)) {
+  // 1. Explicit configuration/setup requests from user (suppressed when prompt is purely describing software to build)
+  if (!isPureEngineeringTask && EXPLICIT_API_KEY_REQUEST_RE.test(prompt)) {
     const prov = /\bgroq\b/i.test(prompt)
       ? "groq"
-      : /\bopenai\b/i.test(prompt)
-        ? "openai"
-        : /\banthropic|claude\b/i.test(prompt)
-          ? "anthropic"
-          : "gemini";
+      : /\bnvidia|\bnim\b/i.test(prompt)
+        ? "nvidia"
+        : /\bopenai\b/i.test(prompt)
+          ? "openai"
+          : /\banthropic|claude\b/i.test(prompt)
+            ? "anthropic"
+            : "gemini";
     pushUnique(
       buildPopupRequest({
         popupType: "api_key_config",
@@ -1510,14 +1534,16 @@ export async function evaluateContextualPopupForPrompt(input: {
       true,
     );
     reasons.push(`Requesting secure ${prov.toUpperCase()} API key configuration popup in the UI.`);
-  } else if (EXPLICIT_GEMINI_OR_PROVIDER_REQUEST_RE.test(prompt)) {
+  } else if (!isPureEngineeringTask && EXPLICIT_GEMINI_OR_PROVIDER_REQUEST_RE.test(prompt)) {
     const prov = /\bgroq\b/i.test(prompt)
       ? "groq"
-      : /\bopenai\b/i.test(prompt)
-        ? "openai"
-        : /\banthropic|claude\b/i.test(prompt)
-          ? "anthropic"
-          : "gemini";
+      : /\bnvidia|\bnim\b/i.test(prompt)
+        ? "nvidia"
+        : /\bopenai\b/i.test(prompt)
+          ? "openai"
+          : /\banthropic|claude\b/i.test(prompt)
+            ? "anthropic"
+            : "gemini";
     pushUnique(
       buildPopupRequest({
         popupType: "ai_provider_connect",
@@ -1530,7 +1556,7 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push(`Requesting ${prov} provider connection popup in the UI.`);
   }
 
-  if (EXPLICIT_ANDROID_PAIR_REQUEST_RE.test(prompt)) {
+  if (!isPureEngineeringTask && EXPLICIT_ANDROID_PAIR_REQUEST_RE.test(prompt)) {
     pushUnique(
       buildPopupRequest({
         popupType: "android_device_pairing",
@@ -1545,7 +1571,7 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push("Requesting Android Device Host pairing popup in the UI.");
   }
 
-  if (EXPLICIT_MCP_CONNECT_REQUEST_RE.test(prompt)) {
+  if (!isPureEngineeringTask && EXPLICIT_MCP_CONNECT_REQUEST_RE.test(prompt)) {
     pushUnique(
       buildPopupRequest({
         popupType: "mcp_server_config",
@@ -1558,14 +1584,12 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push("Requesting MCP server configuration popup in the UI.");
   }
 
-  if (EXPLICIT_OAUTH_REQUEST_RE.test(prompt)) {
+  if (!isPureEngineeringTask && EXPLICIT_OAUTH_REQUEST_RE.test(prompt)) {
     const prov = /\binstagram/i.test(prompt)
       ? "instagram_professional"
       : /\bgithub\b/i.test(prompt)
         ? "github"
-        : /\bwebhook\b/i.test(prompt)
-          ? "webhook_official"
-          : "google_workspace";
+        : "google_workspace";
     const alreadyConnected =
       prov === "github"
         ? liveStatus.externalIntegrations.github.connected
@@ -1586,7 +1610,7 @@ export async function evaluateContextualPopupForPrompt(input: {
     }
   }
 
-  if (EXPLICIT_CLOUD_BROWSER_CONFIG_RE.test(prompt)) {
+  if (!isPureEngineeringTask && EXPLICIT_CLOUD_BROWSER_CONFIG_RE.test(prompt)) {
     pushUnique(
       buildPopupRequest({
         popupType: "cloud_browser_config",
@@ -1599,7 +1623,7 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push("Requesting Cloud Browser configuration popup in the UI.");
   }
 
-  if (EXPLICIT_DIAGNOSTICS_REQUEST_RE.test(prompt)) {
+  if (!isPureEngineeringTask && EXPLICIT_DIAGNOSTICS_REQUEST_RE.test(prompt)) {
     pushUnique(
       buildPopupRequest({
         popupType: "connection_diagnostics",
@@ -1616,7 +1640,7 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push("Requesting live connection diagnostics popup in the UI.");
   }
 
-  if (EXPLICIT_FEATURE_SETTINGS_RE.test(prompt)) {
+  if (!isPureEngineeringTask && EXPLICIT_FEATURE_SETTINGS_RE.test(prompt)) {
     pushUnique(
       buildPopupRequest({
         popupType: "feature_settings",
@@ -1629,7 +1653,7 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push("Requesting Eren feature settings popup in the UI.");
   }
 
-  if (EXPLICIT_WORKFLOW_CONFIG_RE.test(prompt)) {
+  if (!isPureEngineeringTask && EXPLICIT_WORKFLOW_CONFIG_RE.test(prompt)) {
     pushUnique(
       buildPopupRequest({
         popupType: "workflow_config",
@@ -1643,7 +1667,7 @@ export async function evaluateContextualPopupForPrompt(input: {
   }
 
   // 1b. Explicit generic UI popup request (e.g. "Ui me pop-up do", "open popup") inferred from prompt or prior conversation turns
-  if (queue.length === 0 && EXPLICIT_GENERIC_UI_POPUP_RE.test(prompt)) {
+  if (!isPureEngineeringTask && queue.length === 0 && EXPLICIT_GENERIC_UI_POPUP_RE.test(prompt)) {
     const inferred = inferPopupTypeFromContext({
       prompt,
       priorTurnsSummary: session.priorTurnsSummary,
@@ -1679,8 +1703,7 @@ export async function evaluateContextualPopupForPrompt(input: {
   if (
     shouldCheckAiCredentials &&
     !liveStatus.aiProviders.ready &&
-    !seenKeys.has("api_key_config:gemini") &&
-    !seenKeys.has("ai_provider_connect:gemini")
+    !queue.some((p) => p.popupType === "api_key_config" || p.popupType === "ai_provider_connect")
   ) {
     pushUnique(
       buildPopupRequest({
@@ -1688,7 +1711,7 @@ export async function evaluateContextualPopupForPrompt(input: {
         provider: "gemini",
         title: "AI Model Key Required to Continue",
         explanation:
-          "No active Gemini API key is configured for Eren yet. Add and verify your Gemini API key securely to continue your task automatically.",
+          "No active AI provider API key (Gemini, Groq, NVIDIA NIM, OpenAI, or Anthropic Claude) is configured for Eren yet. Add and verify a provider API key securely to continue your task automatically.",
         originalTaskId: session.id,
         triggerSource: "preflight",
       }),
@@ -1718,8 +1741,8 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push("No paired Android device is currently online.");
   }
 
-  // Explicit MCP task when 0 connected MCP servers exist
-  if (EXPLICIT_MCP_TASK_RE.test(prompt) && liveStatus.mcpServers.connected === 0) {
+  // Explicit MCP task when 0 connected MCP servers exist (only when actually using MCP, not building code)
+  if (!isPureEngineeringTask && EXPLICIT_MCP_TASK_RE.test(prompt) && liveStatus.mcpServers.connected === 0) {
     pushUnique(
       buildPopupRequest({
         popupType: "mcp_server_config",
@@ -1735,13 +1758,15 @@ export async function evaluateContextualPopupForPrompt(input: {
     reasons.push("No connected MCP server is available.");
   }
 
-  // Explicit official OAuth integration task when required integration isn't connected
-  if (EXPLICIT_OAUTH_TASK_RE.test(prompt) && !executionGate.isExplicitAndroidDeviceRequest) {
+  // Explicit official OAuth integration task when operating on user's real external account (not building code)
+  if (
+    !isPureEngineeringTask &&
+    EXPLICIT_OAUTH_TASK_RE.test(prompt) &&
+    !executionGate.isExplicitAndroidDeviceRequest
+  ) {
     const oauthProvider = /\binstagram/i.test(prompt)
       ? "instagram_professional"
-      : /\bwebhook\b/i.test(prompt)
-        ? "webhook_official"
-        : "google_workspace";
+      : "google_workspace";
     const connected = liveStatus.externalIntegrations.integrations.some(
       (i) => i.provider === oauthProvider && i.status === "connected" && i.eligible,
     );

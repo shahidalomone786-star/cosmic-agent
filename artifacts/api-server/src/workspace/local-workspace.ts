@@ -13,8 +13,8 @@ import {
   restoreWorkspaceFromDurableStoreIfNeeded,
 } from "./durable-workspace-store";
 
-const blocked = /(^|\/)(\.git|node_modules|\.env(?:\..*)?|secrets?|credentials?)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt)$/i;
-const protectedAuth = /(^|\/)(authStore|AuthContext)\.(ts|tsx|js|jsx)$/;
+const blocked =
+  /(^|\/)(\.git|node_modules|\.env(?:\..*)?|\.npmrc|\.netrc|\.aws|\.ssh|id_rsa(?:\..+)?|id_ed25519(?:\..+)?|secrets?|credentials?|(?:secrets?|credentials?|client[-_]?secret|service[-_]?account|auth[-_]?secret|private[-_]?key|keystore)(?:[._-][a-z0-9._-]+)?\.(?:json|ya?ml|toml|ini|txt|conf|cfg|xml|properties|env))(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt|jks)$/i;
 const binary = /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|woff2?|mp[34-9]|exe|dll|so|dylib)$/i;
 const disallowedAssetExtensions = /\.(exe|dll|so|dylib|bat|cmd|msi|com|scr|vbs|ps1|sh|bash|zsh)$/i;
 const ASSET_MIME_MAP: Record<string, string> = {
@@ -138,7 +138,6 @@ export function safeWorkspaceAssetRelative(input: string): string {
     path.isAbsolute(input) ||
     path.win32.isAbsolute(input) ||
     blocked.test(normalized) ||
-    protectedAuth.test(normalized) ||
     disallowedAssetExtensions.test(normalized)
   ) {
     throw new Error("Unsafe workspace asset path rejected.");
@@ -279,7 +278,7 @@ export async function assertWorkspacePath(base: string, relative: string, follow
 }
 
 function assertWritablePath(relative: string): void {
-  if (protectedAuth.test(relative)) throw new Error("Protected authentication paths cannot be changed.");
+  if (blocked.test(relative)) throw new Error("Protected secret or infrastructure paths cannot be changed.");
 }
 
 export async function searchWorkspace(userId: string, projectId: string, query: string): Promise<Array<{ path: string; line: number; context: string }>> {

@@ -9,6 +9,12 @@ import {
   startMobileAutonomyWorker,
   stopMobileAutonomyWorker,
 } from "./mobile-autonomy";
+import {
+  getDeepWorkWorkerHealthSnapshot,
+  recoverInterruptedDeepWorkOnStartup,
+  startDeepWorkWorker,
+  stopDeepWorkWorker,
+} from "./eren/deepwork";
 import { handleErenPreviewWebSocketUpgrade } from "./eren/eren-preview";
 import { stopAllRunningProcesses } from "./eren/eren-terminal";
 import { closeAllProjectDatabases } from "./eren/eren-db";
@@ -19,6 +25,7 @@ import path from "node:path";
 import type net from "node:net";
 import app, { setDevFrontendMiddleware } from "./app";
 import { logger } from "./lib/logger";
+import { registerDeepWorkWorkerHealthReader } from "./lib/runtime-metrics";
 import {
   proxyWebSocketUpgradeToCodeServer,
   stopAllCodeServerInstances,
@@ -118,6 +125,12 @@ const server = app.listen(port, "0.0.0.0", (err) => {
   void recoverInterruptedMobileAutonomyTasks().then(() => {
     if (process.env.NODE_ENV !== "test") {
       startMobileAutonomyWorker();
+    }
+  });
+  registerDeepWorkWorkerHealthReader(() => ({ ...getDeepWorkWorkerHealthSnapshot() }));
+  void recoverInterruptedDeepWorkOnStartup().then(() => {
+    if (process.env.NODE_ENV !== "test") {
+      void startDeepWorkWorker();
     }
   });
 });
@@ -248,11 +261,12 @@ const shutdown = async () => {
   shuttingDown = true;
   const forceExitTimer = setTimeout(() => {
     process.exit(0);
-  }, 2000);
+  }, 3500);
   forceExitTimer.unref();
 
   await devViteServer?.close().catch(() => undefined);
   await stopMobileAutonomyWorker().catch(() => undefined);
+  await stopDeepWorkWorker().catch(() => undefined);
   await defaultCloudBrowserManager.shutdownGracefully().catch(() => undefined);
   stopAllRunningProcesses();
   closeAllProjectDatabases();
