@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -71,7 +71,7 @@ test("REAL (Jail Break Test): Eren run_command blocks /etc/passwd, /root, /home,
   const rootA = await ensureWorkspace(ownerA, projA);
   const rootB = await ensureWorkspace(ownerB, projB);
   await writeWorkspaceFile(ownerA, projA, "hello.txt", "workspace-a-content\n");
-  await writeWorkspaceFile(ownerB, projB, "secret-canary.txt", `${canaryToken}\n`);
+  writeFileSync(path.join(rootB, "secret-canary.txt"), `${canaryToken}\n`, "utf8");
 
   // Seed Project B's ephemeral SQLite DB with sensitive tenant data
   await executeProjectSql(
