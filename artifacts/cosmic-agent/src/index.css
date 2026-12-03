@@ -12097,7 +12097,8 @@ html[data-theme="light"] .eren-live-viewport-stage {
 
 /* Add keys */
 .ak-provider-tabs {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 4px;
   border: 1px solid var(--line);
@@ -12110,18 +12111,24 @@ html[data-theme="light"] .eren-live-viewport-stage {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 7px 14px;
+  padding: 7px 12px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--muted);
   font-size: 12px;
   font-weight: 700;
+  cursor: pointer;
 }
 
 .ak-provider-tab.is-active {
   background: var(--surface-3);
   color: var(--text);
+}
+
+.ak-textarea-masked {
+  -webkit-text-security: disc;
+  text-security: disc;
 }
 
 .ak-add-form {
@@ -19743,7 +19750,290 @@ html[data-theme="light"] .speech-danger-btn {
   }
 }
 
+/* Phase 12B: Native Eren Universal Model Selector */
+.model-menu {
+  width: min(440px, calc(100vw - 32px));
+  max-height: min(560px, 72vh);
+  padding: 8px;
+}
 
+.model-menu-header {
+  position: sticky;
+  top: -8px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 4px 8px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  background: var(--material-floating-bg, #09090b);
+}
 
+.model-menu-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 
+.model-menu-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 
+.model-search-input {
+  width: 100%;
+  height: 30px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(24, 24, 27, 0.7);
+  color: var(--text);
+  font-size: 11px;
+  outline: none;
+}
+
+.model-search-input:focus {
+  border-color: var(--blue, #60a5fa);
+}
+
+.model-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.model-menu button.model-filter-chip,
+.model-menu button.model-probe-btn,
+.model-menu button.model-fallback-toggle,
+.model-menu button.model-detail-toggle {
+  width: auto;
+  min-height: 0;
+  height: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(39, 39, 43, 0.45);
+  color: var(--muted);
+  font: 10px/1 var(--font-code);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.model-menu button.model-filter-chip:hover,
+.model-menu button.model-probe-btn:hover,
+.model-menu button.model-fallback-toggle:hover,
+.model-menu button.model-detail-toggle:hover {
+  transform: none;
+  color: var(--text);
+  background: rgba(63, 63, 70, 0.6);
+  box-shadow: none;
+}
+
+.model-menu button.model-filter-chip.active,
+.model-menu button.model-fallback-toggle.active {
+  border-color: rgba(96, 165, 250, 0.55);
+  background: rgba(59, 130, 246, 0.16);
+  color: #e4e4e7;
+}
+
+.model-menu button.model-fallback-toggle.strict {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
+.model-health-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.model-health-dot.ready {
+  background: #34d399;
+}
+
+.model-health-dot.cooldown {
+  background: #f87171;
+}
+
+.model-health-dot.requires-key {
+  background: #71717a;
+}
+
+.model-option-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.model-option-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.model-option-row .model-option-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+}
+
+.model-menu button.model-detail-toggle {
+  flex: 0 0 24px;
+  justify-content: center;
+  padding: 0;
+  font-size: 12px;
+}
+
+.model-avail-badge {
+  padding: 2px 5px;
+  border-radius: 4px;
+  font: 9px/1.2 var(--font-code);
+  border: 1px solid var(--line);
+}
+
+.model-avail-badge.ready {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: rgba(16, 185, 129, 0.12);
+  color: #6ee7b7;
+}
+
+.model-avail-badge.unavailable {
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+}
+
+.model-avail-badge.neutral {
+  border-color: rgba(161, 161, 170, 0.3);
+  background: rgba(113, 113, 122, 0.12);
+  color: #a1a1aa;
+}
+
+.model-detail-panel {
+  margin: 2px 4px 6px 38px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(18, 18, 22, 0.72);
+  font-size: 10.5px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.model-detail-panel code {
+  font-family: var(--font-code);
+  font-size: 10px;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.model-detail-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 3px;
+}
+
+.model-empty-filter {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+html[data-theme="light"] .model-menu-header {
+  background: rgba(255, 255, 255, 0.96);
+}
+
+html[data-theme="light"] .model-search-input {
+  background: rgba(244, 244, 245, 0.9);
+  color: var(--text);
+}
+
+html[data-theme="light"] .model-menu button.model-filter-chip,
+html[data-theme="light"] .model-menu button.model-probe-btn,
+html[data-theme="light"] .model-menu button.model-fallback-toggle,
+html[data-theme="light"] .model-menu button.model-detail-toggle {
+  background: rgba(244, 244, 245, 0.85);
+  color: var(--muted);
+}
+
+html[data-theme="light"] .model-menu button.model-filter-chip.active,
+html[data-theme="light"] .model-menu button.model-fallback-toggle.active {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .model-menu button.model-fallback-toggle.strict {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+html[data-theme="light"] .model-avail-badge.ready {
+  color: #047857;
+}
+
+html[data-theme="light"] .model-avail-badge.unavailable {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .model-detail-panel {
+  background: rgba(244, 244, 245, 0.85);
+}
+
+@media (max-width: 767px) {
+  .composer-wrap .composer.composer-glass-shell > .composer-bottom-collapsible,
+  .composer-wrap .composer.composer-glass-shell .model-picker {
+    position: static;
+  }
+
+  .model-menu {
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 8px);
+    width: 100%;
+    max-width: 100%;
+    max-height: min(520px, max(200px, calc(100dvh - 296px)));
+    padding: 8px;
+    overflow-x: hidden;
+    transform-origin: bottom center;
+    box-sizing: border-box;
+  }
+
+  .model-menu-title-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .model-menu-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .model-option-row {
+    min-width: 0;
+  }
+
+  .model-option-btn {
+    padding: 8px 9px;
+    gap: 8px;
+  }
+
+  .model-option-meta {
+    flex-shrink: 0;
+    gap: 5px;
+    margin-left: 6px;
+  }
+
+  .model-detail-panel {
+    margin: 2px 2px 6px 10px;
+  }
+}

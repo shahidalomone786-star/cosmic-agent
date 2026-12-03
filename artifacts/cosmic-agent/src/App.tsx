@@ -1,12 +1,14 @@
 import { lazy, Suspense, type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import {
   type AiModel,
   type AgentSession,
   type ChangeExecutionResult,
   type ChangeProposal,
   type CommitResult,
+  type ProviderHealthSummaryItem,
   type PushResult,
+  getApiKeyProviders,
   useListAiModels,
   useListAiProviderStatuses,
   useRefreshAiModels,
@@ -170,19 +172,33 @@ type RufloClientSession = {
 type RufloConnectionState = 'connecting' | 'live' | 'reconnecting' | 'closed' | 'unauthorized';
 type SessionUser = { id: string; email: string };
 type GitHubStatus = { connected: boolean; status: 'connected' | 'invalid' | 'rate_limited' | 'unavailable' | 'not_connected'; lastValidatedAt?: string | null };
-
-const APPROVED_EREN_MODEL_IDS = new Set([
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
-  'gemini-3-flash',
-  'gemini-2.5-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-2.5-flash-lite',
-  'gemma-4-31b-it',
-  'gemma-4-26b-a4b-it',
-]);
+type UserModelPreferenceResponse = {
+  selectedModelId: string;
+  allowModelFallback: boolean;
+  preferredProviderFilter: string;
+  preferredCapabilities: string[];
+  updatedAt: string | null;
+};
+type CatalogProviderHealth = {
+  provider: string;
+  endpoint: string;
+  configuredKeyCount: number;
+  usableKeyCount: number;
+  credentialSource: 'user_vault' | 'platform_env' | 'none';
+  circuitState: 'closed' | 'open' | 'half_open';
+  status: 'ready' | 'limited' | 'cooldown' | 'requires_key' | 'unavailable';
+  lastCheckedAt: string | null;
+  lastErrorMessage: string | null;
+  verifiedModelCount: number;
+};
+type CatalogHealthResponse = {
+  checkedAt: string;
+  verificationTimestamp: string;
+  catalogStats?: {
+    totalSelectableProductionModels?: number;
+  };
+  providers: CatalogProviderHealth[];
+};
 
 const fallbackModels: AiModel[] = [
   { id: 'gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 1048576, enabled: true, recommended: true },
@@ -197,7 +213,29 @@ const fallbackModels: AiModel[] = [
   { id: 'gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B', provider: 'gemini', releaseStage: 'stable', capabilities: ['coding', 'fast', 'chat'], contextWindow: 131072, enabled: true, recommended: false },
   { id: 'openai/gpt-oss-120b', displayName: 'GPT OSS 120B', provider: 'groq', releaseStage: 'stable', capabilities: ['coding', 'reasoning'], contextWindow: 131072, enabled: true, recommended: true },
   { id: 'openai/gpt-oss-20b', displayName: 'GPT OSS 20B', provider: 'groq', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'fast'], contextWindow: 131072, enabled: true, recommended: false },
+  { id: 'nvidia/llama-3.1-nemotron-70b-instruct', displayName: 'Nemotron 70B Instruct', provider: 'nvidia', releaseStage: 'stable', capabilities: ['coding', 'reasoning'], contextWindow: 131072, enabled: true, recommended: true },
+  { id: 'meta/llama-3.3-70b-instruct', displayName: 'Llama 3.3 70B Instruct (NIM)', provider: 'nvidia', releaseStage: 'stable', capabilities: ['coding', 'reasoning'], contextWindow: 131072, enabled: true, recommended: false },
+  { id: 'qwen/qwen2.5-coder-32b-instruct', displayName: 'Qwen 2.5 Coder 32B (NIM)', provider: 'nvidia', releaseStage: 'stable', capabilities: ['coding', 'fast'], contextWindow: 32768, enabled: true, recommended: false },
+  { id: 'gpt-4.1', displayName: 'GPT-4.1', provider: 'openai', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'vision'], contextWindow: 1047576, enabled: true, recommended: true },
+  { id: 'gpt-4.1-mini', displayName: 'GPT-4.1 mini', provider: 'openai', releaseStage: 'stable', capabilities: ['coding', 'fast', 'vision'], contextWindow: 1047576, enabled: true, recommended: false },
+  { id: 'gpt-4o', displayName: 'GPT-4o', provider: 'openai', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'vision'], contextWindow: 128000, enabled: true, recommended: false },
+  { id: 'claude-sonnet-4-20250514', displayName: 'Claude Sonnet 4', provider: 'anthropic', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'vision'], contextWindow: 200000, enabled: true, recommended: true },
+  { id: 'claude-3-7-sonnet-20250219', displayName: 'Claude 3.7 Sonnet', provider: 'anthropic', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'vision'], contextWindow: 200000, enabled: true, recommended: false },
+  { id: 'claude-3-5-sonnet-20241022', displayName: 'Claude 3.5 Sonnet', provider: 'anthropic', releaseStage: 'stable', capabilities: ['coding', 'reasoning', 'vision'], contextWindow: 200000, enabled: true, recommended: false },
+  { id: 'claude-3-5-haiku-20241022', displayName: 'Claude 3.5 Haiku', provider: 'anthropic', releaseStage: 'stable', capabilities: ['coding', 'fast', 'vision'], contextWindow: 200000, enabled: true, recommended: false },
 ];
+
+const MODEL_PROVIDER_ORDER = ['gemini', 'groq', 'nvidia', 'openai', 'anthropic'] as const;
+const MODEL_PROVIDER_LABELS: Record<string, string> = {
+  gemini: 'Google Gemini',
+  groq: 'Groq',
+  nvidia: 'NVIDIA NIM',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic Claude',
+  freellmapi: 'FreeLLMAPI',
+  omniroute: 'OmniRoute',
+  antigravity: 'Antigravity',
+};
 const promptSuggestions = [
   ['Explain this code', 'Walk me through a piece of code and highlight the most important decisions.'],
   ['Help me build a React component', 'Help me build a polished, accessible React component from scratch.'],
@@ -444,8 +482,77 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     isLoading: gatewayStatusesLoading,
     isError: gatewayStatusesError,
   } = useListAiProviderStatuses();
+  const { data: vaultProvidersData, refetch: refetchVaultProviders } = useQuery({
+    queryKey: ['api-key-providers', user.id],
+    queryFn: () => getApiKeyProviders(),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const { data: catalogHealthData, refetch: refetchCatalogHealth } = useQuery({
+    queryKey: ['ai-models-health', user.id],
+    queryFn: () => apiJson<CatalogHealthResponse>('/api/ai/models/health'),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const { data: savedModelPref } = useQuery({
+    queryKey: ['user-model-preference', user.id],
+    queryFn: () => apiJson<UserModelPreferenceResponse>('/api/settings/model-preference'),
+    staleTime: 60_000,
+    retry: false,
+  });
   const refreshGatewayModelsMutation = useRefreshAiModels();
-  const models = providerModels?.filter((model) => model.enabled) ?? fallbackModels;
+  const vaultProviderMap = useMemo(() => {
+    const map = new Map<string, ProviderHealthSummaryItem>();
+    for (const item of vaultProvidersData?.providers ?? []) {
+      map.set(item.provider, item);
+    }
+    return map;
+  }, [vaultProvidersData]);
+  const catalogProviderHealthMap = useMemo(() => {
+    const map = new Map<string, CatalogProviderHealth>();
+    for (const item of catalogHealthData?.providers ?? []) {
+      map.set(item.provider, item);
+    }
+    return map;
+  }, [catalogHealthData]);
+  const models = useMemo(() => {
+    const baseModels =
+      providerModels?.filter(
+        (model) => model.enabled && model.capabilitiesVerified !== false,
+      ) ?? fallbackModels;
+    const byId = new Set(baseModels.map((model) => model.id));
+    const merged: AiModel[] = [...baseModels];
+    for (const providerSummary of vaultProvidersData?.providers ?? []) {
+      for (const discovered of providerSummary.availableModels ?? []) {
+        const rawId = discovered.id?.trim();
+        if (!rawId) continue;
+        const prefixedId = `${providerSummary.provider}::${rawId}`;
+        if (byId.has(rawId) || byId.has(prefixedId)) continue;
+        byId.add(prefixedId);
+        const caps: string[] = [];
+        if (discovered.supportsTools) caps.push('tools');
+        if (discovered.supportsVision) caps.push('vision');
+        if (discovered.supportsStructuredOutput) caps.push('json');
+        if (caps.length === 0) caps.push('text');
+        merged.push({
+          id: prefixedId,
+          displayName: discovered.label?.trim() || rawId,
+          provider: providerSummary.provider,
+          releaseStage: 'stable',
+          capabilities: caps,
+          contextWindow: typeof discovered.contextWindow === 'number' ? discovered.contextWindow : null,
+          supportsTools: Boolean(discovered.supportsTools),
+          supportsVision: Boolean(discovered.supportsVision),
+          supportsStructuredOutput: Boolean(discovered.supportsStructuredOutput),
+          availability: providerSummary.healthyKeyCount > 0 ? 'configured' : 'requires_key',
+          capabilitiesVerified: true,
+          enabled: true,
+          recommended: false,
+        });
+      }
+    }
+    return merged;
+  }, [providerModels, vaultProvidersData]);
   const conversationsKey = userStorageKey(user.id, 'conversations');
   const repositoryKey = userStorageKey(user.id, 'repository');
   const previewProposalKey = userStorageKey(user.id, 'preview-proposal-id');
@@ -457,12 +564,114 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
   const erenStorageKey = userStorageKey(user.id, `eren-session:${projectId}`);
   const [historyReady, setHistoryReady] = useState(false);
   const [selectedModelId, setSelectedModelId] = useState(fallbackModels[0].id);
+  const [allowModelFallback, setAllowModelFallback] = useState(true);
+  const [modelSearch, setModelSearch] = useState('');
+  const [modelProviderFilter, setModelProviderFilter] = useState<string>('all');
+  const [modelCapabilityFilters, setModelCapabilityFilters] = useState<string[]>([]);
+  const [expandedModelDetailId, setExpandedModelDetailId] = useState<string | null>(null);
+  const [probingModelId, setProbingModelId] = useState<string | null>(null);
+  const [preferenceHydrated, setPreferenceHydrated] = useState(false);
   const [draft, setDraft] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [toast, setToast] = useState('');
   const [modelOpen, setModelOpen] = useState(false);
+
+  const modelMatchesCapabilityFilter = (model: AiModel, cap: string): boolean => {
+    const caps = new Set(model.capabilities.map((c) => c.toLowerCase()));
+    const tags = new Set((model.workloadTags ?? []).map((t) => t.toLowerCase()));
+    const inputMods = new Set((model.inputModalities ?? []).map((m) => m.toLowerCase()));
+    switch (cap) {
+      case 'fast':
+        return caps.has('fast') || tags.has('fast_chat');
+      case 'reasoning':
+        return Boolean(model.supportsReasoning) || caps.has('reasoning') || tags.has('reasoning');
+      case 'coding':
+        return caps.has('coding') || tags.has('coding');
+      case 'vision':
+        return Boolean(model.supportsVision) || caps.has('vision') || inputMods.has('image');
+      case 'multimodal':
+        return (
+          Boolean(model.supportsVision) ||
+          inputMods.has('image') ||
+          inputMods.has('audio') ||
+          inputMods.has('video') ||
+          tags.has('multimodal')
+        );
+      default:
+        return caps.has(cap);
+    }
+  };
+
+  const filteredModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    return models.filter((model) => {
+      if (modelProviderFilter !== 'all' && model.provider !== modelProviderFilter) {
+        return false;
+      }
+      if (modelCapabilityFilters.length > 0) {
+        for (const cap of modelCapabilityFilters) {
+          if (!modelMatchesCapabilityFilter(model, cap)) return false;
+        }
+      }
+      if (!q) return true;
+      const haystack = [
+        model.displayName,
+        model.id,
+        model.apiModelId ?? '',
+        model.provider,
+        MODEL_PROVIDER_LABELS[model.provider] ?? '',
+        model.family ?? '',
+        ...model.capabilities,
+        ...(model.workloadTags ?? []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [models, modelProviderFilter, modelCapabilityFilters, modelSearch]);
+
+  const groupedModels = useMemo(() => {
+    const groups = new Map<string, AiModel[]>();
+    for (const model of filteredModels) {
+      const list = groups.get(model.provider) ?? [];
+      list.push(model);
+      groups.set(model.provider, list);
+    }
+    const orderedKeys = [
+      ...MODEL_PROVIDER_ORDER.filter((provider) => groups.has(provider)),
+      ...[...groups.keys()].filter(
+        (provider) => !(MODEL_PROVIDER_ORDER as readonly string[]).includes(provider),
+      ),
+    ];
+    return orderedKeys.map((provider) => ({
+      provider,
+      label: MODEL_PROVIDER_LABELS[provider] ?? provider,
+      health: vaultProviderMap.get(provider),
+      catalogHealth: catalogProviderHealthMap.get(provider),
+      models: groups.get(provider) ?? [],
+    }));
+  }, [filteredModels, vaultProviderMap, catalogProviderHealthMap]);
+
+  useEffect(() => {
+    setPreferenceHydrated(false);
+  }, [user.id]);
+
+  useEffect(() => {
+    if (!savedModelPref || preferenceHydrated) return;
+    if (savedModelPref.selectedModelId) {
+      setSelectedModelId(savedModelPref.selectedModelId);
+    }
+    setAllowModelFallback(savedModelPref.allowModelFallback);
+    if (savedModelPref.preferredProviderFilter) {
+      setModelProviderFilter(savedModelPref.preferredProviderFilter);
+    }
+    if (Array.isArray(savedModelPref.preferredCapabilities)) {
+      setModelCapabilityFilters(savedModelPref.preferredCapabilities);
+    }
+    setPreferenceHydrated(true);
+  }, [savedModelPref, preferenceHydrated]);
   const [composerMode, setComposerMode] = useState<ComposerMode>(() => {
     const saved = safeStorage.get(composerModeKey);
     if (saved === 'eren') {
@@ -1273,18 +1482,94 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
      setConversations((current) => { const next = current.filter((item) => item.id !== id); if (id === activeId) { setActiveId(next[0]?.id ?? ''); if (!next.length) setSelectedModelId(fallbackModels[0].id); } return next; });
       void apiJson(`/api/chat/conversations/${encodeURIComponent(id)}${projectQuery}`, { method: 'DELETE' }).catch((error) => notify(error instanceof Error ? error.message : 'Conversation could not be deleted.'));
   };
+  const persistModelPreference = async (next: {
+    selectedModelId: string;
+    allowModelFallback: boolean;
+    preferredProviderFilter: string;
+    preferredCapabilities: string[];
+  }) => {
+    try {
+      await apiJson<UserModelPreferenceResponse>('/api/settings/model-preference', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+    } catch {
+      // Keep local UI responsive even if preference write fails transiently
+    }
+  };
   const changeModel = (modelId: string) => {
     setSelectedModelId(modelId);
     if (active) updateActive((item) => ({ ...item, modelId }));
     setModelOpen(false);
+    void persistModelPreference({
+      selectedModelId: modelId,
+      allowModelFallback,
+      preferredProviderFilter: modelProviderFilter,
+      preferredCapabilities: modelCapabilityFilters,
+    });
+  };
+  const toggleAllowModelFallback = () => {
+    const nextFallback = !allowModelFallback;
+    setAllowModelFallback(nextFallback);
+    void persistModelPreference({
+      selectedModelId: selectedModel.id,
+      allowModelFallback: nextFallback,
+      preferredProviderFilter: modelProviderFilter,
+      preferredCapabilities: modelCapabilityFilters,
+    });
+  };
+  const selectProviderFilter = (provider: string) => {
+    setModelProviderFilter(provider);
+    void persistModelPreference({
+      selectedModelId: selectedModel.id,
+      allowModelFallback,
+      preferredProviderFilter: provider,
+      preferredCapabilities: modelCapabilityFilters,
+    });
+  };
+  const toggleCapabilityFilter = (cap: string) => {
+    const next = modelCapabilityFilters.includes(cap)
+      ? modelCapabilityFilters.filter((c) => c !== cap)
+      : [...modelCapabilityFilters, cap];
+    setModelCapabilityFilters(next);
+    void persistModelPreference({
+      selectedModelId: selectedModel.id,
+      allowModelFallback,
+      preferredProviderFilter: modelProviderFilter,
+      preferredCapabilities: next,
+    });
+  };
+  const probeCatalogOrModel = async (targetModelId?: string) => {
+    const probeKey = targetModelId ?? '__all__';
+    setProbingModelId(probeKey);
+    try {
+      const res = await apiJson<{ ok: boolean; detail: string; availability: string }>(
+        '/api/ai/models/probe',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(targetModelId ? { modelId: targetModelId } : {}),
+            livePing: true,
+          }),
+        },
+      );
+      await Promise.all([refetchModels(), refetchCatalogHealth(), refetchVaultProviders()]);
+      notify(res.detail);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Model availability probe failed.');
+    } finally {
+      setProbingModelId(null);
+    }
   };
   const refreshGatewayCatalogs = async () => {
     try {
       await refreshGatewayModelsMutation.mutateAsync();
-      await Promise.all([refetchModels(), refetchGatewayStatuses()]);
-      notify('Gateway model catalogs refreshed.');
+      await Promise.all([refetchModels(), refetchGatewayStatuses(), refetchVaultProviders(), refetchCatalogHealth()]);
+      notify('Provider and gateway model catalogs refreshed.');
     } catch {
-      notify('Could not refresh the gateway model catalogs. Check the server-side configuration and gateway status.');
+      notify('Could not refresh the model catalogs. Check the server-side configuration and gateway status.');
     }
   };
   const clearTransientExecutionState = () => {
@@ -1354,11 +1639,9 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
     erenClientRequestIdRef.current = clientRequestId;
 
     const erenModelId =
-      selectedModel.provider === 'gemini' && APPROVED_EREN_MODEL_IDS.has(selectedModel.id)
-        ? selectedModel.id
-        : (models.find((model) => model.id === 'gemini-3.5-flash-lite')?.id ??
-          models.find((model) => model.provider === 'gemini' && APPROVED_EREN_MODEL_IDS.has(model.id))?.id ??
-          'gemini-3.5-flash-lite');
+      selectedModel.id.trim() ||
+      models.find((model) => model.id === 'gemini-3.5-flash-lite')?.id ||
+      'gemini-3.5-flash-lite';
 
     try {
       const next = await apiJson<{
@@ -1375,6 +1658,8 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
           task: text,
           projectId,
           model: erenModelId,
+          selectedModelId: selectedModel.id,
+          allowModelFallback,
           clientRequestId,
           sourceSurface: 'website',
           ...(targetConvId ? { conversationId: targetConvId } : {}),
@@ -2173,70 +2458,277 @@ function Home({ user, onLogout, theme, onToggleTheme }: { user: SessionUser; onL
                    />
                    <div className="model-picker">
                      <button type="button" className="model-trigger" onClick={() => setModelOpen((open) => !open)} aria-haspopup="listbox" aria-expanded={modelOpen}><ProviderIcon provider={selectedModel.provider} modelId={selectedModel.id} size={14} colored /><span>{selectedModel.displayName}</span><AppIcon name="chrome.expand" size={14} /></button>
-                     {modelOpen && <div className="model-menu">
-                       <section className="model-gateway-status" aria-label="Gateway status">
-                         <div className="model-gateway-status-heading">
-                           <strong>Gateway status</strong>
-                           <button
-                             type="button"
-                             aria-label="Refresh gateway model catalogs"
-                             title="Refresh gateway model catalogs"
-                             disabled={refreshGatewayModelsMutation.isPending}
-                             onClick={() => void refreshGatewayCatalogs()}
-                           >
-                             {refreshGatewayModelsMutation.isPending
-                               ? <AnimatedIcon name="chrome.refresh" state="running" mode="loop" size={13} />
-                               : <AppIcon name="chrome.refresh" size={13} />}
-                           </button>
-                         </div>
-                         {gatewayStatuses?.map((status) => <div className="model-gateway-row" key={status.provider}>
-                           <span className="model-gateway-row-title">
-                             <strong>{status.displayName}</strong>
-                             <em className={status.available ? 'ready' : 'unavailable'}>
-                               {status.available ? 'Ready' : status.configured ? 'Limited' : 'Not configured'}
-                             </em>
-                           </span>
-                           <small>{status.message} · {status.modelCount} {status.modelCount === 1 ? 'model' : 'models'}</small>
-                         </div>)}
-                         {gatewayStatusesLoading && <small>Checking gateway configuration…</small>}
-                         {gatewayStatusesError && <small>Gateway status is unavailable.</small>}
-                       </section>
-                       <div className="model-choice-list" role="listbox" aria-label="AI models">
-                         {models.map((model) => {
-                           const isSelected = model.id === selectedModel.id;
-                           const ctx = model.contextWindow ?? 0;
-                           const contextStr = ctx >= 1_000_000
-                             ? `${Math.round(ctx / 1000) / 1000}M ctx`
-                             : ctx > 0
-                             ? `${Math.round(ctx / 1024)}k ctx`
-                             : '';
-                           return (
+                     {modelOpen && <div className="model-menu" data-testid="eren-model-selector-menu">
+                       <div className="model-menu-header">
+                         <div className="model-menu-title-row">
+                           <strong>Model Catalog ({filteredModels.length}/{models.length})</strong>
+                           <div className="model-menu-actions">
                              <button
                                type="button"
-                               role="option"
-                               aria-selected={isSelected}
-                               className={`model-option-btn ${isSelected ? 'selected' : ''}`}
-                               key={model.id}
-                               onClick={() => changeModel(model.id)}
+                               role="switch"
+                               aria-checked={allowModelFallback}
+                               className={`model-fallback-toggle ${allowModelFallback ? 'active' : 'strict'}`}
+                               onClick={toggleAllowModelFallback}
+                               title={
+                                 allowModelFallback
+                                   ? 'Fallback routing allowed when model lacks required capability or hits quota'
+                                   : 'Strict mode: never silently switch away from selected model'
+                               }
                              >
-                               <span className="model-option-icon">
-                                 <ProviderIcon provider={model.provider} modelId={model.id} size={15} colored />
-                               </span>
-                               <span className="model-option-info">
-                                 <strong>{model.displayName}</strong>
-                                 <small>{model.provider} · {contextStr} · {model.capabilities.join(', ')}</small>
-                               </span>
-                               <span className="model-option-meta">
-                                 {model.id.includes('argon') || (model.provider === 'gemini' && model.displayName.toLowerCase().includes('pro')) ? (
-                                   <em className="paid-slower-badge" style={{ fontSize: '10px', opacity: 0.75, marginRight: '4px' }}>paid/slower</em>
-                                 ) : null}
-                                 {model.releaseStage === 'preview' && <em>Preview</em>}
-                                 {isSelected && <AppIcon name="chrome.check" size={14} />}
-                               </span>
+                               {allowModelFallback ? 'Fallback: On' : 'Strict Model'}
                              </button>
+                             <button
+                               type="button"
+                               className="model-probe-btn"
+                               disabled={probingModelId === '__all__'}
+                               onClick={() => void probeCatalogOrModel()}
+                               title="Run live availability probe on configured providers"
+                             >
+                               {probingModelId === '__all__' ? 'Probing…' : 'Probe'}
+                             </button>
+                             <button
+                               type="button"
+                               className="model-probe-btn"
+                               aria-label="Refresh model catalogs"
+                               title="Refresh model catalogs"
+                               disabled={refreshGatewayModelsMutation.isPending}
+                               onClick={() => void refreshGatewayCatalogs()}
+                             >
+                               {refreshGatewayModelsMutation.isPending
+                                 ? <AnimatedIcon name="chrome.refresh" state="running" mode="loop" size={12} />
+                                 : <AppIcon name="chrome.refresh" size={12} />}
+                             </button>
+                           </div>
+                         </div>
+                         <input
+                           type="search"
+                           className="model-search-input"
+                           value={modelSearch}
+                           onChange={(e) => setModelSearch(e.target.value)}
+                           placeholder={`Search ${models.length} verified models…`}
+                           aria-label="Search verified models"
+                         />
+                         <div className="model-filter-row" role="group" aria-label="Filter by provider">
+                           <button
+                             type="button"
+                             className={`model-filter-chip ${modelProviderFilter === 'all' ? 'active' : ''}`}
+                             onClick={() => selectProviderFilter('all')}
+                           >
+                             All
+                           </button>
+                           {MODEL_PROVIDER_ORDER.map((providerKey) => {
+                             const pHealth = catalogProviderHealthMap.get(providerKey);
+                             const dotClass =
+                               pHealth?.status === 'ready'
+                                 ? 'ready'
+                                 : pHealth?.status === 'cooldown' || pHealth?.status === 'unavailable'
+                                   ? 'cooldown'
+                                   : 'requires-key';
+                             return (
+                               <button
+                                 type="button"
+                                 key={providerKey}
+                                 className={`model-filter-chip ${modelProviderFilter === providerKey ? 'active' : ''}`}
+                                 onClick={() => selectProviderFilter(providerKey)}
+                               >
+                                 <span className={`model-health-dot ${dotClass}`} aria-hidden="true" />
+                                 <span>{providerKey === 'nvidia' ? 'NIM' : providerKey === 'anthropic' ? 'Claude' : providerKey === 'openai' ? 'OpenAI' : providerKey === 'gemini' ? 'Gemini' : 'Groq'}</span>
+                               </button>
+                             );
+                           })}
+                         </div>
+                         <div className="model-filter-row" role="group" aria-label="Filter by capability">
+                           {([
+                             ['fast', 'Fast'],
+                             ['reasoning', 'Reasoning'],
+                             ['coding', 'Coding'],
+                             ['vision', 'Vision'],
+                             ['multimodal', 'Multimodal'],
+                           ] as const).map(([capKey, capLabel]) => (
+                             <button
+                               type="button"
+                               key={capKey}
+                               className={`model-filter-chip ${modelCapabilityFilters.includes(capKey) ? 'active' : ''}`}
+                               onClick={() => toggleCapabilityFilter(capKey)}
+                             >
+                               {capLabel}
+                             </button>
+                           ))}
+                         </div>
+                       </div>
+
+                       <div className="model-choice-list" role="listbox" aria-label="AI models">
+                         {groupedModels.length === 0 && (
+                           <div className="model-empty-filter">
+                             No verified models match your current search or capability filters.
+                           </div>
+                         )}
+                         {groupedModels.map((group) => {
+                           const pSummary = group.catalogHealth;
+                           const statusBadge = pSummary
+                             ? pSummary.status === 'ready'
+                               ? 'Ready'
+                               : pSummary.status === 'cooldown'
+                                 ? 'Cooldown'
+                                 : pSummary.status === 'limited'
+                                   ? 'Limited'
+                                   : pSummary.status === 'requires_key'
+                                     ? 'No key'
+                                     : 'Unavailable'
+                             : group.health
+                               ? group.health.circuitState === 'open'
+                                 ? 'Cooldown'
+                                 : group.health.healthyKeyCount > 0 || group.health.hasPlatformKey
+                                   ? 'Ready'
+                                   : 'No key'
+                               : null;
+                           return (
+                             <div key={group.provider} className="mb-1.5 last:mb-0">
+                               <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                                 <span>{group.label} ({group.models.length})</span>
+                                 {statusBadge && (
+                                   <span
+                                     className={`rounded px-1.5 py-0.5 text-[9px] font-medium normal-case ${
+                                       statusBadge === 'Ready'
+                                         ? 'bg-emerald-500/15 text-emerald-400'
+                                         : statusBadge === 'Cooldown' || statusBadge === 'Unavailable'
+                                           ? 'bg-rose-500/15 text-rose-400'
+                                           : 'bg-zinc-500/15 text-[var(--muted)]'
+                                     }`}
+                                   >
+                                     {statusBadge}
+                                   </span>
+                                 )}
+                               </div>
+                               {group.models.map((model) => {
+                                 const isSelected = model.id === selectedModel.id;
+                                 const detailsOpen = expandedModelDetailId === model.id;
+                                 const ctx = model.contextWindow ?? 0;
+                                 const contextStr = ctx >= 1_000_000
+                                   ? `${Math.round(ctx / 1000) / 1000}M ctx`
+                                   : ctx > 0
+                                   ? `${Math.round(ctx / 1024)}k ctx`
+                                   : '';
+                                 const avail = model.availability ?? 'configured';
+                                 const availLabel =
+                                   avail === 'verified_available'
+                                     ? 'Live OK'
+                                     : avail === 'configured'
+                                       ? 'Configured'
+                                       : avail === 'requires_key'
+                                         ? 'Key needed'
+                                         : avail === 'rate_limited'
+                                           ? 'Cooldown'
+                                           : avail === 'degraded'
+                                             ? 'Degraded'
+                                             : 'Unavailable';
+                                 const availClass =
+                                   avail === 'verified_available' || avail === 'configured'
+                                     ? 'ready'
+                                     : avail === 'rate_limited' || avail === 'degraded' || avail === 'unavailable'
+                                       ? 'unavailable'
+                                       : 'neutral';
+                                 return (
+                                   <div key={model.id} className="model-option-card">
+                                     <div className="model-option-row">
+                                       <button
+                                         type="button"
+                                         role="option"
+                                         aria-selected={isSelected}
+                                         className={`model-option-btn ${isSelected ? 'selected' : ''}`}
+                                         data-testid={`option-model-${model.id}`}
+                                         onClick={() => changeModel(model.id)}
+                                       >
+                                         <span className="model-option-icon">
+                                           <ProviderIcon provider={model.provider} modelId={model.id} size={15} colored />
+                                         </span>
+                                         <span className="model-option-info">
+                                           <strong>{model.displayName}</strong>
+                                           <small>
+                                             {contextStr ? `${contextStr}` : group.label}
+                                             {model.supportsVision ? ' · Vision' : ''}
+                                             {model.supportsTools ? ' · Tools' : ' · Text-only'}
+                                             {model.supportsReasoning ? ' · Reasoning' : ''}
+                                           </small>
+                                         </span>
+                                         <span className="model-option-meta">
+                                           <span className={`model-avail-badge ${availClass}`}>{availLabel}</span>
+                                           {model.releaseStage === 'preview' && <em>Preview</em>}
+                                           {isSelected && <AppIcon name="chrome.check" size={14} />}
+                                         </span>
+                                       </button>
+                                       <button
+                                         type="button"
+                                         className="model-detail-toggle"
+                                         aria-expanded={detailsOpen}
+                                         aria-label={`Inspect ${model.displayName} details`}
+                                         title="Model details"
+                                         onClick={(e) => {
+                                           e.stopPropagation();
+                                           setExpandedModelDetailId((cur) => (cur === model.id ? null : model.id));
+                                         }}
+                                       >
+                                         {detailsOpen ? '−' : '+'}
+                                       </button>
+                                     </div>
+                                     {detailsOpen && (
+                                       <div className="model-detail-panel">
+                                         <div><span>ID:</span> <code>{model.apiModelId ?? model.id}</code></div>
+                                         {model.endpoint && <div><span>Endpoint:</span> <code>{model.endpoint}</code></div>}
+                                         <div>
+                                           <span>Modalities:</span>{' '}
+                                           {(model.inputModalities ?? ['text']).join(', ')} → {(model.outputModalities ?? ['text']).join(', ')}
+                                         </div>
+                                         <div>
+                                           <span>Limits:</span>{' '}
+                                           {model.contextWindow ? `${model.contextWindow.toLocaleString()} ctx` : 'n/a'}
+                                           {model.maxOutputTokens ? ` · ${model.maxOutputTokens.toLocaleString()} max out` : ''}
+                                           {model.supportsParallelTools === false ? ' · sequential tools' : model.supportsTools ? ' · parallel tools' : ''}
+                                         </div>
+                                         {model.pricing && (model.pricing.inputPerMillionUsd !== null || model.pricing.outputPerMillionUsd !== null) && (
+                                           <div>
+                                             <span>Pricing ($/1M):</span>{' '}
+                                             in ${model.pricing.inputPerMillionUsd ?? '?'} / out ${model.pricing.outputPerMillionUsd ?? '?'}
+                                           </div>
+                                         )}
+                                         <div className="model-detail-footer">
+                                           <span>{model.verifiedAt ? `Verified ${model.verifiedAt.slice(0, 10)}` : 'Catalog verified'}</span>
+                                           <button
+                                             type="button"
+                                             className="model-probe-btn"
+                                             disabled={probingModelId === model.id}
+                                             onClick={() => void probeCatalogOrModel(model.id)}
+                                           >
+                                             {probingModelId === model.id ? 'Probing…' : 'Test live'}
+                                           </button>
+                                         </div>
+                                       </div>
+                                     )}
+                                   </div>
+                                 );
+                               })}
+                             </div>
                            );
                          })}
                        </div>
+                       {gatewayStatuses && gatewayStatuses.length > 0 && (
+                         <section className="model-gateway-status" aria-label="Gateway status">
+                           <div className="model-gateway-status-heading">
+                             <strong>Gateways</strong>
+                           </div>
+                           {gatewayStatuses.map((status) => (
+                             <div className="model-gateway-row" key={status.provider}>
+                               <span className="model-gateway-row-title">
+                                 <strong>{status.displayName}</strong>
+                                 <em className={status.available ? 'ready' : 'unavailable'}>
+                                   {status.available ? 'Ready' : status.configured ? 'Limited' : 'Not configured'}
+                                 </em>
+                               </span>
+                               <small>{status.message} · {status.modelCount} models</small>
+                             </div>
+                           ))}
+                         </section>
+                       )}
                      </div>}
                    </div>
                  </div>

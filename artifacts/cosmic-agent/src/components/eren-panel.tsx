@@ -18,6 +18,7 @@ import {
   type ErenPopupResolution,
   type ErenPopupType,
 } from './eren-popup-manager';
+import { DeepWorkExecutionCard } from './deepwork-execution-card';
 
 export type { ErenPopupLifecycleStage, ErenPopupRequest, ErenPopupResolution, ErenPopupType };
 
@@ -366,6 +367,10 @@ export interface ErenEvent {
   removedLines?: number;
   functionalQaMilestone?: string;
   detail?: string;
+  stream?: 'stdout' | 'stderr';
+  cwd?: string;
+  command?: string;
+  processStatus?: string;
   usage?: ErenUsageMetrics;
   timestamp: string;
 }
@@ -661,6 +666,31 @@ export function normalizeErenEvent(raw: Record<string, unknown>, fallbackSession
         ? outputObj.error
         : undefined;
 
+  const streamCandidate =
+    raw.stream === 'stdout' || raw.stream === 'stderr'
+      ? raw.stream
+      : outputObj?.stream === 'stdout' || outputObj?.stream === 'stderr'
+        ? (outputObj.stream as 'stdout' | 'stderr')
+        : undefined;
+  const cwdCandidate =
+    typeof raw.cwd === 'string' && !isTruncatedPlaceholder(raw.cwd)
+      ? raw.cwd
+      : typeof outputObj?.cwd === 'string' && !isTruncatedPlaceholder(outputObj.cwd)
+        ? outputObj.cwd
+        : undefined;
+  const commandCandidate =
+    typeof raw.command === 'string' && !isTruncatedPlaceholder(raw.command)
+      ? raw.command
+      : typeof outputObj?.command === 'string' && !isTruncatedPlaceholder(outputObj.command)
+        ? outputObj.command
+        : undefined;
+  const processStatusCandidate =
+    typeof raw.processStatus === 'string'
+      ? raw.processStatus
+      : typeof outputObj?.processStatus === 'string'
+        ? outputObj.processStatus
+        : undefined;
+
   return {
     ...(raw as unknown as ErenEvent),
     id: (raw.id as number | string | undefined) ?? seqCandidate ?? 0,
@@ -674,6 +704,10 @@ export function normalizeErenEvent(raw: Record<string, unknown>, fallbackSession
     ...(operationCandidate !== undefined ? { operation: operationCandidate } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(error !== undefined ? { error } : {}),
+    ...(streamCandidate !== undefined ? { stream: streamCandidate } : {}),
+    ...(cwdCandidate !== undefined ? { cwd: cwdCandidate } : {}),
+    ...(commandCandidate !== undefined ? { command: commandCandidate } : {}),
+    ...(processStatusCandidate !== undefined ? { processStatus: processStatusCandidate } : {}),
   };
 }
 
@@ -930,7 +964,7 @@ function toDiffFile(
 function resolveToolKindAndVerb(
   toolName: string,
   event: ErenEvent,
-  nextStatus: 'running' | 'success' | 'failed',
+  nextStatus: 'running' | 'success' | 'failed' | 'cancelled',
 ): { kind: ToolCall['kind']; verb: string } {
   const name = toolName.toLowerCase();
   const outputRec =
@@ -939,8 +973,11 @@ function resolveToolKindAndVerb(
       : undefined;
   const explicitOp = event.operation ?? (typeof outputRec?.operation === 'string' ? outputRec.operation : undefined);
 
-  if (nextStatus === 'failed' && !['run_command', 'run_check', 'run_functional_qa'].includes(name)) {
-    return { kind: 'error', verb: 'Error' };
+  if (
+    (nextStatus === 'failed' || nextStatus === 'cancelled') &&
+    !['run_command', 'run_check', 'run_functional_qa', 'start_process', 'discover_terminal_capabilities'].includes(name)
+  ) {
+    return { kind: 'error', verb: nextStatus === 'cancelled' ? 'Cancelled' : 'Error' };
   }
   if (name === 'read_file') return { kind: 'read', verb: 'Read' };
   if (name === 'list_files') return { kind: 'read', verb: 'List' };
@@ -954,8 +991,8 @@ function resolveToolKindAndVerb(
   }
   if (name === 'delete_file') return { kind: 'delete', verb: 'Delete' };
   if (name === 'rename_file') return { kind: 'rename', verb: 'Rename' };
-  if (name === 'run_command' || name === 'run_check' || name === 'start_process' || name === 'read_process_logs' || name === 'stop_process') {
-    return { kind: 'command', verb: 'Run' };
+  if (name === 'run_command' || name === 'run_check' || name === 'start_process' || name === 'read_process_logs' || name === 'stop_process' || name === 'discover_terminal_capabilities') {
+    return { kind: 'command', verb: name === 'discover_terminal_capabilities' ? 'Discover' : 'Run' };
   }
   if (name === 'preview_check' || name === 'preview_screenshot' || name === 'preview_interact') return { kind: 'preview', verb: 'View' };
   if (name === 'summon_titan') return { kind: 'plan', verb: 'Deploy' };
@@ -1210,6 +1247,8 @@ export function buildErenNarrativeRun(
   let streamingNarrationBuffer = '';
   let streamingNarrationFirstId: string | number | null = null;
   const liveTerminalBuffers = new Map<string, string>();
+  const liveStdoutBuffers = new Map<string, string>();
+  const liveStderrBuffers = new Map<string, string>();
 
   const flushStreamingNarration = () => {
     const trimmed = streamingNarrationBuffer.trim();
@@ -1271,6 +1310,10 @@ export function buildErenNarrativeRun(
 
     if (event.type === 'terminal_output') {
       const chunkText = event.text ?? event.message ?? '';
+      const outputRec =
+        event.output && typeof event.output === 'object' && !Array.isArray(event.output)
+          ? (event.output as Record<string, unknown>)
+          : undefined;
       if (chunkText) {
         const targetCall =
           (event.toolCallId ? pendingCalls.find((call) => call.id === event.toolCallId) : undefined) ??
@@ -1284,14 +1327,40 @@ export function buildErenNarrativeRun(
                 call.tool === 'get_diagnostics',
             );
         if (targetCall) {
+          const streamKind =
+            event.stream ?? (outputRec?.stream === 'stderr' || outputRec?.stream === 'stdout' ? outputRec.stream : 'stdout');
           const prev = liveTerminalBuffers.get(targetCall.id) ?? '';
           const combined = (prev + chunkText).slice(-8_000);
           liveTerminalBuffers.set(targetCall.id, combined);
+
+          if (streamKind === 'stderr') {
+            const prevErr = liveStderrBuffers.get(targetCall.id) ?? '';
+            liveStderrBuffers.set(targetCall.id, (prevErr + chunkText).slice(-8_000));
+          } else {
+            const prevOut = liveStdoutBuffers.get(targetCall.id) ?? '';
+            liveStdoutBuffers.set(targetCall.id, (prevOut + chunkText).slice(-8_000));
+          }
+
+          const existingCwd =
+            event.cwd ??
+            (typeof outputRec?.cwd === 'string' ? outputRec.cwd : undefined);
+          const existingCommand =
+            event.command ??
+            (typeof outputRec?.command === 'string' ? outputRec.command : undefined);
+          const existingProcStatus =
+            event.processStatus ??
+            (typeof outputRec?.processStatus === 'string' ? outputRec.processStatus : 'running');
+
           targetCall.result = {
             ...(targetCall.result && typeof targetCall.result === 'object' && !Array.isArray(targetCall.result)
               ? (targetCall.result as Record<string, unknown>)
               : {}),
+            stdout: liveStdoutBuffers.get(targetCall.id) ?? '',
+            stderr: liveStderrBuffers.get(targetCall.id) ?? '',
             output: combined,
+            ...(existingCwd ? { cwd: existingCwd } : {}),
+            ...(existingCommand ? { command: existingCommand } : {}),
+            processStatus: existingProcStatus,
             streaming: true,
           };
           const lastNonEmptyLine = combined
@@ -1421,11 +1490,18 @@ export function buildErenNarrativeRun(
           : undefined;
       const callId = event.toolCallId ?? `call-${event.id}`;
       const existing = pendingCalls.find((call) => call.id === callId);
-      const nextStatus: 'success' | 'failed' =
-        event.type === 'tool_failed' ||
-        event.status === 'failed' ||
-        event.status === 'error' ||
-        outputRec?.ok === false
+      const isCancelledEvent =
+        event.status === 'cancelled' ||
+        outputRec?.aborted === true ||
+        outputRec?.interrupted === true ||
+        outputRec?.cancellationStatus === 'cancelled' ||
+        outputRec?.processStatus === 'cancelled';
+      const nextStatus: 'success' | 'failed' | 'cancelled' = isCancelledEvent
+        ? 'cancelled'
+        : event.type === 'tool_failed' ||
+            event.status === 'failed' ||
+            event.status === 'error' ||
+            outputRec?.ok === false
           ? 'failed'
           : 'success';
       const resolvedArgs = (existing?.args as Record<string, unknown> | undefined) ?? args;
@@ -1442,7 +1518,7 @@ export function buildErenNarrativeRun(
       const errorText =
         event.error ??
         (typeof outputRec?.error === 'string' ? outputRec.error : undefined) ??
-        (nextStatus === 'failed' ? event.message ?? event.summary : undefined);
+        (nextStatus === 'failed' || nextStatus === 'cancelled' ? event.message ?? event.summary : undefined);
       const completedTs = event.timestamp ? Date.parse(event.timestamp) : NaN;
       const startedTs = toolStartedTs.get(callId);
       const computedDurationMs =
@@ -1463,6 +1539,20 @@ export function buildErenNarrativeRun(
         event.summary ??
         (!isBoilerplateMsg ? rawMsg : undefined);
 
+      const streamedStdout = liveStdoutBuffers.get(callId);
+      const streamedStderr = liveStderrBuffers.get(callId);
+      const streamedCombined = liveTerminalBuffers.get(callId);
+      const mergedFinalResult =
+        outputRec
+          ? {
+              ...outputRec,
+              ...(typeof outputRec.stdout !== 'string' && streamedStdout ? { stdout: streamedStdout } : {}),
+              ...(typeof outputRec.stderr !== 'string' && streamedStderr ? { stderr: streamedStderr } : {}),
+              ...(typeof outputRec.output !== 'string' && streamedCombined ? { output: streamedCombined } : {}),
+              streaming: false,
+            }
+          : event.output;
+
       if (existing) {
         existing.status = nextStatus;
         existing.kind = existing.diffFile && nextStatus === 'success' ? existing.kind ?? meta.kind : meta.kind;
@@ -1470,7 +1560,7 @@ export function buildErenNarrativeRun(
         if (!existing.target && targetPath) existing.target = targetPath;
         if (resolvedArgs && !existing.args) existing.args = resolvedArgs;
         if (resolvedSummary) existing.summary = resolvedSummary;
-        if (event.output !== undefined) existing.result = event.output;
+        if (mergedFinalResult !== undefined) existing.result = mergedFinalResult;
         if (errorText) existing.error = errorText;
         if (computedDurationMs !== undefined) existing.durationMs = computedDurationMs;
         if (isWriteTool && targetPath && !existing.diffFile && nextStatus === 'success') {
@@ -4458,6 +4548,17 @@ export function ErenMultiTurnThread({
             onOpenApiKeys={onOpenApiKeys}
           />
         </div>
+      )}
+      {conversationId && (
+        <DeepWorkExecutionCard
+          conversationId={conversationId}
+          projectId={projectId ?? "default"}
+          authToken={authToken}
+          apiBase={apiBase}
+          activeSessionId={resolvedActiveSessionId}
+          onDeepWorkSettled={() => void loadConversation()}
+          onOpenFile={onOpenFile}
+        />
       )}
       {manualPopup && (
         <ErenContextualPopupModal
