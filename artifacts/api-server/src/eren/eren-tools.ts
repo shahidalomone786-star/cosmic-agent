@@ -7,26 +7,34 @@ import { redactIndependentAgentText } from "../independent-agent/security";
 import { redactSecrets, redactSecretsInObject } from "../lib/redact-secrets";
 import {
   checkProcessHealth,
+  classifyCommandSafety,
   commandMatchesDenyList,
   DEFAULT_COMMAND_TIMEOUT_MS,
+  discoverAll107Commands,
   getRunningProcessForProject,
   isShellTerminalMode,
   MAX_PROCESSES_PER_PROJECT,
+  planMissingDependencyInstall,
   readCommandOutput,
   readProcessLogs,
   runCommand,
   startProcessWithPort,
   stopProcess,
+  verifyInstalledCommand,
 } from "./eren-terminal";
 import { getErenPreviewProjectInfo } from "./eren-preview";
 import { executeDownloadFile } from "./eren-web";
-import { defaultErenGeminiClient } from "./eren-gemini-client";
+import { defaultErenUniversalClient } from "./eren-universal-client";
+import { validateWorkspaceTestSuite } from "./test-quality-validator";
 import { discoverCapabilitiesForUser } from "./capabilities";
 import { planIntentToWorkflow } from "./intent";
 import { executeMcpToolForUser } from "./mcp";
 import {
   executeSummonTitan,
+  extractTargetPathsForLock,
+  getTitanFileLockConflict,
   TITAN_EXECUTION_MODES,
+  TITAN_MUTATING_FILE_TOOLS,
   TITAN_NAMES,
   TITAN_PRIORITIES,
 } from "./eren-titans";
@@ -70,6 +78,7 @@ import {
   type ErenPlanStep,
   type ErenPopupField,
   type ErenPopupType,
+  type ErenRequirementTraceItem,
   type ErenSessionState,
   type ErenToolMediaAttachment,
 } from "./eren-types";
@@ -114,6 +123,16 @@ import {
   inspectProjectDatabase,
   resetProjectDatabase,
 } from "./eren-db";
+import {
+  buildToolIdempotencyKey,
+  classifyToolError,
+  classifyToolOutcomeContract,
+  createExecutionId,
+  recordToolExecutionTrace,
+  type ErenToolErrorCategory,
+  type ErenToolExecutionState,
+} from "./tool-execution-contract";
+import { validateErenToolArguments } from "./tool-schema-validator";
 import {
   EREN_7B_FUNCTION_DECLARATIONS,
   EREN_MAX_ASK_USER_CALLS,
@@ -191,14 +210,83 @@ import type {
 
 const MAX_READ_BYTES_DEFAULT = 32_000;
 const MAX_READ_BYTES_HARD = 120_000;
+const AUTO_FULL_READ_MAX_LINES = 800;
+const DEDUP_READ_MIN_BYTES = 512;
 const MAX_SEARCH_RESULTS_DEFAULT = 50;
 const MAX_SEARCH_RESULTS_HARD = 100;
 const MAX_CHECK_OUTPUT_CHARS = 16_000;
 const DEFAULT_CHECK_TIMEOUT_MS = 30_000;
 const MAX_CHECK_TIMEOUT_MS = 60_000;
 
+export function invalidateReadFileCacheEntry(
+  session: ErenSessionState,
+  relPath: string,
+): void {
+  if (!session.readFileCache || !relPath) return;
+  delete session.readFileCache[relPath];
+}
+
+function isRangeCoveredInReadCache(
+  ranges: Array<{ start: number; end: number }>,
+  start: number,
+  end: number,
+): boolean {
+  if (ranges.length === 0) return false;
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
+  let coveredUntil = start - 1;
+  for (const r of sorted) {
+    if (r.start <= coveredUntil + 1 && r.end >= coveredUntil + 1) {
+      coveredUntil = Math.max(coveredUntil, r.end);
+      if (coveredUntil >= end) return true;
+    }
+  }
+  return coveredUntil >= end;
+}
+
+function recordReadFileCacheEntry(
+  session: ErenSessionState,
+  relPath: string,
+  entry: {
+    sha256: string;
+    totalLines: number;
+    startLine: number;
+    endLine: number;
+    fullFileRead: boolean;
+  },
+): void {
+  if (!session.readFileCache) {
+    session.readFileCache = {};
+  }
+  const existing = session.readFileCache[relPath];
+  const sameVersion = existing && existing.sha256 === entry.sha256 && !existing.compactedOut;
+  const mergedRanges = sameVersion
+    ? [...existing.ranges, { start: entry.startLine, end: entry.endLine }]
+    : [{ start: entry.startLine, end: entry.endLine }];
+
+  // Merge overlapping/adjacent ranges for compact representation
+  mergedRanges.sort((a, b) => a.start - b.start);
+  const normalized: Array<{ start: number; end: number }> = [];
+  for (const r of mergedRanges) {
+    const prev = normalized[normalized.length - 1];
+    if (prev && r.start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, r.end);
+    } else {
+      normalized.push({ start: r.start, end: r.end });
+    }
+  }
+
+  session.readFileCache[relPath] = {
+    sha256: entry.sha256,
+    totalLines: entry.totalLines,
+    fullFileRead: Boolean((sameVersion && existing.fullFileRead) || entry.fullFileRead),
+    ranges: normalized.slice(-24),
+    lastReadTurn: session.turn,
+    compactedOut: false,
+  };
+}
+
 const PROTECTED_PATH_PATTERN =
-  /(^|\/)(\.env(?:\..+)?|\.git|node_modules|\.npmrc|\.netrc|id_rsa(?:\..+)?|(?:secrets?|credentials?|client_secret|service[-_]?account)(?:\.[a-z0-9]+)?|authStore\.(?:[cm]?[jt]sx?)|AuthContext\.(?:[cm]?[jt]sx?)|auth(?:-middleware|-config|-secret|-service)?\.(?:[cm]?[jt]sx?|json|ya?ml))(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt|env)$/i;
+  /(^|\/)(\.env(?:\..+)?|\.git|node_modules|\.npmrc|\.netrc|\.pypirc|\.aws|\.ssh|\.kube|id_rsa(?:\..+)?|id_ed25519(?:\..+)?|id_ecdsa(?:\..+)?|secrets?|credentials?|client[-_]?secret|service[-_]?account|auth[-_]?secret|private[-_]?key|keystore|(?:secrets?|credentials?|client[-_]?secret|service[-_]?account|auth[-_]?secret|private[-_]?key|keystore)(?:[._-][a-z0-9._-]+)?\.(?:json|ya?ml|toml|ini|txt|conf|cfg|xml|properties|env)|dotenv(?:\.[a-z]+)?\.local)(\/|$)|(^|\/).*?\.(pem|key|p12|pfx|crt|cer|der|p8|jks|keystore|env)$/i;
 
 const BINARY_FILE_EXTENSIONS = new Set([
   ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".avif",
@@ -302,7 +390,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "read_file",
     description:
-      "Read a text file from the project workspace with optional 1-based inclusive line range (start_line, end_line) and byte size cap (max_bytes). Must be called before editing or overwriting an existing file.",
+      "Read a text file from the project workspace. Omit start_line/end_line to read a complete file up to 32KB (up to ~800 lines) in one call; only pass start_line/end_line when reading large files in non-overlapping continuation slices using next_start_line. Returns total_lines, content_hash, actual start_line/end_line, has_more, remaining_lines, and next_start_line. Must be called before editing or overwriting an existing file.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -321,6 +409,10 @@ export const EREN_FUNCTION_DECLARATIONS = [
         max_bytes: {
           type: "INTEGER",
           description: "Optional maximum bytes to return (default 32000, max 120000).",
+        },
+        force_reread: {
+          type: "BOOLEAN",
+          description: "Optional: set true only if an unchanged file's text must be re-emitted.",
         },
       },
       required: ["path"],
@@ -570,7 +662,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
   {
     name: "update_plan",
     description:
-      "Update the live plan checklist for this task. You must call this tool for any task that requires 3 or more steps. Provide short, concrete steps with their current status ('pending', 'in_progress', or 'completed').",
+      "Update the live plan checklist, architecture summary, affected files, verification strategy, and requirement traceability matrix for this task. Call this tool for any task requiring 3 or more steps or multi-file engineering.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -591,6 +683,38 @@ export const EREN_FUNCTION_DECLARATIONS = [
               },
             },
             required: ["description", "status"],
+          },
+        },
+        architecture_summary: {
+          type: "STRING",
+          description: "Concise summary of architectural design, integration points, and constraints.",
+        },
+        affected_files: {
+          type: "ARRAY",
+          description: "List of workspace file paths expected to be inspected or modified.",
+          items: { type: "STRING" },
+        },
+        verification_strategy: {
+          type: "STRING",
+          description: "Planned verification steps (tests, typecheck, build, visual/functional QA).",
+        },
+        requirements: {
+          type: "ARRAY",
+          description: "Requirement traceability items mapping user requirements to files and verification.",
+          items: {
+            type: "OBJECT",
+            properties: {
+              id: { type: "STRING" },
+              requirement: { type: "STRING" },
+              implementation_location: { type: "STRING" },
+              verification_method: { type: "STRING" },
+              actual_result: { type: "STRING" },
+              status: {
+                type: "STRING",
+                enum: ["pending", "in_progress", "implemented", "verified", "failed", "not_verified"],
+              },
+            },
+            required: ["requirement", "status"],
           },
         },
       },
@@ -1391,6 +1515,44 @@ export const EREN_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: "discover_terminal_capabilities",
+    description:
+      "Inspect live availability, binary paths, OS constraints, sandbox notes, and fallback or install alternatives for all 107 terminal developer and system commands across Categories A-J.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        category: {
+          type: "STRING",
+          enum: [
+            "filesystem",
+            "search_text",
+            "git_github",
+            "package_managers",
+            "testing_lint_build",
+            "processes_servers",
+            "networking",
+            "databases",
+            "docker_cloud_devops",
+            "system_utilities",
+          ],
+          description: "Optional category filter.",
+        },
+        only_available: {
+          type: "BOOLEAN",
+          description: "Optional. Return only commands currently available in this runtime.",
+        },
+        check_command: {
+          type: "STRING",
+          description: "Optional command or binary name to get missing-dependency install remediation or safe alternatives.",
+        },
+        verify: {
+          type: "BOOLEAN",
+          description: "Optional. When true with check_command, executes real binary --version verification.",
+        },
+      },
+    },
+  },
+  {
     name: "execute_mcp_tool",
     description:
       "Invoke a discovered, user-consented MCP tool by capability_id or server_id + tool_name with schema-validated arguments. Fails closed if consent or connection is missing.",
@@ -1719,7 +1881,7 @@ export const EREN_FUNCTION_DECLARATIONS = [
         },
         provider: {
           type: "STRING",
-          description: "Target provider/integration (e.g. gemini, groq, android_device_host, google_workspace, instagram_professional, github, mcp).",
+          description: "Target provider/integration (e.g. gemini, groq, nvidia, openai, anthropic, android_device_host, google_workspace, instagram_professional, github, mcp).",
         },
         capability_id: { type: "STRING", description: "Related capability ID if applicable." },
         related_tool: { type: "STRING", description: "Tool requiring configuration or approval." },
@@ -1859,6 +2021,93 @@ export const EREN_FUNCTION_DECLARATIONS = [
       required: ["title", "description", "previews"],
     },
   },
+  {
+    name: "delegate_background_task",
+    description:
+      "Delegate a genuinely long-running, multi-source, codebase-wide, or independent background task to Eren DeepWork (persistent worker runtime with checkpoints and automatic completion wake-up). Commit immediately and return background_task_id so foreground work can continue. NEVER invoke for greetings, simple questions, small searches (e.g. 3 websites), or simple builds.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        objective: {
+          type: "STRING",
+          description: "Concise statement of the background task objective.",
+        },
+        detailed_directive: {
+          type: "STRING",
+          description: "Detailed instructions, scope, and expected report deliverables.",
+        },
+        execution_type: {
+          type: "STRING",
+          enum: [
+            "research",
+            "analysis",
+            "codebase_audit",
+            "implementation",
+            "verification",
+            "monitoring",
+            "general",
+          ],
+          description: "Classification of the delegated background work.",
+        },
+        execution_mode: {
+          type: "STRING",
+          enum: ["read_only", "write_enabled"],
+          description: "Permission scope. Default 'read_only'; use 'write_enabled' only when background workspace edits are explicitly required.",
+        },
+        context_files: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Optional workspace file paths to seed DeepWork context.",
+        },
+        research_scope: {
+          type: "STRING",
+          description: "Optional scope constraints, source targets, or depth criteria.",
+        },
+        selected_model: {
+          type: "STRING",
+          description: "Optional explicit model ID override; defaults to current active session model.",
+        },
+        priority: {
+          type: "STRING",
+          enum: ["low", "normal", "high"],
+          description: "Scheduling priority.",
+        },
+        requires_vision: {
+          type: "BOOLEAN",
+          description: "Set true only if visual/image inspection is mandatory.",
+        },
+        allow_browser: {
+          type: "BOOLEAN",
+          description: "Allow Cloud Browser usage inside DeepWork (default true).",
+        },
+        allow_mcp: {
+          type: "BOOLEAN",
+          description: "Allow configured MCP tools inside DeepWork (default false).",
+        },
+        allow_titans: {
+          type: "BOOLEAN",
+          description: "Allow bounded Titan subagent delegation inside DeepWork (default true).",
+        },
+        max_duration_ms: {
+          type: "INTEGER",
+          description: "Optional max runtime wall-clock budget in milliseconds.",
+        },
+        max_tokens: {
+          type: "INTEGER",
+          description: "Optional token budget cap.",
+        },
+        max_steps: {
+          type: "INTEGER",
+          description: "Optional tool/execution step budget cap.",
+        },
+        max_cost_usd: {
+          type: "NUMBER",
+          description: "Optional estimated cost ceiling in USD.",
+        },
+      },
+      required: ["objective", "detailed_directive"],
+    },
+  },
 ] as const;
 
 export const EREN_ANDROID_TOOL_NAMES = new Set([
@@ -1913,6 +2162,7 @@ const GEMMA_CORE_TOOL_NAMES = new Set([
   "save_memory",
   "get_project_context",
   "discover_capabilities",
+  "discover_terminal_capabilities",
   "request_popup",
   "question_popup",
   "visual_demo_popup",
@@ -1984,8 +2234,15 @@ export function getErenFunctionDeclarations() {
 export function getErenFunctionDeclarationsForModel(
   modelId?: string,
   taskText?: string,
+  config?: ErenLoopConfig,
 ) {
-  const baseDeclarations = getErenFunctionDeclarations();
+  const isNestedWorker =
+    Boolean(config?.deepworkRunId) || (config?.titanDepth ?? 0) > 0;
+  const baseDeclarations = isNestedWorker
+    ? getErenFunctionDeclarations().filter(
+        (decl) => decl.name !== "delegate_background_task",
+      )
+    : getErenFunctionDeclarations();
   const isGemma = typeof modelId === "string" && modelId.trim().toLowerCase().includes("gemma");
   if (!isGemma) {
     return baseDeclarations;
@@ -1998,6 +2255,14 @@ export function getErenFunctionDeclarationsForModel(
   }
   if (/\b(titan|sub-?agent|parallel agent|swarm|delegate)\b/.test(taskLower)) {
     allowedNames.add("summon_titan");
+  }
+  if (
+    !isNestedWorker &&
+    /\b(background|deep\s*(?:research|work|analysis|audit)|hours|in\s+depth|while\s+building|inform\s+me\s+when)\b/.test(
+      taskLower,
+    )
+  ) {
+    allowedNames.add("delegate_background_task");
   }
   if (/\b(workflow|pipeline|automate|schedule|cron)\b/.test(taskLower)) {
     allowedNames.add("plan_intent_workflow");
@@ -2154,6 +2419,7 @@ function recordChangedFileOnSession(
     entry,
   ];
   session.canUndo = true;
+  session.lastMutationTurn = Math.max(session.lastMutationTurn ?? 0, session.turn);
 }
 
 interface ShellUndoFileEntry {
@@ -2342,6 +2608,7 @@ async function reconcileShellUndoChanges(input: {
         session.projectId,
         relPath,
       );
+      invalidateReadFileCacheEntry(session, relPath);
       readSet.delete(relPath);
       const diffMeta = before.content !== null
         ? buildUnifiedDiff(relPath, before.content, null)
@@ -2397,6 +2664,7 @@ async function reconcileShellUndoChanges(input: {
           maxUndoBytes: config?.maxUndoBytes,
         });
       }
+      invalidateReadFileCacheEntry(session, relPath);
       invalidateWorkspaceLanguageServiceFile(
         session.workspaceOwnerId,
         session.projectId,
@@ -2491,6 +2759,7 @@ async function runFixedProcess(
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  aborted: boolean;
 }> {
   const startedAt = Date.now();
   const env = buildSecretFreeCheckEnv();
@@ -2506,6 +2775,7 @@ async function runFixedProcess(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let aborted = Boolean(signal?.aborted);
 
     const killChild = () => {
       try {
@@ -2542,6 +2812,7 @@ async function runFixedProcess(
     timer.unref();
 
     const onAbort = () => {
+      aborted = true;
       killChild();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -2571,22 +2842,27 @@ async function runFixedProcess(
         stdout: stdout.trim(),
         stderr: redactSecrets(redactIndependentAgentText(err.message)),
         timedOut,
+        aborted: aborted || Boolean(signal?.aborted),
       });
     });
 
     child.once("close", (code) => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      const wasAborted = aborted || Boolean(signal?.aborted);
       const exitCode = timedOut ? 124 : (code ?? 1);
       resolve({
-        ok: !timedOut && exitCode === 0,
+        ok: !timedOut && !wasAborted && exitCode === 0,
         exitCode,
         durationMs: Date.now() - startedAt,
         stdout: stdout.trim(),
         stderr: timedOut
           ? `${stderr.trim()}\nCheck timed out after ${timeoutMs}ms.`.trim()
-          : stderr.trim(),
+          : wasAborted
+            ? `${stderr.trim()}\nCheck cancelled/aborted by caller.`.trim()
+            : stderr.trim(),
         timedOut,
+        aborted: wasAborted,
       });
     });
   });
@@ -2639,6 +2915,45 @@ export async function executeErenRunCheck(input: {
       timeoutMs,
       input.signal,
     );
+    if (check === "test") {
+      const testQuality = await validateWorkspaceTestSuite({
+        rootDir: root,
+        scriptCommand: definedScript,
+        exitCode: res.exitCode,
+        timedOut: res.timedOut,
+        stdout: res.stdout,
+        stderr: res.stderr,
+      });
+      const qualityFailed = res.ok && !testQuality.valid;
+      return {
+        ok: res.ok && testQuality.valid,
+        check,
+        runner: `npm run ${check}`,
+        exitCode: qualityFailed ? 1 : res.exitCode,
+        durationMs: res.durationMs,
+        timedOut: res.timedOut,
+        ...(res.aborted ? { aborted: true, interrupted: true } : {}),
+        qualityGateFailed: qualityFailed,
+        parsedCounts: testQuality.parsedCounts,
+        testFilesChecked: testQuality.filesAnalyzed,
+        testQuality: {
+          valid: testQuality.valid,
+          totalTestCases: testQuality.totalTestCases,
+          validTestCases: testQuality.validTestCases,
+          placeholderTestCases: testQuality.placeholderTestCases,
+          totalAssertions: testQuality.totalAssertions,
+          behavioralAssertions: testQuality.behavioralAssertions,
+          trivialAssertions: testQuality.trivialAssertions,
+          issues: testQuality.issues.slice(0, 12),
+          placeholderTests: testQuality.placeholderTests.slice(0, 12),
+          summary: testQuality.summary,
+        },
+        stdout: res.stdout,
+        stderr: qualityFailed
+          ? `${res.stderr ? `${res.stderr}\n` : ""}${testQuality.summary}`
+          : res.stderr,
+      };
+    }
     return {
       ok: res.ok,
       check,
@@ -2646,6 +2961,7 @@ export async function executeErenRunCheck(input: {
       exitCode: res.exitCode,
       durationMs: res.durationMs,
       timedOut: res.timedOut,
+      ...(res.aborted ? { aborted: true, interrupted: true } : {}),
       stdout: res.stdout,
       stderr: res.stderr,
     };
@@ -2674,6 +2990,7 @@ export async function executeErenRunCheck(input: {
         exitCode: res.exitCode,
         durationMs: res.durationMs,
         timedOut: res.timedOut,
+        ...(res.aborted ? { aborted: true, interrupted: true } : {}),
         stdout: res.stdout,
         stderr: res.stderr,
       };
@@ -2750,26 +3067,54 @@ export async function executeErenRunCheck(input: {
       exitCode: 0,
       durationMs: 0,
       timedOut: false,
+      noTestFilesFound: true,
       stdout: "No test script or *.test.js files found in workspace.",
       stderr: "",
     };
   }
+  const relTestFiles = testFiles.map((f) => path.relative(root, f).replace(/\\/g, "/"));
   const res = await runFixedProcess(
     process.execPath,
-    ["--test", ...testFiles.map((f) => path.relative(root, f))],
+    ["--test", ...relTestFiles],
     root,
     timeoutMs,
     input.signal,
   );
-  return {
-    ok: res.ok,
-    check: "test",
-    runner: "node --test",
+  const testQuality = await validateWorkspaceTestSuite({
+    rootDir: root,
+    executedTestFiles: relTestFiles,
     exitCode: res.exitCode,
-    durationMs: res.durationMs,
     timedOut: res.timedOut,
     stdout: res.stdout,
     stderr: res.stderr,
+  });
+  const qualityFailed = res.ok && !testQuality.valid;
+  return {
+    ok: res.ok && testQuality.valid,
+    check: "test",
+    runner: "node --test",
+    exitCode: qualityFailed ? 1 : res.exitCode,
+    durationMs: res.durationMs,
+    timedOut: res.timedOut,
+    qualityGateFailed: qualityFailed,
+    parsedCounts: testQuality.parsedCounts,
+    testFilesChecked: testQuality.filesAnalyzed,
+    testQuality: {
+      valid: testQuality.valid,
+      totalTestCases: testQuality.totalTestCases,
+      validTestCases: testQuality.validTestCases,
+      placeholderTestCases: testQuality.placeholderTestCases,
+      totalAssertions: testQuality.totalAssertions,
+      behavioralAssertions: testQuality.behavioralAssertions,
+      trivialAssertions: testQuality.trivialAssertions,
+      issues: testQuality.issues.slice(0, 12),
+      placeholderTests: testQuality.placeholderTests.slice(0, 12),
+      summary: testQuality.summary,
+    },
+    stdout: res.stdout,
+    stderr: qualityFailed
+      ? `${res.stderr ? `${res.stderr}\n` : ""}${testQuality.summary}`
+      : res.stderr,
   };
 }
 
@@ -3069,7 +3414,7 @@ export async function executeErenPreviewCheck(input: {
       !workerOut.resolution.playwrightAvailable
     ) {
       return {
-        ok: true,
+        ok: false,
         available: false,
         skipped: true,
         device: deviceLabel,
@@ -3358,7 +3703,7 @@ export async function executeErenPreviewScreenshot(input: {
       !workerOut.resolution.playwrightAvailable
     ) {
       return {
-        ok: true,
+        ok: false,
         available: false,
         skipped: true,
         device: deviceLabel,
@@ -3729,6 +4074,8 @@ export async function executeErenToolCall(input: {
   readSet: Set<string>;
   toolName: string;
   args: Record<string, unknown>;
+  toolCallId?: string;
+  retryCount?: number;
   modelClient?: ErenModelClient;
   config?: ErenLoopConfig;
   signal?: AbortSignal;
@@ -3745,20 +4092,55 @@ export async function executeErenToolCall(input: {
   ) => void;
 }): Promise<{
   ok: boolean;
+  executionId: string;
+  executionState: ErenToolExecutionState;
+  errorCategory?: ErenToolErrorCategory;
   result: Record<string, unknown>;
   media?: ErenToolMediaAttachment[];
 }> {
-  const { session, readSet, toolName, args, modelClient, config, signal, onEvent } = input;
+  const { session, readSet, toolName, args: rawInputArgs, modelClient, config, signal, onEvent } = input;
+  const executionId = createExecutionId(toolName);
+  const startedAtMs = Date.now();
+  const startedAtIso = new Date(startedAtMs).toISOString();
+  const safeArgsObject: Record<string, unknown> =
+    rawInputArgs && typeof rawInputArgs === "object" && !Array.isArray(rawInputArgs) ? rawInputArgs : {};
+  const idempotencyKey = buildToolIdempotencyKey(toolName, safeArgsObject);
+
+  if (signal?.aborted) {
+    recordToolExecutionTrace(session, {
+      executionId,
+      toolCallId: input.toolCallId,
+      toolName,
+      idempotencyKey,
+      executionState: "CANCELLED",
+      ok: false,
+      invoked: false,
+      validated: false,
+      authenticated: false,
+      completed: false,
+      resultValidated: false,
+      deliveredToCaller: false,
+      attemptCount: 0,
+      errorCategory: "cancelled",
+      error: `Tool '${toolName}' aborted before execution.`,
+      durationMs: Date.now() - startedAtMs,
+      startedAt: startedAtIso,
+      completedAt: new Date().toISOString(),
+    });
+    throw new DOMException(`Tool '${toolName}' cancelled before execution.`, "AbortError");
+  }
+
   const isWrite =
     isMutatingTool(toolName) ||
-    (toolName === "summon_titan" && args.execution_mode === "write_enabled") ||
+    (toolName === "summon_titan" && safeArgsObject.execution_mode === "write_enabled") ||
     (toolName === "mobile_autonomy_task" &&
-      args.action !== "status" &&
-      args.action !== "list_capabilities");
+      safeArgsObject.action !== "status" &&
+      safeArgsObject.action !== "list_capabilities");
 
   // Verify multi-user workspace ownership & role on every tool invocation (Wall 1)
   const access = await resolveWorkspaceAccess(session.ownerId, session.projectId);
   if (!access || access.ownerId !== session.workspaceOwnerId) {
+    const deniedMsg = "Workspace access denied: you do not have permission for this project.";
     await recordGovernanceAudit({
       userId: session.ownerId,
       workspaceId: session.workspaceId,
@@ -3766,17 +4148,44 @@ export async function executeErenToolCall(input: {
       resourceType: "eren_session",
       resourceId: session.id,
       status: "denied",
-      metadata: { reason: "workspace_access_denied", projectId: session.projectId },
+      metadata: { reason: "workspace_access_denied", projectId: session.projectId, executionId },
+    });
+    recordToolExecutionTrace(session, {
+      executionId,
+      toolCallId: input.toolCallId,
+      toolName,
+      idempotencyKey,
+      executionState: "BLOCKED",
+      ok: false,
+      invoked: false,
+      validated: false,
+      authenticated: false,
+      completed: false,
+      resultValidated: false,
+      deliveredToCaller: false,
+      attemptCount: 0,
+      errorCategory: "permission_denied",
+      error: deniedMsg,
+      durationMs: Date.now() - startedAtMs,
+      startedAt: startedAtIso,
+      completedAt: new Date().toISOString(),
     });
     return {
       ok: false,
+      executionId,
+      executionState: "BLOCKED",
+      errorCategory: "permission_denied",
       result: {
         ok: false,
-        error: "Workspace access denied: you do not have permission for this project.",
+        executionId,
+        executionState: "BLOCKED",
+        errorCategory: "permission_denied",
+        error: deniedMsg,
       },
     };
   }
   if (isWrite ? !canWriteWorkspace(access.role) : !canReadWorkspace(access.role)) {
+    const roleMsg = `Workspace role '${access.role}' cannot execute '${toolName}'.`;
     await recordGovernanceAudit({
       userId: session.ownerId,
       workspaceId: session.workspaceId,
@@ -3784,18 +4193,152 @@ export async function executeErenToolCall(input: {
       resourceType: "eren_session",
       resourceId: session.id,
       status: "denied",
-      metadata: { reason: "insufficient_role", role: access.role },
+      metadata: { reason: "insufficient_role", role: access.role, executionId },
+    });
+    recordToolExecutionTrace(session, {
+      executionId,
+      toolCallId: input.toolCallId,
+      toolName,
+      idempotencyKey,
+      executionState: "BLOCKED",
+      ok: false,
+      invoked: false,
+      validated: false,
+      authenticated: false,
+      completed: false,
+      resultValidated: false,
+      deliveredToCaller: false,
+      attemptCount: 0,
+      errorCategory: "permission_denied",
+      error: roleMsg,
+      durationMs: Date.now() - startedAtMs,
+      startedAt: startedAtIso,
+      completedAt: new Date().toISOString(),
     });
     return {
       ok: false,
+      executionId,
+      executionState: "BLOCKED",
+      errorCategory: "permission_denied",
       result: {
         ok: false,
-        error: `Workspace role '${access.role}' cannot execute '${toolName}'.`,
+        executionId,
+        executionState: "BLOCKED",
+        errorCategory: "permission_denied",
+        error: roleMsg,
       },
     };
   }
 
+  // Centralized schema & semantic contract validation before executing any handler
+  const schemaCheck = validateErenToolArguments(toolName, rawInputArgs, getErenFunctionDeclarations());
+  if (!schemaCheck.ok) {
+    const validationState: ErenToolExecutionState =
+      schemaCheck.code === "unknown_tool" ? "BLOCKED" : "FAILED";
+    await recordGovernanceAudit({
+      userId: session.ownerId,
+      workspaceId: session.workspaceId,
+      action: `eren_tool:${toolName}`,
+      resourceType: "eren_session",
+      resourceId: session.id,
+      status: schemaCheck.code === "unknown_tool" ? "denied" : "failed",
+      metadata: {
+        tool: toolName,
+        executionId,
+        code: schemaCheck.code,
+        error: schemaCheck.error.slice(0, 300),
+      },
+    });
+    recordToolExecutionTrace(session, {
+      executionId,
+      toolCallId: input.toolCallId,
+      toolName,
+      idempotencyKey,
+      executionState: validationState,
+      ok: false,
+      invoked: false,
+      validated: false,
+      authenticated: true,
+      completed: false,
+      resultValidated: false,
+      deliveredToCaller: false,
+      attemptCount: 0,
+      errorCategory: "validation_failure",
+      error: schemaCheck.error,
+      durationMs: Date.now() - startedAtMs,
+      startedAt: startedAtIso,
+      completedAt: new Date().toISOString(),
+    });
+    return {
+      ok: false,
+      executionId,
+      executionState: validationState,
+      errorCategory: "validation_failure",
+      result: {
+        ok: false,
+        executionId,
+        executionState: validationState,
+        errorCategory: "validation_failure",
+        code: schemaCheck.code,
+        error: schemaCheck.error,
+      },
+    };
+  }
+  const args = schemaCheck.normalizedArgs;
+
   try {
+    if (TITAN_MUTATING_FILE_TOOLS.has(toolName)) {
+      const lockTargetPaths = extractTargetPathsForLock(toolName, safeArgsObject);
+      if (lockTargetPaths.length > 0) {
+        const lockConflict = getTitanFileLockConflict({
+          workspaceOwnerId: session.workspaceOwnerId,
+          projectId: session.projectId,
+          paths: lockTargetPaths,
+          holderId: config?.titanWorkerId,
+        });
+        if (lockConflict) {
+          const lockErr = `Workspace file lock conflict: '${lockConflict.path}' is currently locked by ${lockConflict.titanName} (${lockConflict.holderId}).`;
+          recordToolExecutionTrace(session, {
+            executionId,
+            toolCallId: input.toolCallId,
+            toolName,
+            idempotencyKey,
+            executionState: "BLOCKED",
+            ok: false,
+            invoked: false,
+            validated: true,
+            authenticated: true,
+            completed: false,
+            resultValidated: false,
+            deliveredToCaller: false,
+            attemptCount: 0,
+            errorCategory: "lock_conflict",
+            error: lockErr,
+            durationMs: Date.now() - startedAtMs,
+            startedAt: startedAtIso,
+            completedAt: new Date().toISOString(),
+          });
+          return {
+            ok: false,
+            executionId,
+            executionState: "BLOCKED",
+            errorCategory: "lock_conflict",
+            result: {
+              ok: false,
+              executionId,
+              executionState: "BLOCKED",
+              errorCategory: "lock_conflict",
+              code: "FILE_LOCK_CONFLICT",
+              lockedPath: lockConflict.path,
+              lockedByTitan: lockConflict.titanName,
+              lockedByWorkerId: lockConflict.holderId,
+              error: lockErr,
+            },
+          };
+        }
+      }
+    }
+
     let output: Record<string, unknown>;
     let mediaAttachments: ErenToolMediaAttachment[] = [];
 
@@ -3836,35 +4379,136 @@ export async function executeErenToolCall(input: {
 
         const allLines = file.content.split("\n");
         const totalLines = allLines.length;
-        const startLine =
+        const contentHash = sha256Text(file.content).slice(0, 16);
+        const fullFileBytes = Buffer.byteLength(file.content, "utf8");
+
+        const rawStart =
           typeof args.start_line === "number" && Number.isFinite(args.start_line)
-            ? Math.max(1, Math.floor(args.start_line))
-            : 1;
-        const endLine =
+            ? args.start_line
+            : typeof args.startLine === "number" && Number.isFinite(args.startLine)
+              ? args.startLine
+              : undefined;
+        const rawEnd =
           typeof args.end_line === "number" && Number.isFinite(args.end_line)
-            ? Math.min(totalLines, Math.max(startLine, Math.floor(args.end_line)))
-            : totalLines;
-        const maxBytes =
+            ? args.end_line
+            : typeof args.endLine === "number" && Number.isFinite(args.endLine)
+              ? args.endLine
+              : undefined;
+        const rawMaxBytes =
           typeof args.max_bytes === "number" && Number.isFinite(args.max_bytes)
-            ? Math.max(64, Math.min(MAX_READ_BYTES_HARD, Math.floor(args.max_bytes)))
+            ? args.max_bytes
+            : typeof args.maxBytes === "number" && Number.isFinite(args.maxBytes)
+              ? args.maxBytes
+              : undefined;
+
+        const maxBytes =
+          rawMaxBytes !== undefined
+            ? Math.max(64, Math.min(MAX_READ_BYTES_HARD, Math.floor(rawMaxBytes)))
             : MAX_READ_BYTES_DEFAULT;
 
-        const slicedLines = allLines.slice(startLine - 1, endLine).join("\n");
-        const buf = Buffer.from(slicedLines, "utf8");
-        const truncatedByBytes = buf.byteLength > maxBytes;
-        const textOut = truncatedByBytes
-          ? buf.subarray(0, maxBytes).toString("utf8")
-          : slicedLines;
+        let startLine =
+          rawStart !== undefined
+            ? Math.min(totalLines, Math.max(1, Math.floor(rawStart)))
+            : 1;
+        let requestedEnd =
+          rawEnd !== undefined
+            ? Math.min(totalLines, Math.max(startLine, Math.floor(rawEnd)))
+            : totalLines;
+
+        // If a moderately sized file fits completely within byte & line budget,
+        // expand broad reads from line 1 (e.g. 1..120 on a 476-line file) into a full-file read
+        // while keeping targeted short slices (like 2..3) exact.
+        const requestedSpan = requestedEnd - startLine + 1;
+        const shouldPreferCompleteRead =
+          args.exact_range !== true &&
+          rawMaxBytes === undefined &&
+          fullFileBytes <= maxBytes &&
+          totalLines <= AUTO_FULL_READ_MAX_LINES &&
+          ((rawStart === undefined && rawEnd === undefined) ||
+            (startLine === 1 && requestedSpan >= 40) ||
+            (requestedSpan >= 25 && totalLines <= 600));
+
+        if (shouldPreferCompleteRead) {
+          startLine = 1;
+          requestedEnd = totalLines;
+        }
+
+        // Accumulate clean complete lines within maxBytes so continuation offsets never drop/split lines.
+        const takenLines: string[] = [];
+        let usedBytes = 0;
+        let truncatedByBytes = false;
+        for (let idx = startLine - 1; idx < requestedEnd; idx += 1) {
+          const line = allLines[idx] ?? "";
+          const lineBytes = Buffer.byteLength(line, "utf8") + (takenLines.length > 0 ? 1 : 0);
+          if (takenLines.length > 0 && usedBytes + lineBytes > maxBytes) {
+            truncatedByBytes = true;
+            break;
+          }
+          if (takenLines.length === 0 && Buffer.byteLength(line, "utf8") > maxBytes) {
+            takenLines.push(Buffer.from(line, "utf8").subarray(0, maxBytes).toString("utf8"));
+            usedBytes = maxBytes;
+            truncatedByBytes = true;
+            break;
+          }
+          takenLines.push(line);
+          usedBytes += lineBytes;
+        }
+
+        const slicedText = takenLines.join("\n");
+        const actualEndLine =
+          takenLines.length > 0 ? startLine + takenLines.length - 1 : startLine;
+        const returnedLines = takenLines.length;
+        const hasMore = actualEndLine < totalLines;
+        const remainingLines = Math.max(0, totalLines - actualEndLine);
+        const nextStartLine = hasMore ? actualEndLine + 1 : null;
+        const fullFileReturned =
+          startLine === 1 && actualEndLine === totalLines && !truncatedByBytes;
+
+        const priorCache = session.readFileCache?.[safePath];
+        const unchangedSinceLastRead = Boolean(
+          priorCache &&
+            priorCache.sha256 === contentHash &&
+            !priorCache.compactedOut &&
+            (priorCache.fullFileRead ||
+              isRangeCoveredInReadCache(priorCache.ranges, startLine, actualEndLine)),
+        );
+
+        const forceReread = args.force_reread === true;
+        const sliceByteLength = Buffer.byteLength(slicedText, "utf8");
+        const shouldDeduplicatePayload =
+          unchangedSinceLastRead &&
+          !forceReread &&
+          sliceByteLength > DEDUP_READ_MIN_BYTES;
+
+        recordReadFileCacheEntry(session, safePath, {
+          sha256: contentHash,
+          totalLines,
+          startLine,
+          endLine: actualEndLine,
+          fullFileRead: fullFileReturned,
+        });
+
+        const safeContent = shouldDeduplicatePayload
+          ? `[File '${safePath}' lines ${startLine}-${actualEndLine} of ${totalLines} unchanged (content_hash: ${contentHash}); already retrieved on turn ${priorCache!.lastReadTurn}. Pass force_reread: true only if re-emission is strictly required.]`
+          : redactSecrets(redactIndependentAgentText(slicedText));
 
         output = {
           ok: true,
           path: safePath,
-          content: redactSecrets(redactIndependentAgentText(textOut)),
+          content: safeContent,
           start_line: startLine,
-          end_line: endLine,
+          end_line: actualEndLine,
+          returned_lines: returnedLines,
           total_lines: totalLines,
+          has_more: hasMore,
+          remaining_lines: remainingLines,
+          next_start_line: nextStartLine,
+          content_hash: contentHash,
           size: file.size,
-          truncated: truncatedByBytes || startLine > 1 || endLine < totalLines,
+          full_file_returned: fullFileReturned,
+          unchanged_since_last_read: unchangedSinceLastRead,
+          ...(shouldDeduplicatePayload ? { deduplicated: true, already_in_context: true } : {}),
+          truncated: truncatedByBytes || startLine > 1 || actualEndLine < totalLines,
         };
         break;
       }
@@ -3968,6 +4612,7 @@ export async function executeErenToolCall(input: {
           safePath,
           updatedContent,
         );
+        invalidateReadFileCacheEntry(session, safePath);
         invalidateWorkspaceLanguageServiceFile(
           session.workspaceOwnerId,
           session.projectId,
@@ -4003,6 +4648,7 @@ export async function executeErenToolCall(input: {
           path: safePath,
           operation: "edited",
           size: Buffer.byteLength(updatedContent, "utf8"),
+          content_hash: afterSha.slice(0, 16),
           addedLines: diffMeta.addedLines,
           removedLines: diffMeta.removedLines,
         };
@@ -4054,6 +4700,7 @@ export async function executeErenToolCall(input: {
           safePath,
           content,
         );
+        invalidateReadFileCacheEntry(session, safePath);
         invalidateWorkspaceLanguageServiceFile(
           session.workspaceOwnerId,
           session.projectId,
@@ -4066,11 +4713,12 @@ export async function executeErenToolCall(input: {
 
         const operation = baseline.existed ? "edit" : "create";
         const diffMeta = buildUnifiedDiff(safePath, beforeContent, content);
+        const afterWriteSha = sha256Text(content);
         recordChangedFileOnSession(session, {
           path: safePath,
           operation,
           beforeSha256: baseline.sha256,
-          afterSha256: sha256Text(content),
+          afterSha256: afterWriteSha,
           diff: diffMeta.diff,
           addedLines: diffMeta.addedLines,
           removedLines: diffMeta.removedLines,
@@ -4089,6 +4737,7 @@ export async function executeErenToolCall(input: {
           path: safePath,
           operation: exists ? "overwritten" : "created",
           size: Buffer.byteLength(content, "utf8"),
+          content_hash: afterWriteSha.slice(0, 16),
           linesCount: content.split("\n").length,
           firstLines: content.split("\n").slice(0, 12).join("\n"),
           addedLines: diffMeta.addedLines,
@@ -4107,6 +4756,24 @@ export async function executeErenToolCall(input: {
         if (!exists) {
           throw new Error(`Cannot delete '${safePath}': file does not exist.`);
         }
+        const CRITICAL_PROJECT_FILES_RE =
+          /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|tsconfig\.json|drizzle\.config\.[a-z]+|EREN\.md)$/i;
+        if (
+          CRITICAL_PROJECT_FILES_RE.test(safePath) &&
+          args.confirm_destructive !== true &&
+          !new RegExp(`\\b(?:delete|remove|drop)\\b[^\\n]{0,40}${safePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(
+            session.task || "",
+          )
+        ) {
+          throw new Error(
+            `Blocked destructive deletion of critical project file '${safePath}': deleting core manifests requires explicit user authorization or confirm_destructive=true.`,
+          );
+        }
+        if (!readSet.has(safePath)) {
+          throw new Error(
+            `Cannot delete existing file '${safePath}' before reading it in this run. Call read_file on '${safePath}' first to inspect its contents and verify dependencies.`,
+          );
+        }
         const baseline = await recordUndoBaselineBeforeChange({
           sessionId: session.id,
           ownerId: session.ownerId,
@@ -4121,6 +4788,7 @@ export async function executeErenToolCall(input: {
           session.projectId,
           safePath,
         );
+        invalidateReadFileCacheEntry(session, safePath);
         invalidateWorkspaceLanguageServiceFile(
           session.workspaceOwnerId,
           session.projectId,
@@ -4203,6 +4871,8 @@ export async function executeErenToolCall(input: {
           fromPath,
           toPath,
         );
+        invalidateReadFileCacheEntry(session, fromPath);
+        invalidateReadFileCacheEntry(session, toPath);
         invalidateWorkspaceLanguageServiceFile(
           session.workspaceOwnerId,
           session.projectId,
@@ -4271,6 +4941,63 @@ export async function executeErenToolCall(input: {
           timeoutMs,
           signal,
         });
+        const tqObj =
+          checkResult.testQuality && typeof checkResult.testQuality === "object"
+            ? (checkResult.testQuality as {
+                valid?: boolean;
+                summary?: string;
+                issues?: Array<{ message?: string }>;
+              })
+            : null;
+        const pcObj =
+          checkResult.parsedCounts && typeof checkResult.parsedCounts === "object"
+            ? (checkResult.parsedCounts as {
+                framework?: string;
+                tests?: number;
+                passed?: number;
+                failed?: number;
+                skipped?: number;
+              })
+            : null;
+        session.runCheckResults = [
+          ...(session.runCheckResults ?? []),
+          {
+            check: rawCheck as "typecheck" | "build" | "test",
+            ok: Boolean(checkResult.ok),
+            exitCode: typeof checkResult.exitCode === "number" ? checkResult.exitCode : 1,
+            runner: String(checkResult.runner ?? rawCheck),
+            durationMs: typeof checkResult.durationMs === "number" ? checkResult.durationMs : 0,
+            timedOut: Boolean(checkResult.timedOut),
+            ...(checkResult.qualityGateFailed === true ? { qualityGateFailed: true } : {}),
+            ...(pcObj
+              ? {
+                  testCounts: {
+                    framework: String(pcObj.framework ?? "unknown"),
+                    tests: Number(pcObj.tests ?? 0),
+                    passed: Number(pcObj.passed ?? 0),
+                    failed: Number(pcObj.failed ?? 0),
+                    skipped: Number(pcObj.skipped ?? 0),
+                  },
+                }
+              : {}),
+            ...(tqObj
+              ? {
+                  testQualityValid: Boolean(tqObj.valid),
+                  ...(tqObj.summary ? { testQualitySummary: tqObj.summary } : {}),
+                  ...(Array.isArray(tqObj.issues) && tqObj.issues.length > 0
+                    ? {
+                        testQualityIssues: tqObj.issues
+                          .map((i) => String(i.message ?? ""))
+                          .filter(Boolean)
+                          .slice(0, 6),
+                      }
+                    : {}),
+                }
+              : {}),
+            timestamp: new Date().toISOString(),
+          },
+        ].slice(-30);
+        session.lastVerificationTurn = Math.max(session.lastVerificationTurn ?? 0, session.turn);
         onEvent?.(
           "check_completed",
           `run_check(${rawCheck}) ${checkResult.ok ? "passed" : "failed"} (exit ${checkResult.exitCode})`,
@@ -4289,8 +5016,66 @@ export async function executeErenToolCall(input: {
         if (!isShellTerminalMode()) {
           throw new Error("run_command is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
         }
-        if (commandMatchesDenyList(rawCommand)) {
-          throw new Error("Command matches the terminal deny list (sudo, rm -rf /, curl|sh, ...).");
+        const safety = classifyCommandSafety(rawCommand, 0);
+        if (safety.matchesDenyList) {
+          throw new Error(
+            safety.reason || "Command matches the terminal deny list (sudo, rm -rf /, curl|sh, ...).",
+          );
+        }
+        const requestedCwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : undefined;
+        if (safety.requiresConfirmation) {
+          const paramsHash = createHash("sha256")
+            .update(JSON.stringify({ tool: "run_command", command: rawCommand, cwd: requestedCwd ?? "." }))
+            .digest("hex");
+          const alreadyApproved = (session.resolvedPopups ?? []).some(
+            (p) =>
+              p.popupType === "permission_approval" &&
+              p.status === "completed" &&
+              p.verified === true &&
+              p.result?.approved === true &&
+              p.result?.paramsHash === paramsHash,
+          );
+          if (!alreadyApproved) {
+            const riskTier = safety.riskTier === "high" || safety.riskTier === "medium" ? safety.riskTier : "medium";
+            const popupRequest = buildPopupRequest({
+              popupType: "permission_approval",
+              title: `Approve ${safety.category.replace(/_/g, " ")} Command`,
+              actionSummary: `${safety.reason || "High-impact shell command requires explicit approval."} Command: ${rawCommand.slice(0, 240)}`,
+              explanation: `Shell safety gate flagged this command (${safety.matchedRule ?? safety.category}). Review and approve to run it inside the sandboxed workspace, or deny to abort.`,
+              relatedTool: "run_command",
+              paramsHash,
+              riskTier,
+              originalTaskId: session.id,
+              triggerSource: "approval_gate",
+              metadata: {
+                command: rawCommand.slice(0, 400),
+                cwd: requestedCwd ?? ".",
+                matchedRule: safety.matchedRule,
+                category: safety.category,
+                paramsHash,
+              },
+            });
+            const dismissKey = popupDismissalKey(popupRequest);
+            if ((session.dismissedPopupKeys ?? []).includes(dismissKey)) {
+              output = {
+                ok: false,
+                deniedByUser: true,
+                paramsHash,
+                riskTier,
+                error: `User previously denied approval for command '${rawCommand.slice(0, 120)}'. Do not retry or reopen approval automatically.`,
+              };
+              break;
+            }
+            output = {
+              ok: true,
+              pendingUserPopup: true,
+              confirmationRequired: true,
+              riskTier,
+              paramsHash,
+              popupRequest,
+            };
+            break;
+          }
         }
         const preShellSnapshot = await snapshotWorkspaceForShellUndo(
           session.workspaceOwnerId,
@@ -4301,7 +5086,7 @@ export async function executeErenToolCall(input: {
           projectId: session.projectId,
           sessionId: session.id,
           command: rawCommand,
-          cwd: typeof args.cwd === "string" && args.cwd.trim() ? args.cwd : undefined,
+          cwd: requestedCwd,
           timeoutMs: typeof args.timeout_ms === "number" && args.timeout_ms > 0 ? args.timeout_ms : DEFAULT_COMMAND_TIMEOUT_MS,
           signal,
           onOutput: (chunk) => {
@@ -4309,6 +5094,9 @@ export async function executeErenToolCall(input: {
               stream: chunk.stream,
               truncated: chunk.truncated,
               totalBytes: chunk.totalBytes,
+              command: rawCommand,
+              cwd: requestedCwd ?? ".",
+              processStatus: "running",
             });
           },
         });
@@ -4321,13 +5109,29 @@ export async function executeErenToolCall(input: {
             ? (type, message, data) => onEvent(type, message, data)
             : undefined,
         });
+        const wasAborted = Boolean(result.aborted || result.interrupted || signal?.aborted);
+        const retryCount = typeof input.retryCount === "number" && input.retryCount >= 0 ? input.retryCount : 0;
         const payload = {
           ...result,
+          retryCount,
+          ...(wasAborted
+            ? {
+                ok: false,
+                aborted: true,
+                interrupted: true,
+                processStatus: "cancelled" as const,
+                cancellationStatus: "cancelled" as const,
+                verificationStatus: "PARTIAL" as const,
+                error: result.stderr || "Command aborted/cancelled by caller.",
+              }
+            : {}),
           ...(shellChangedPaths.length > 0 ? { changedFiles: shellChangedPaths } : {}),
         };
-        const statusSummary = result.recovery
-          ? `run_command failed (exit ${result.exitCode}, ${result.recovery.category}) (${result.durationMs}ms)`
-          : `run_command completed (exit ${result.exitCode}) (${result.durationMs}ms)`;
+        const statusSummary = wasAborted
+          ? `run_command cancelled (${result.durationMs}ms)`
+          : result.recovery
+            ? `run_command failed (exit ${result.exitCode}, ${result.recovery.category}) (${result.durationMs}ms)`
+            : `run_command completed (exit ${result.exitCode}) (${result.durationMs}ms)`;
         onEvent?.("check_completed", statusSummary, payload);
         output = payload;
         break;
@@ -4374,21 +5178,79 @@ export async function executeErenToolCall(input: {
         if (!isShellTerminalMode()) {
           throw new Error("start_process is only available in terminal shell mode. Set EREN_TERMINAL_MODE=shell.");
         }
-        if (commandMatchesDenyList(rawCommand)) {
-          throw new Error("Command matches the terminal deny list.");
+        const safety = classifyCommandSafety(rawCommand, 0);
+        if (safety.matchesDenyList) {
+          throw new Error(safety.reason || "Command matches the terminal deny list.");
+        }
+        const requestedCwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : ".";
+        if (safety.requiresConfirmation) {
+          const paramsHash = createHash("sha256")
+            .update(JSON.stringify({ tool: "start_process", name: rawName, command: rawCommand, cwd: requestedCwd }))
+            .digest("hex");
+          const alreadyApproved = (session.resolvedPopups ?? []).some(
+            (p) =>
+              p.popupType === "permission_approval" &&
+              p.status === "completed" &&
+              p.verified === true &&
+              p.result?.approved === true &&
+              p.result?.paramsHash === paramsHash,
+          );
+          if (!alreadyApproved) {
+            const riskTier = safety.riskTier === "high" || safety.riskTier === "medium" ? safety.riskTier : "medium";
+            const popupRequest = buildPopupRequest({
+              popupType: "permission_approval",
+              title: `Approve Process '${rawName}'`,
+              actionSummary: `${safety.reason || "High-impact background command requires explicit approval."} Command: ${rawCommand.slice(0, 240)}`,
+              explanation: `Shell safety gate flagged this background command (${safety.matchedRule ?? safety.category}). Review and approve to run it inside the sandboxed workspace.`,
+              relatedTool: "start_process",
+              paramsHash,
+              riskTier,
+              originalTaskId: session.id,
+              triggerSource: "approval_gate",
+              metadata: {
+                processName: rawName,
+                command: rawCommand.slice(0, 400),
+                cwd: requestedCwd,
+                matchedRule: safety.matchedRule,
+                category: safety.category,
+                paramsHash,
+              },
+            });
+            const dismissKey = popupDismissalKey(popupRequest);
+            if ((session.dismissedPopupKeys ?? []).includes(dismissKey)) {
+              output = {
+                ok: false,
+                deniedByUser: true,
+                paramsHash,
+                riskTier,
+                error: `User previously denied approval for process '${rawName}'. Do not retry or reopen approval automatically.`,
+              };
+              break;
+            }
+            output = {
+              ok: true,
+              pendingUserPopup: true,
+              confirmationRequired: true,
+              riskTier,
+              paramsHash,
+              popupRequest,
+            };
+            break;
+          }
         }
         const result = await startProcessWithPort({
           userId: session.ownerId,
           projectId: session.projectId,
           name: rawName,
           command: rawCommand,
-          cwd: typeof args.cwd === "string" && args.cwd.trim() ? args.cwd : ".",
+          cwd: requestedCwd,
           waitForListening:
             typeof args.wait_for_listening === "boolean" ? args.wait_for_listening : undefined,
           readinessTimeoutMs:
             typeof args.readiness_timeout_ms === "number" && args.readiness_timeout_ms > 0
               ? args.readiness_timeout_ms
               : undefined,
+          signal,
           onOutput: (chunk) => {
             if (signal?.aborted) return;
             if (session.status !== "running" && session.status !== "queued") return;
@@ -4397,13 +5259,29 @@ export async function executeErenToolCall(input: {
               truncated: chunk.truncated,
               totalBytes: chunk.totalBytes,
               processName: rawName,
+              command: rawCommand,
+              cwd: requestedCwd,
+              processStatus: "starting",
             });
           },
         });
-        const payload = { ...result };
+        const retryCount = typeof input.retryCount === "number" && input.retryCount >= 0 ? input.retryCount : 0;
+        const payload = {
+          ok: result.healthStatus !== "dead",
+          ...result,
+          command: rawCommand,
+          cwd: requestedCwd,
+          retryCount,
+          verificationStatus:
+            result.healthStatus === "healthy"
+              ? ("REAL" as const)
+              : result.healthStatus === "dead"
+                ? ("PARTIAL" as const)
+                : ("PARTIAL" as const),
+        };
         onEvent?.(
           "check_completed",
-          `start_process '${rawName}' started on port ${result.port}`,
+          `start_process '${rawName}' ${result.state} on port ${result.port}`,
           payload,
         );
         output = payload;
@@ -4421,17 +5299,23 @@ export async function executeErenToolCall(input: {
         await checkProcessHealth(session.projectId, session.workspaceOwnerId, rawName);
         const result = readProcessLogs({
           userId: session.ownerId,
+          ownerId: session.workspaceOwnerId,
           projectId: session.projectId,
           name: rawName,
           tail: typeof args.tail === "number" && args.tail > 0 ? args.tail : 50,
         });
-        const normalized = result ?? {
-          name: rawName,
-          projectId: session.projectId,
-          port: 0,
-          running: false,
-          logs: [],
-        };
+        const normalized = result
+          ? { ok: true, found: true, ...result }
+          : {
+              ok: false,
+              found: false,
+              name: rawName,
+              projectId: session.projectId,
+              port: 0,
+              running: false,
+              logs: [],
+              error: `Process '${rawName}' is not running or has no captured logs.`,
+            };
         onEvent?.(
           "check_completed",
           `read_process_logs for '${rawName}': ${normalized.logs.length} lines`,
@@ -4451,15 +5335,21 @@ export async function executeErenToolCall(input: {
         }
         const result = stopProcess({
           userId: session.ownerId,
+          ownerId: session.workspaceOwnerId,
           projectId: session.projectId,
           name: rawName,
         });
+        const stopPayload = {
+          ok: result.stopped,
+          ...result,
+          ...(result.stopped ? {} : { error: `Process '${rawName}' is not running.` }),
+        };
         onEvent?.(
           "check_completed",
           `stop_process '${rawName}' stopped: ${result.stopped}`,
-          result,
+          stopPayload,
         );
-        output = result;
+        output = stopPayload;
         break;
       }
 
@@ -4484,8 +5374,79 @@ export async function executeErenToolCall(input: {
         if (parsedSteps.length === 0) {
           throw new Error("update_plan requires at least one valid step with a description.");
         }
+        const archSummary =
+          typeof args.architecture_summary === "string" && args.architecture_summary.trim()
+            ? args.architecture_summary.trim().slice(0, 2000)
+            : session.plan?.architectureSummary;
+        const affectedFiles = Array.isArray(args.affected_files)
+          ? args.affected_files
+              .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+              .map((p) => p.trim())
+              .slice(0, 60)
+          : session.plan?.affectedFiles;
+        const verificationStrategy =
+          typeof args.verification_strategy === "string" && args.verification_strategy.trim()
+            ? args.verification_strategy.trim().slice(0, 1200)
+            : session.plan?.verificationStrategy;
+
+        let parsedRequirements: ErenRequirementTraceItem[] | undefined =
+          session.requirementTraceability ?? session.plan?.requirements;
+        if (Array.isArray(args.requirements)) {
+          const nextReqs: ErenRequirementTraceItem[] = [];
+          for (let idx = 0; idx < args.requirements.length; idx += 1) {
+            const rawReq = args.requirements[idx];
+            if (!rawReq || typeof rawReq !== "object") continue;
+            const rec = rawReq as Record<string, unknown>;
+            const reqText = String(rec.requirement ?? "").trim();
+            if (!reqText) continue;
+            const reqId =
+              typeof rec.id === "string" && rec.id.trim()
+                ? rec.id.trim()
+                : `REQ-${idx + 1}`;
+            const rawSt = String(rec.status ?? "pending").trim();
+            const status: ErenRequirementTraceItem["status"] =
+              rawSt === "in_progress" ||
+              rawSt === "implemented" ||
+              rawSt === "verified" ||
+              rawSt === "failed" ||
+              rawSt === "not_verified"
+                ? rawSt
+                : "pending";
+            nextReqs.push({
+              id: reqId,
+              requirement: reqText.slice(0, 500),
+              ...(typeof rec.implementation_location === "string" && rec.implementation_location.trim()
+                ? { implementationLocation: rec.implementation_location.trim().slice(0, 300) }
+                : typeof rec.implementationLocation === "string" && rec.implementationLocation.trim()
+                  ? { implementationLocation: rec.implementationLocation.trim().slice(0, 300) }
+                  : {}),
+              ...(typeof rec.verification_method === "string" && rec.verification_method.trim()
+                ? { verificationMethod: rec.verification_method.trim().slice(0, 300) }
+                : typeof rec.verificationMethod === "string" && rec.verificationMethod.trim()
+                  ? { verificationMethod: rec.verificationMethod.trim().slice(0, 300) }
+                  : {}),
+              ...(typeof rec.actual_result === "string" && rec.actual_result.trim()
+                ? { actualResult: rec.actual_result.trim().slice(0, 500) }
+                : typeof rec.actualResult === "string" && rec.actualResult.trim()
+                  ? { actualResult: rec.actualResult.trim().slice(0, 500) }
+                  : {}),
+              status,
+            });
+          }
+          parsedRequirements = nextReqs;
+        }
+
+        if (parsedRequirements) {
+          session.requirementTraceability = parsedRequirements;
+        }
         session.plan = {
           steps: parsedSteps,
+          ...(archSummary ? { architectureSummary: archSummary } : {}),
+          ...(affectedFiles && affectedFiles.length > 0 ? { affectedFiles } : {}),
+          ...(verificationStrategy ? { verificationStrategy } : {}),
+          ...(parsedRequirements && parsedRequirements.length > 0
+            ? { requirements: parsedRequirements }
+            : {}),
           updatedAt: new Date().toISOString(),
         };
         const completedCount = parsedSteps.filter((s) => s.status === "completed").length;
@@ -4499,6 +5460,7 @@ export async function executeErenToolCall(input: {
           stepsCount: parsedSteps.length,
           completedCount,
           steps: parsedSteps,
+          ...(parsedRequirements ? { requirementsCount: parsedRequirements.length } : {}),
         };
         break;
       }
@@ -4654,6 +5616,8 @@ export async function executeErenToolCall(input: {
           session,
           helpers: shared7bHelpers,
         });
+        session.reviewChangesCount = (session.reviewChangesCount ?? 0) + 1;
+        session.lastReviewTurn = Math.max(session.lastReviewTurn ?? 0, session.turn);
         break;
       }
 
@@ -5115,6 +6079,20 @@ export async function executeErenToolCall(input: {
         if (!shouldReset && !rawQuery) {
           throw new Error("db_execute requires a non-empty SQL 'query' or reset=true.");
         }
+        const hasExplicitDestructiveDbAuth =
+          args.confirm_destructive === true ||
+          /\b(?:reset|drop|truncate|wipe|recreate|rebuild|clean\s+(?:the\s+)?(?:db|database)|fresh\s+(?:db|database)|clear\s+(?:the\s+)?(?:db|database|tables?))\b/i.test(
+            session.task || "",
+          );
+        const isDestructiveSql =
+          /\b(?:drop\s+(?:table|database|schema|index|view)|truncate\s+table)\b/i.test(
+            rawQuery,
+          );
+        if ((shouldReset || isDestructiveSql) && !hasExplicitDestructiveDbAuth) {
+          throw new Error(
+            `Blocked unrequested destructive database operation (${shouldReset ? "reset=true" : "DROP/TRUNCATE SQL"}): inspect schema with db_inspect first and obtain explicit user authorization before wiping or dropping tables.`,
+          );
+        }
         let resetInfo: Awaited<ReturnType<typeof resetProjectDatabase>> | undefined;
         if (shouldReset) {
           resetInfo = await resetProjectDatabase(
@@ -5155,17 +6133,131 @@ export async function executeErenToolCall(input: {
         output = await executeSummonTitan({
           session,
           args,
-          modelClient: modelClient ?? defaultErenGeminiClient,
+          modelClient: modelClient ?? defaultErenUniversalClient,
           allDeclarations: getErenFunctionDeclarations(),
           executeTool: (toolInput) =>
             executeErenToolCall({
               ...toolInput,
-              modelClient: modelClient ?? defaultErenGeminiClient,
+              modelClient: modelClient ?? defaultErenUniversalClient,
             }),
           config,
           signal,
           onEvent,
         });
+        break;
+      }
+
+      case "delegate_background_task": {
+        if (config?.deepworkRunId || (config?.titanDepth ?? 0) > 0) {
+          throw new Error(
+            "Recursive delegate_background_task calls inside DeepWork or Titan subagents are forbidden.",
+          );
+        }
+        const objective =
+          typeof args.objective === "string" ? args.objective.trim() : "";
+        const detailedDirective =
+          typeof args.detailed_directive === "string"
+            ? args.detailed_directive.trim()
+            : "";
+        if (!objective || !detailedDirective) {
+          throw new Error(
+            "delegate_background_task requires non-empty 'objective' and 'detailed_directive'.",
+          );
+        }
+
+        const { createHash } = await import("node:crypto");
+        const explicitIdemKey =
+          typeof args.idempotency_key === "string" && args.idempotency_key.trim()
+            ? args.idempotency_key.trim()
+            : `${session.id}:${createHash("sha256").update(`${objective}\n${detailedDirective}`).digest("hex").slice(0, 16)}`;
+
+        const { delegateBackgroundTask } = await import("./deepwork");
+        const delegated = await delegateBackgroundTask({
+          userId: session.ownerId,
+          workspaceId: session.projectId,
+          conversationId: session.conversationId ?? session.id,
+          parentTaskId: session.id,
+          objective,
+          detailedDirective,
+          idempotencyKey: explicitIdemKey,
+          executionType:
+            typeof args.execution_type === "string"
+              ? (args.execution_type as any)
+              : undefined,
+          executionMode:
+            args.execution_mode === "write_enabled" ? "write_enabled" : "read_only",
+          contextFiles: Array.isArray(args.context_files)
+            ? args.context_files.filter((x): x is string => typeof x === "string")
+            : undefined,
+          researchScope:
+            typeof args.research_scope === "string" ? args.research_scope : undefined,
+          selectedModel:
+            typeof args.selected_model === "string" && args.selected_model.trim()
+              ? args.selected_model.trim()
+              : session.selectedDeepWorkModelId ?? session.requestedModel ?? session.model,
+          allowModelFallback: config?.allowModelFallback,
+          priority:
+            args.priority === "low" || args.priority === "high"
+              ? args.priority
+              : "normal",
+          requiresVision: args.requires_vision === true,
+          allowBrowser: args.allow_browser !== false,
+          allowMcp: args.allow_mcp === true,
+          allowTitans: args.allow_titans !== false,
+          budgets: {
+            ...(typeof args.max_duration_ms === "number"
+              ? { maxDurationMs: args.max_duration_ms }
+              : {}),
+            ...(typeof args.max_tokens === "number"
+              ? { maxTokens: args.max_tokens }
+              : {}),
+            ...(typeof args.max_steps === "number"
+              ? { maxSteps: args.max_steps }
+              : {}),
+            ...(typeof args.max_cost_usd === "number"
+              ? { maxCostUsd: args.max_cost_usd }
+              : {}),
+          },
+          ...(session.taskEffort?.tier ? { effortTier: session.taskEffort.tier } : {}),
+        });
+
+        if (!delegated.delegated || !delegated.backgroundTaskId || !delegated.run) {
+          output = {
+            ok: false,
+            delegated: false,
+            rejected_by_policy: true,
+            reason: delegated.error ?? delegated.policyEvaluation.reason,
+            policy: delegated.policyEvaluation,
+            message:
+              "DeepWork delegation skipped by selective policy; handle this request directly in foreground.",
+          };
+          break;
+        }
+
+        if (!session.backgroundTaskIds) {
+          session.backgroundTaskIds = [];
+        }
+        if (!session.backgroundTaskIds.includes(delegated.backgroundTaskId)) {
+          session.backgroundTaskIds.push(delegated.backgroundTaskId);
+        }
+
+        output = {
+          ok: true,
+          delegated: true,
+          deduplicated: Boolean(delegated.deduplicated),
+          background_task_id: delegated.backgroundTaskId,
+          status: delegated.run.status,
+          execution_type: delegated.run.executionType,
+          execution_mode: delegated.run.executionMode,
+          inherited_model: {
+            providerId: delegated.run.modelSnapshotJson.providerId,
+            modelId: delegated.run.modelSnapshotJson.modelId,
+            modelDisplayName: delegated.run.modelSnapshotJson.modelDisplayName,
+          },
+          message: delegated.deduplicated
+            ? `Background run '${delegated.backgroundTaskId}' was already queued (idempotent replay); continuing foreground work.`
+            : `Delegated background run '${delegated.backgroundTaskId}' queued immediately on ${delegated.run.modelSnapshotJson.modelDisplayName}. Continue productive foreground work without waiting.`,
+        };
         break;
       }
 
@@ -5215,6 +6307,48 @@ export async function executeErenToolCall(input: {
             ...(p.error ? { error: p.error } : {}),
           })),
         };
+        break;
+      }
+
+      case "discover_terminal_capabilities": {
+        const root = await ensureWorkspace(session.workspaceOwnerId, session.projectId);
+        const category =
+          typeof args.category === "string" && args.category.trim() ? args.category.trim() : undefined;
+        const onlyAvailable = args.only_available === true;
+        const checkCommand =
+          typeof args.check_command === "string" && args.check_command.trim()
+            ? args.check_command.trim()
+            : undefined;
+        const report = discoverAll107Commands({
+          workspacePath: root,
+          ...(category
+            ? { category: category as NonNullable<Parameters<typeof discoverAll107Commands>[0]>["category"] }
+            : {}),
+          onlyAvailable,
+        });
+        const installPlan = checkCommand
+          ? planMissingDependencyInstall({ commandOrBinary: checkCommand, workspacePath: root })
+          : undefined;
+        const verification =
+          args.verify === true && checkCommand
+            ? await verifyInstalledCommand({ commandOrBinary: checkCommand, workspacePath: root })
+            : undefined;
+        output = {
+          ok: true,
+          totalCatalogCount: report.totalCatalogCount,
+          availableCount: report.availableCount,
+          unavailableCount: report.unavailableCount,
+          categorySummary: report.categorySummary,
+          runtime: report.runtime,
+          commands: report.commands,
+          ...(installPlan ? { installPlan } : {}),
+          ...(verification ? { verification } : {}),
+        };
+        onEvent?.(
+          "check_completed",
+          `discover_terminal_capabilities: ${report.availableCount}/${report.totalCatalogCount} commands available`,
+          output,
+        );
         break;
       }
 
@@ -5446,6 +6580,7 @@ export async function executeErenToolCall(input: {
         });
 
         mediaAttachments = media;
+        session.lastVerificationTurn = Math.max(session.lastVerificationTurn ?? 0, session.turn);
 
         onEvent?.(
           "check_completed",
@@ -5520,6 +6655,8 @@ export async function executeErenToolCall(input: {
             );
           },
         });
+
+        session.lastVerificationTurn = Math.max(session.lastVerificationTurn ?? 0, session.turn);
 
         output = {
           ok: report.status === "passed",
@@ -7411,29 +8548,98 @@ export async function executeErenToolCall(input: {
                   "",
               );
 
+    const contract = classifyToolOutcomeContract(toolName, output);
+    const enrichedOutput: Record<string, unknown> = {
+      ...output,
+      ok: contract.ok,
+      executionId,
+      executionState: contract.executionState,
+      ...(contract.errorCategory ? { errorCategory: contract.errorCategory } : {}),
+    };
+    if (
+      !contract.ok &&
+      typeof enrichedOutput.error !== "string" &&
+      typeof contract.reason === "string" &&
+      contract.reason.trim()
+    ) {
+      enrichedOutput.error = contract.reason;
+    }
+
     await recordGovernanceAudit({
       userId: session.ownerId,
       workspaceId: session.workspaceId,
       action: `eren_tool:${toolName}`,
       resourceType: "eren_session",
       resourceId: session.id,
-      status: output.ok === false ? "failed" : "completed",
+      status: contract.ok ? "completed" : contract.executionState === "BLOCKED" ? "denied" : "failed",
       metadata: {
         tool: toolName,
+        executionId,
+        executionState: contract.executionState,
         path: auditTarget.slice(0, 200),
-        ok: Boolean(output.ok),
+        ok: contract.ok,
       },
     });
 
-    const safeOutput = redactSecretsInObject(output);
+    const safeOutput = redactSecretsInObject(enrichedOutput);
+    recordToolExecutionTrace(session, {
+      executionId,
+      toolCallId: input.toolCallId,
+      toolName,
+      idempotencyKey,
+      executionState: contract.executionState,
+      ok: contract.ok,
+      invoked: true,
+      validated: contract.errorCategory !== "validation_failure",
+      authenticated:
+        contract.errorCategory !== "authentication_failure" &&
+        contract.errorCategory !== "not_configured",
+      completed:
+        contract.executionState === "SUCCESS" || contract.executionState === "FAILED",
+      resultValidated: contract.ok === true,
+      deliveredToCaller: false,
+      attemptCount:
+        typeof safeOutput.attemptCount === "number" && Number.isFinite(safeOutput.attemptCount)
+          ? safeOutput.attemptCount
+          : 1,
+      ...(contract.errorCategory ? { errorCategory: contract.errorCategory } : {}),
+      ...(contract.reason ? { error: contract.reason } : {}),
+      durationMs: Date.now() - startedAtMs,
+      startedAt: startedAtIso,
+      completedAt: new Date().toISOString(),
+    });
 
     return {
-      ok: safeOutput.ok !== false,
+      ok: contract.ok,
+      executionId,
+      executionState: contract.executionState,
+      ...(contract.errorCategory ? { errorCategory: contract.errorCategory } : {}),
       result: safeOutput,
       ...(mediaAttachments.length > 0 ? { media: mediaAttachments } : {}),
     };
   } catch (error) {
+    const errClass = classifyToolError(error, toolName);
     if (error instanceof DOMException && error.name === "AbortError") {
+      recordToolExecutionTrace(session, {
+        executionId,
+        toolCallId: input.toolCallId,
+        toolName,
+        idempotencyKey,
+        executionState: "CANCELLED",
+        ok: false,
+        invoked: true,
+        validated: true,
+        authenticated: true,
+        completed: false,
+        resultValidated: false,
+        deliveredToCaller: false,
+        attemptCount: 1,
+        errorCategory: "cancelled",
+        error: errClass.message,
+        durationMs: Date.now() - startedAtMs,
+        startedAt: startedAtIso,
+        completedAt: new Date().toISOString(),
+      });
       throw error;
     }
     const message = redactSecrets(
@@ -7442,6 +8648,7 @@ export async function executeErenToolCall(input: {
       ),
     );
     const isDenied =
+      errClass.executionState === "BLOCKED" ||
       /Protected path|Unsafe workspace path|escaped its boundary|Wall 3|Disallowed check|Invalid check|Unknown or disallowed tool/i.test(
         message,
       );
@@ -7454,14 +8661,43 @@ export async function executeErenToolCall(input: {
       status: isDenied ? "denied" : "failed",
       metadata: {
         tool: toolName,
-        path: String(args.path ?? args.from_path ?? args.check ?? ""),
+        executionId,
+        executionState: errClass.executionState,
+        errorCategory: errClass.errorCategory,
+        path: String(safeArgsObject.path ?? safeArgsObject.from_path ?? safeArgsObject.check ?? ""),
         error: message.slice(0, 300),
       },
     });
+    recordToolExecutionTrace(session, {
+      executionId,
+      toolCallId: input.toolCallId,
+      toolName,
+      idempotencyKey,
+      executionState: errClass.executionState,
+      ok: false,
+      invoked: true,
+      validated: true,
+      authenticated: errClass.errorCategory !== "authentication_failure",
+      completed: false,
+      resultValidated: false,
+      deliveredToCaller: false,
+      attemptCount: 1,
+      errorCategory: errClass.errorCategory,
+      error: message,
+      durationMs: Date.now() - startedAtMs,
+      startedAt: startedAtIso,
+      completedAt: new Date().toISOString(),
+    });
     return {
       ok: false,
+      executionId,
+      executionState: errClass.executionState,
+      errorCategory: errClass.errorCategory,
       result: {
         ok: false,
+        executionId,
+        executionState: errClass.executionState,
+        errorCategory: errClass.errorCategory,
         error: message,
       },
     };

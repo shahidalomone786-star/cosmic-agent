@@ -48,6 +48,32 @@ export type {
   FunctionalTestScenario,
   FunctionalTestSuiteResult,
 } from "./eren-functional-qa";
+import type {
+  ErenRecordedToolOutcome,
+  ErenToolErrorCategory,
+  ErenToolExecutionState,
+  ErenToolExecutionTrace,
+} from "./tool-execution-contract";
+export type {
+  ErenRecordedToolOutcome,
+  ErenToolErrorCategory,
+  ErenToolExecutionState,
+  ErenToolExecutionTrace,
+} from "./tool-execution-contract";
+import type {
+  ErenLifecyclePhase,
+  ErenTaskEffortAssessment,
+  ErenTaskEffortBudgets,
+  ErenTaskEffortSignals,
+  ErenTaskEffortTier,
+} from "./intent/intent-types";
+export type {
+  ErenLifecyclePhase,
+  ErenTaskEffortAssessment,
+  ErenTaskEffortBudgets,
+  ErenTaskEffortSignals,
+  ErenTaskEffortTier,
+} from "./intent/intent-types";
 
 export type ErenStatus =
   | "queued"
@@ -93,7 +119,13 @@ export type ErenEventType =
   | "popup_requested"
   | "popup_resolved"
   | "UI_POPUP_REQUEST"
-  | "popup_lifecycle";
+  | "popup_lifecycle"
+  | "background_task_delegated"
+  | "background_task_completed"
+  | "effort_classified"
+  | "milestone_progress"
+  | "quality_gate_checked"
+  | "capability_advisory";
 
 export type ErenPopupLifecycleStage =
   | "REQUESTED"
@@ -352,11 +384,41 @@ export interface ErenLiveStatusSnapshot {
 }
 
 export interface ErenModelNotice {
-  type: "model_fallback" | "model_escalated";
+  type: "model_fallback" | "model_escalated" | "capability_advisory";
   fromModel: string;
   toModel: string;
   reason: string;
   timestamp: string;
+}
+
+export interface ErenRequirementTraceItem {
+  id: string;
+  requirement: string;
+  implementationLocation?: string;
+  verificationMethod?: string;
+  actualResult?: string;
+  status: "pending" | "in_progress" | "implemented" | "verified" | "failed" | "not_verified";
+}
+
+export interface ErenQualityGateState {
+  passed: boolean;
+  continuationCount: number;
+  lastCheckedAt: string;
+  missingItems: string[];
+  staleVerification: boolean;
+  staleReview: boolean;
+  reviewCompleted: boolean;
+  blockedReason?: string;
+}
+
+export interface ErenModelSuitabilityAdvisory {
+  modelId: string;
+  suitable: boolean;
+  severity: "none" | "advisory" | "warning";
+  message?: string;
+  reasons: string[];
+  recommendedModels: string[];
+  checkedAt: string;
 }
 
 export interface ErenEvent {
@@ -390,6 +452,8 @@ export interface ErenEvent {
     outputTokens?: number;
     totalTokens?: number;
   };
+  verificationGate?: ErenVerificationGateSummary;
+  backgroundTaskId?: string;
 }
 
 export interface ErenPlanStep {
@@ -399,6 +463,11 @@ export interface ErenPlanStep {
 
 export interface ErenPlan {
   steps: ErenPlanStep[];
+  architectureSummary?: string;
+  affectedFiles?: string[];
+  verificationStrategy?: string;
+  requirements?: ErenRequirementTraceItem[];
+  reviewChecklist?: Record<string, boolean>;
   updatedAt: string;
 }
 
@@ -410,6 +479,10 @@ export interface ErenUsage {
   turns: number;
   toolCallCount?: number;
   estimatedCostUsd?: number;
+  failedModelAttempts?: number;
+  recoveryCalls?: number;
+  screenshotPayloads?: number;
+  compactionCount?: number;
 }
 
 export interface ErenModelRoutingDecisionRecord {
@@ -428,9 +501,18 @@ export interface ErenModelRoutingDecisionRecord {
 export interface ErenRecoveryAttemptRecord {
   turn: number;
   signature: string;
-  reason: "identical_tool_call" | "passive_read_search_streak" | "redundant_range_read" | "unchanged_plan_update";
+  reason:
+    | "identical_tool_call"
+    | "repeated_failed_strategy"
+    | "self_correction_verified"
+    | "passive_read_search_streak"
+    | "redundant_range_read"
+    | "unchanged_plan_update"
+    | "model_rate_limit"
+    | "model_retry"
+    | "budget_checkpoint";
   attempt: number;
-  action: "warning" | "terminated";
+  action: "warning" | "terminated" | "recovered" | "paused";
   tool?: string;
   timestamp: string;
 }
@@ -543,6 +625,9 @@ export interface ErenModelTurnResponse {
   escalation?: ErenModelTransition;
   keyId?: string;
   keyLabel?: string;
+  failedAttempts?: number;
+  recoveryCalls?: number;
+  retryDelaysMs?: number[];
 }
 
 export interface ErenPendingQuestion {
@@ -565,6 +650,7 @@ export interface ErenWebSearchResult {
     outputTokens: number;
     totalTokens: number;
   };
+  failedAttempts?: number;
 }
 
 export interface ErenModelTurnRequest {
@@ -579,6 +665,11 @@ export interface ErenModelTurnRequest {
   thinkingOptions?: unknown;
   responseMimeType?: string;
   temperature?: number;
+  allowModelFallback?: boolean;
+  allowEscalation?: boolean;
+  strictModelPolicy?: boolean;
+  rateLimitBaseDelayMs?: number;
+  rateLimitMaxDelayMs?: number;
   onNarrationChunk?: (chunk: string) => void;
 }
 
@@ -590,6 +681,7 @@ export interface ErenModelClient {
     deadlineAt?: number;
     ownerId?: string;
     signal?: AbortSignal;
+    allowModelFallback?: boolean;
   }): Promise<ErenWebSearchResult>;
 }
 
@@ -605,13 +697,26 @@ export interface ErenLoopConfig {
   compactionModel?: string;
   enableSmartCompaction?: boolean;
   enableModelRouting?: boolean;
+  allowModelFallback?: boolean;
+  allowModelEscalation?: boolean;
+  strictUserOnly?: boolean;
   preferredModelCategory?: ModelRoutingCategory;
   maxTotalTokensBudget?: number;
   maxEstimatedCostUsd?: number;
+  maxToolCalls?: number;
+  maxRecoveryCalls?: number;
   maxConsecutiveReadSearchOps?: number;
   maxIdenticalToolCalls?: number;
   maxConsecutiveUnchangedPlanUpdates?: number;
   maxRecoveryAttemptsPerSignature?: number;
+  taskEffortOverride?: ErenTaskEffortTier;
+  checkpointIntervalTurns?: number;
+  enableQualityCompletionGate?: boolean;
+  strictQualityGate?: boolean;
+  maxQualityGateContinuations?: number;
+  requirePostEditVerification?: boolean;
+  rateLimitBaseDelayMs?: number;
+  rateLimitMaxDelayMs?: number;
   autonomyTaskId?: string;
   disableAutoMemory?: boolean;
   enforceAiCredentialPreflight?: boolean;
@@ -628,6 +733,44 @@ export interface ErenLoopConfig {
   titanMaxTurns?: number;
   titanMaxTokens?: number;
   titanTimeoutMs?: number;
+  parentDeadlineAt?: number;
+  titanDepth?: number;
+  titanWorkerId?: string;
+  deepworkRunId?: string;
+  titanRateLimitBaseDelayMs?: number;
+  titanJournal?: {
+    beginJournalStep: (input: {
+      taskId: string;
+      userId: string;
+      executionId: string;
+      stepIndex: number;
+      idempotencyKey: string;
+      stepKind: string;
+      actionName: string;
+      intentSummary: string;
+      payload: unknown;
+      isIdempotent: boolean;
+      modelCategory?: string | null;
+      modelUsed?: string | null;
+    }) => Promise<{
+      decision: "proceed" | "already_completed" | "uncertain_in_flight";
+      step: { resultSnapshot?: Record<string, unknown> | null };
+    }>;
+    completeJournalStep: (input: {
+      taskId: string;
+      idempotencyKey: string;
+      verificationStatus: "REAL" | "FIXTURE" | "NOT_VERIFIED";
+      resultSnapshot?: Record<string, unknown> | null;
+      modelCategory?: string | null;
+      modelUsed?: string | null;
+    }) => Promise<void>;
+    failJournalStep: (input: {
+      taskId: string;
+      idempotencyKey: string;
+      error: string;
+      verificationStatus?: "REAL" | "FIXTURE" | "NOT_VERIFIED";
+    }) => Promise<void>;
+  };
   executeWebSearch?: (input: {
     query: string;
     model: string;
@@ -715,6 +858,7 @@ export interface ErenSessionState {
   task: string;
   model: string;
   requestedModel?: string;
+  selectedDeepWorkModelId?: string;
   effectiveModel?: string;
   modelNotices?: ErenModelNotice[];
   status: ErenStatus;
@@ -762,10 +906,54 @@ export interface ErenSessionState {
   events: ErenEvent[];
   eventSequence: number;
   readFilesInRun: string[];
+  readFileCache?: Record<
+    string,
+    {
+      sha256: string;
+      totalLines: number;
+      fullFileRead: boolean;
+      ranges: Array<{ start: number; end: number }>;
+      lastReadTurn: number;
+      compactedOut?: boolean;
+    }
+  >;
+  executedToolCallIds?: string[];
+  recordedToolOutcomes?: Record<string, ErenRecordedToolOutcome>;
+  toolExecutionTraces?: ErenToolExecutionTrace[];
+  failedAttemptsSummary?: string[];
   pinnedFiles?: string[];
   knowledgeSummary?: string;
   compactionCount?: number;
   savedContents?: GeminiContent[];
+  pausedDuringModelTurn?: boolean;
+  rateLimitPausesCount?: number;
+  lastRetryAfterMs?: number;
+  checkpoint?: {
+    stoppedAtTurn: number;
+    reason: string;
+    errorCode?: string;
+    taskEffortTier?: ErenTaskEffortTier;
+    architectureSummary?: string;
+    completedWork: string;
+    changedFiles: string[];
+    remainingWork?: string;
+    readFiles?: string[];
+    incompleteSteps?: string[];
+    requirementTraceability?: ErenRequirementTraceItem[];
+    lastVerificationTurn?: number;
+    lastReviewTurn?: number;
+    updatedAt: string;
+  };
+  taskEffort?: ErenTaskEffortAssessment;
+  budgets?: ErenTaskEffortBudgets;
+  requirementTraceability?: ErenRequirementTraceItem[];
+  lastMutationTurn?: number;
+  lastVerificationTurn?: number;
+  lastReviewTurn?: number;
+  reviewChangesCount?: number;
+  qualityGateState?: ErenQualityGateState;
+  modelSuitabilityAdvisory?: ErenModelSuitabilityAdvisory;
+  milestones?: string[];
   priorTurnsSummary?: string;
   memoryAttribution?: MemoryAttributionSummary;
   executionGate?: {
@@ -794,4 +982,48 @@ export interface ErenSessionState {
   latestScreenshotId?: string | null;
   latestVerificationStatus?: "REAL" | "FIXTURE" | "NOT_VERIFIED";
   activeAutonomyTaskId?: string;
+  backgroundTaskIds?: string[];
+  deepworkContinuation?: {
+    runId: string;
+    parentTaskId: string;
+    reportVersion: number;
+  };
+  runCheckResults?: ErenRunCheckRecord[];
+  verificationGate?: ErenVerificationGateSummary;
 }
+
+export interface ErenRunCheckRecord {
+  check: "typecheck" | "build" | "test";
+  ok: boolean;
+  exitCode: number;
+  runner: string;
+  durationMs: number;
+  timedOut?: boolean;
+  qualityGateFailed?: boolean;
+  testCounts?: {
+    framework: string;
+    tests: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+  };
+  testQualityValid?: boolean;
+  testQualitySummary?: string;
+  testQualityIssues?: string[];
+  timestamp: string;
+}
+
+export interface ErenVerificationGateSummary {
+  overallStatus: "PASS" | "PARTIAL" | "FAIL" | "NOT_VERIFIED";
+  finalVerificationPassed: boolean;
+  qaVerdict: "PASS" | "FAIL" | "BLOCKED" | "NOT_VERIFIED";
+  visualQaCount: number;
+  functionalQaCount: number;
+  checksExecuted: number;
+  failedChecks: number;
+  fakeTestDetected: boolean;
+  summaryCorrected: boolean;
+  issues: string[];
+  updatedAt: string;
+}
+
