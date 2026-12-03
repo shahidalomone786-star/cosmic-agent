@@ -3,6 +3,11 @@ import { selectModelForTask } from "../model-router";
 import type { WorkflowDomain } from "../workflows/types";
 import type {
   ErenExecutionGateResult,
+  ErenLifecyclePhase,
+  ErenTaskEffortAssessment,
+  ErenTaskEffortBudgets,
+  ErenTaskEffortSignals,
+  ErenTaskEffortTier,
   IntentCategory,
   IntentClassification,
 } from "./intent-types";
@@ -384,3 +389,355 @@ export function evaluateErenExecutionGate(
     modelCategoryUsed: classification.modelCategoryUsed,
   };
 }
+
+export function resolveTaskEffortBudgets(
+  tier: ErenTaskEffortTier,
+  overrides?: Partial<ErenTaskEffortBudgets>,
+): ErenTaskEffortBudgets {
+  const baseByTier: Record<ErenTaskEffortTier, ErenTaskEffortBudgets> = {
+    conversation: {
+      maxTurns: 6,
+      maxRuntimeMs: 60_000,
+      maxToolCalls: 0,
+      maxTotalTokensBudget: 120_000,
+      maxConsecutiveReadSearchOps: 4,
+      checkpointIntervalTurns: 6,
+    },
+    small_execution: {
+      maxTurns: 24,
+      maxRuntimeMs: 5 * 60_000,
+      maxToolCalls: 50,
+      maxTotalTokensBudget: 350_000,
+      maxConsecutiveReadSearchOps: 10,
+      checkpointIntervalTurns: 8,
+    },
+    standard_engineering: {
+      maxTurns: 48,
+      maxRuntimeMs: 12 * 60_000,
+      maxToolCalls: 140,
+      maxTotalTokensBudget: 1_000_000,
+      maxConsecutiveReadSearchOps: 16,
+      checkpointIntervalTurns: 8,
+    },
+    deep_engineering: {
+      maxTurns: 85,
+      maxRuntimeMs: 25 * 60_000,
+      maxToolCalls: 260,
+      maxTotalTokensBudget: 2_500_000,
+      maxConsecutiveReadSearchOps: 24,
+      checkpointIntervalTurns: 10,
+    },
+    long_horizon_engineering: {
+      maxTurns: 120,
+      maxRuntimeMs: 45 * 60_000,
+      maxToolCalls: 420,
+      maxTotalTokensBudget: 4_500_000,
+      maxConsecutiveReadSearchOps: 28,
+      checkpointIntervalTurns: 10,
+    },
+  };
+
+  const base = baseByTier[tier];
+  return {
+    maxTurns: typeof overrides?.maxTurns === "number" && overrides.maxTurns > 0 ? overrides.maxTurns : base.maxTurns,
+    maxRuntimeMs:
+      typeof overrides?.maxRuntimeMs === "number" && overrides.maxRuntimeMs > 0
+        ? overrides.maxRuntimeMs
+        : base.maxRuntimeMs,
+    maxToolCalls:
+      typeof overrides?.maxToolCalls === "number" && overrides.maxToolCalls >= 0
+        ? overrides.maxToolCalls
+        : base.maxToolCalls,
+    maxTotalTokensBudget:
+      typeof overrides?.maxTotalTokensBudget === "number" && overrides.maxTotalTokensBudget >= 0
+        ? overrides.maxTotalTokensBudget
+        : base.maxTotalTokensBudget,
+    maxConsecutiveReadSearchOps:
+      typeof overrides?.maxConsecutiveReadSearchOps === "number" && overrides.maxConsecutiveReadSearchOps > 0
+        ? overrides.maxConsecutiveReadSearchOps
+        : base.maxConsecutiveReadSearchOps,
+    checkpointIntervalTurns:
+      typeof overrides?.checkpointIntervalTurns === "number" && overrides.checkpointIntervalTurns > 0
+        ? overrides.checkpointIntervalTurns
+        : base.checkpointIntervalTurns,
+  };
+}
+
+function estimateRequirementCount(prompt: string): number {
+  const bullets = (prompt.match(/(?:^|\n)\s*(?:[-*]|\d+[.)])\s+/g) ?? []).length;
+  const clauses = prompt
+    .split(/(?:\n+|;\s+|\b(?:and\s+also|additionally|furthermore|including|plus)\b|,\s+(?:then|and)\s+)/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 12);
+  const commaParts = (prompt.match(/,\s+/g) ?? []).length;
+  return Math.max(1, bullets, Math.min(12, clauses.length + (commaParts >= 3 ? 2 : 0)));
+}
+
+export function classifyErenTaskEffort(
+  promptInput: string,
+  options?: {
+    executionGate?: ErenExecutionGateResult;
+    hasPriorActionableContext?: boolean;
+    hasExistingWorkspaceFiles?: boolean;
+    workspaceFileCount?: number;
+    overrideTier?: ErenTaskEffortTier;
+  },
+): ErenTaskEffortAssessment {
+  const prompt = (promptInput ?? "").trim();
+  const lower = prompt.toLowerCase();
+  const gate =
+    options?.executionGate ??
+    evaluateErenExecutionGate(prompt, {
+      hasPriorActionableContext: options?.hasPriorActionableContext,
+    });
+
+  if (options?.overrideTier) {
+    const tier = options.overrideTier;
+    const isConv = tier === "conversation";
+    return {
+      tier,
+      score: tier === "long_horizon_engineering" ? 95 : tier === "deep_engineering" ? 75 : tier === "standard_engineering" ? 50 : tier === "small_execution" ? 25 : 0,
+      reasons: [`Task effort explicitly overridden to '${tier}'.`],
+      signals: {
+        requirementCount: estimateRequirementCount(prompt),
+        multiFileScope: tier !== "conversation" && tier !== "small_execution",
+        fullStackScope: tier === "deep_engineering" || tier === "long_horizon_engineering",
+        databaseOrMigration: /\b(database|postgres|sqlite|sql|schema|migration|wal|acid)\b/i.test(lower),
+        architectureOrRefactor: /\b(architect|refactor|redesign|migrate|multi-module|monorepo)\b/i.test(lower),
+        uiOrDesignScope: /\b(ui|ux|design|css|html|page|dashboard|responsive|react|component|layout|portfolio|landing)\b/i.test(lower),
+        debuggingScope: /\b(debug|bug|fix|root[\s-]+cause|investigat|diagnos|crash|broken|fail)\b/i.test(lower),
+        deepResearchOrAudit: /\b(research|audit|benchmark|exhaustive|comprehensive|in[\s-]+depth)\b/i.test(lower),
+        independentParallelWorkstreams: tier === "long_horizon_engineering",
+        highRisk: Boolean(gate.requiresApproval || /\b(auth|security|payment|migration|delete|production)\b/i.test(lower)),
+      },
+      recommendedLifecycle: isConv
+        ? ["UNDERSTAND", "DELIVER"]
+        : ["UNDERSTAND", "INVESTIGATE", "ARCHITECT", "PLAN", "IMPLEMENT", "INTEGRATE", "TEST", "REVIEW", "POLISH", "VERIFY", "DELIVER"],
+      shouldPlan: tier !== "conversation" && tier !== "small_execution",
+      shouldInspectProjectFirst: !isConv,
+      shouldRunVisualQa: tier === "deep_engineering" || tier === "long_horizon_engineering",
+      shouldRunFunctionalQa: tier === "standard_engineering" || tier === "deep_engineering" || tier === "long_horizon_engineering",
+      shouldReviewChanges: tier === "deep_engineering" || tier === "long_horizon_engineering",
+      shouldConsiderDeepWork: tier === "long_horizon_engineering",
+      recommendedBudgets: resolveTaskEffortBudgets(tier),
+    };
+  }
+
+  // Rule 0: Conversation / informational / exploratory (execution disallowed)
+  if (!gate.executionAllowed || gate.category === "conversational" || gate.category === "informational" || gate.category === "exploratory") {
+    return {
+      tier: "conversation",
+      score: 0,
+      reasons: ["Conversational, informational, or exploratory prompt; fast natural response without heavy tooling."],
+      signals: {
+        requirementCount: 1,
+        multiFileScope: false,
+        fullStackScope: false,
+        databaseOrMigration: false,
+        architectureOrRefactor: false,
+        uiOrDesignScope: false,
+        debuggingScope: false,
+        deepResearchOrAudit: false,
+        independentParallelWorkstreams: false,
+        highRisk: false,
+      },
+      recommendedLifecycle: ["UNDERSTAND", "DELIVER"],
+      shouldPlan: false,
+      shouldInspectProjectFirst: false,
+      shouldRunVisualQa: false,
+      shouldRunFunctionalQa: false,
+      shouldReviewChanges: false,
+      shouldConsiderDeepWork: false,
+      recommendedBudgets: resolveTaskEffortBudgets("conversation"),
+    };
+  }
+
+  const requirementCount = estimateRequirementCount(prompt);
+  const fullStackScope =
+    /\b(full[-\s]?stack|frontend\s+(?:and|&|\+)\s+backend|backend\s+(?:and|&|\+)\s+frontend|end[-\s]?to[-\s]?end\s+app|auth(?:entication)?\s+(?:and|&|\+)\s+(?:database|db|crud)|server\.ts|api\s+and\s+ui|saas\s+app)\b/i.test(lower) ||
+    (/\b(api|endpoint|server|backend|routes?)\b/i.test(lower) && /\b(ui|frontend|react|page|dashboard|html|css|component)\b/i.test(lower) && /\b(database|db|sql|postgres|sqlite|persist)\b/i.test(lower));
+  const databaseOrMigration =
+    /\b(database|postgres(?:ql)?|sqlite|drizzle|prisma|schema|migration|wal|acid|multi[-\s]?tenant|crud\s+persistence|table)\b/i.test(lower);
+  const architectureOrRefactor =
+    /\b(architect(?:ure|ural)?|refactor(?:ing)?|re-?architect|large\s+codebase|multi[-\s]?module|monorepo|orchestration\s+engine|dag\s+workflow|overhaul|complete\s+redesign)\b/i.test(lower);
+  const uiOrDesignScope =
+    /\b(ui|ux|design\s+(?:system|dna)|responsive|viewport|desktop|tablet|mobile|dashboard|portfolio|landing\s+page|redesign|layout|css|html|react|component|page)\b/i.test(lower);
+  const debuggingScope =
+    /\b(debug|bug|fix|root[\s-]+cause|diagnos|crash|memory\s+leak|race\s+condition|deadlock|regression|broken|failing\s+tests?)\b/i.test(lower);
+  const deepResearchOrAudit =
+    /\b(for\s+(?:several\s+)?hours?|hours[-\s]+long|in\s+depth|comprehensive|exhaustive|entire\s+(?:repo|repository|codebase)|codebase\s+audit|architectural\s+(?:problems?|audit|review)|benchmark\s+\d+|(?:1\d|[2-9]\d|\d{3,})\s+(?:platforms?|sources?|competitors?|papers?|sites?|files?|endpoints?|apis?|brokers?)|across\s+many\s+sources|deep\s+(?:research|investigation|analysis|audit))\b/i.test(lower);
+  const independentParallelWorkstreams =
+    /\b(in\s+the\s+background|background\s+(?:research|task|worker|analysis|investigation)|inform\s+me\s+when\s+(?:finished|done)|while\s+(?:building|working\s+on|implementing)|meanwhile|concurrently|multiple\s+independent\s+(?:workstreams?|streams?|tracks?)|asynchronously)\b/i.test(lower);
+  const explicitSmallScope =
+    /\b(single\s+file|one\s+file|one-file|small\s+(?:ui\s+)?(?:change|fix|tweak|script|edit)|typo|rename\s+button|simple\s+landing\s+page|quick\s+check|read\s+back\s+to\s+confirm)\b/i.test(lower) ||
+    (/\b(?:[a-z0-9_/-]+\.[a-z]{1,4})\b/i.test(prompt) && !fullStackScope && !architectureOrRefactor && requirementCount <= 2 && prompt.length <= 140);
+  const multiFileScope =
+    !explicitSmallScope &&
+    (/\b(multi[-\s]?file|multiple\s+files|across\s+(?:the\s+)?(?:repo|codebase|modules?|routes?|components?)|pages|modules|integration|feature|workflow|suite)\b/i.test(lower) ||
+      fullStackScope ||
+      architectureOrRefactor ||
+      requirementCount >= 3 ||
+      (options?.workspaceFileCount ?? 0) >= 6);
+  const highRisk =
+    Boolean(gate.requiresApproval) ||
+    /\b(security|auth(?:entication|orization)?|rbac|secret|credential|migration|payment|billing|webhook|idempoten(?:t|cy)|acid|transaction|crash\s+recovery|race\s+condition|deadlock|concurren(?:cy|t)|data\s+(?:loss|corruption)|encryption|csrf|xss|ssrf|sql\s+injection)\b/i.test(lower);
+
+  let score = 15; // baseline actionable execution
+  const reasons: string[] = [];
+
+  if (explicitSmallScope) {
+    score = Math.min(score, 20);
+    reasons.push("Prompt indicates a focused single-file or small scoped edit/command.");
+  }
+  if (multiFileScope) {
+    score += 20;
+    reasons.push("Multi-file or cross-module scope detected.");
+  }
+  if (requirementCount >= 3) {
+    score += Math.min(20, (requirementCount - 2) * 5);
+    reasons.push(`Multi-requirement specification (~${requirementCount} requirements).`);
+  }
+  if (databaseOrMigration) {
+    score += 15;
+    reasons.push("Database schema, migration, or persistence logic involved.");
+  }
+  if (uiOrDesignScope && !explicitSmallScope) {
+    score += 10;
+    reasons.push("UI/responsive design craftsmanship required.");
+  }
+  if (fullStackScope) {
+    score += 25;
+    reasons.push("Full-stack frontend + backend + data integration required.");
+  }
+  if (architectureOrRefactor) {
+    score += 22;
+    reasons.push("Substantial architectural design or refactoring involved.");
+  }
+  if (debuggingScope && (multiFileScope || highRisk)) {
+    score += 12;
+    reasons.push(
+      multiFileScope
+        ? "Multi-component debugging / root-cause investigation."
+        : "High-risk debugging / root-cause investigation (concurrency, security, or transactional integrity).",
+    );
+  }
+  if (highRisk) {
+    score += !explicitSmallScope ? 15 : 10;
+    reasons.push("High-risk domain (auth, security, concurrency, webhooks, migrations, or transactional integrity).");
+  }
+  if (deepResearchOrAudit) {
+    score += 30;
+    reasons.push("Deep research, large-scale audit, or exhaustive analysis requested.");
+  }
+  if (independentParallelWorkstreams) {
+    score += 25;
+    reasons.push("Multiple independent or background workstreams suitable for DeepWork.");
+  }
+  if (prompt.length >= 450) {
+    score += 10;
+  }
+
+  score = Math.max(0, Math.min(100, score));
+
+  let tier: ErenTaskEffortTier;
+  if (
+    (deepResearchOrAudit && independentParallelWorkstreams) ||
+    (score >= 82 && (deepResearchOrAudit || independentParallelWorkstreams)) ||
+    /\b(multi[-\s]?hour|several\s+hours?|hours[-\s]+long|large[-\s]+scale\s+codebase\s+audit)\b/i.test(lower)
+  ) {
+    tier = "long_horizon_engineering";
+  } else if (
+    score >= 58 ||
+    fullStackScope ||
+    (architectureOrRefactor && (multiFileScope || databaseOrMigration || uiOrDesignScope)) ||
+    (requirementCount >= 5 && (databaseOrMigration || uiOrDesignScope || multiFileScope))
+  ) {
+    tier = "deep_engineering";
+  } else if (
+    !explicitSmallScope &&
+    (score >= 32 || multiFileScope || databaseOrMigration || architectureOrRefactor || highRisk || (uiOrDesignScope && prompt.length > 90) || requirementCount >= 3)
+  ) {
+    tier = "standard_engineering";
+  } else {
+    tier = "small_execution";
+  }
+
+  if (reasons.length === 0) {
+    reasons.push(`Classified as '${tier}' based on prompt scope and deliverables.`);
+  }
+
+  const lifecycleByTier: Record<ErenTaskEffortTier, ErenLifecyclePhase[]> = {
+    conversation: ["UNDERSTAND", "DELIVER"],
+    small_execution: ["UNDERSTAND", "INVESTIGATE", "IMPLEMENT", "TEST", "VERIFY", "DELIVER"],
+    standard_engineering: [
+      "UNDERSTAND",
+      "INVESTIGATE",
+      "PLAN",
+      "IMPLEMENT",
+      "INTEGRATE",
+      "TEST",
+      "VERIFY",
+      "DELIVER",
+    ],
+    deep_engineering: [
+      "UNDERSTAND",
+      "INVESTIGATE",
+      "ARCHITECT",
+      "PLAN",
+      "IMPLEMENT",
+      "INTEGRATE",
+      "TEST",
+      "REVIEW",
+      "POLISH",
+      "VERIFY",
+      "DELIVER",
+    ],
+    long_horizon_engineering: [
+      "UNDERSTAND",
+      "INVESTIGATE",
+      "ARCHITECT",
+      "PLAN",
+      "IMPLEMENT",
+      "INTEGRATE",
+      "TEST",
+      "REVIEW",
+      "POLISH",
+      "VERIFY",
+      "DELIVER",
+    ],
+  };
+
+  return {
+    tier,
+    score,
+    reasons,
+    signals: {
+      requirementCount,
+      multiFileScope,
+      fullStackScope,
+      databaseOrMigration,
+      architectureOrRefactor,
+      uiOrDesignScope,
+      debuggingScope,
+      deepResearchOrAudit,
+      independentParallelWorkstreams,
+      highRisk,
+    },
+    recommendedLifecycle: lifecycleByTier[tier],
+    shouldPlan: tier !== "small_execution",
+    shouldInspectProjectFirst: true,
+    shouldRunVisualQa:
+      uiOrDesignScope && (tier === "deep_engineering" || tier === "long_horizon_engineering"),
+    shouldRunFunctionalQa:
+      (uiOrDesignScope || fullStackScope || databaseOrMigration) &&
+      (tier === "standard_engineering" ||
+        tier === "deep_engineering" ||
+        tier === "long_horizon_engineering"),
+    shouldReviewChanges: tier === "deep_engineering" || tier === "long_horizon_engineering",
+    shouldConsiderDeepWork:
+      tier === "long_horizon_engineering" ||
+      (deepResearchOrAudit && independentParallelWorkstreams),
+    recommendedBudgets: resolveTaskEffortBudgets(tier),
+  };
+}
+

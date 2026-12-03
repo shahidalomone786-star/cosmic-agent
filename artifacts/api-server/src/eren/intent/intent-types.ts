@@ -109,3 +109,61 @@ export interface IntentPlanResult {
   shouldCreateWorkflow: boolean;
   workflowPlan: WorkflowPlan | null;
 }
+
+export type ErenTaskEffortTier =
+  | "conversation"
+  | "small_execution"
+  | "standard_engineering"
+  | "deep_engineering"
+  | "long_horizon_engineering";
+
+export type ErenLifecyclePhase =
+  | "UNDERSTAND"
+  | "INVESTIGATE"
+  | "ARCHITECT"
+  | "PLAN"
+  | "IMPLEMENT"
+  | "INTEGRATE"
+  | "TEST"
+  | "REVIEW"
+  | "POLISH"
+  | "VERIFY"
+  | "DELIVER";
+
+export interface ErenTaskEffortSignals {
+  requirementCount: number;
+  multiFileScope: boolean;
+  fullStackScope: boolean;
+  databaseOrMigration: boolean;
+  architectureOrRefactor: boolean;
+  uiOrDesignScope: boolean;
+  debuggingScope: boolean;
+  deepResearchOrAudit: boolean;
+  independentParallelWorkstreams: boolean;
+  highRisk: boolean;
+}
+
+export interface ErenTaskEffortBudgets {
+  maxTurns: number;
+  maxRuntimeMs: number;
+  maxToolCalls: number;
+  maxTotalTokensBudget: number;
+  maxConsecutiveReadSearchOps: number;
+  checkpointIntervalTurns: number;
+}
+
+export interface ErenTaskEffortAssessment {
+  tier: ErenTaskEffortTier;
+  score: number;
+  reasons: string[];
+  signals: ErenTaskEffortSignals;
+  recommendedLifecycle: ErenLifecyclePhase[];
+  shouldPlan: boolean;
+  shouldInspectProjectFirst: boolean;
+  shouldRunVisualQa: boolean;
+  shouldRunFunctionalQa: boolean;
+  shouldReviewChanges: boolean;
+  shouldConsiderDeepWork: boolean;
+  recommendedBudgets: ErenTaskEffortBudgets;
+}
+
