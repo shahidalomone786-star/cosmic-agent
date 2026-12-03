@@ -8,8 +8,17 @@ import {
   userKeyDailyUsageTable,
   userKeyEventsTable,
   userKeySettingsTable,
+  type ProviderAvailableModelMetadata,
+  type ProviderCircuitState,
 } from "@workspace/db";
 import { redactSecrets, runWithRedactedSecrets } from "../lib/redact-secrets";
+import { getCuratedModelsForProvider } from "../ai/model-registry";
+import {
+  loadProviderCircuitSnapshotsForOwner,
+  getProviderCircuitSnapshot,
+  recordProviderFailure,
+  recordProviderSuccess,
+} from "../ai/provider-resilience";
 import {
   assertKeyVaultConfigured,
   encryptApiKey,
@@ -17,10 +26,17 @@ import {
   extractKeyLast4,
   fingerprintApiKey,
   KEY_VAULT_MAX_KEYS_PER_OWNER,
+  KEY_VAULT_PROVIDERS,
+  normalizeProviderCompatibilityMode,
+  PROVIDER_DEFAULT_BASE_URLS,
+  PROVIDER_DISPLAY_NAMES,
+  PROVIDER_SUPPORTED_COMPATIBILITY_MODES,
+  validateProviderBaseUrl,
   validateProviderKeyFormat,
   type KeyVaultProvider,
   type KeyVaultStatus,
   type KeyVaultStrategy,
+  type ProviderCompatibilityMode,
 } from "./key-vault-crypto";
 import {
   KEY_VALIDATION_CONCURRENCY,
@@ -88,12 +104,12 @@ export function isDatabaseUnavailableError(error: unknown): boolean {
   };
   const code = typeof err.code === "string" ? err.code : "";
   const dbCodes = new Set([
-    "42P01", // undefined_table
-    "08001", // sqlclient_unable_to_establish_sqlconnection
-    "08006", // connection_failure
-    "57P01", // admin_shutdown
-    "57P02", // crash_shutdown
-    "57P03", // cannot_connect_now
+    "42P01",
+    "08001",
+    "08006",
+    "57P01",
+    "57P02",
+    "57P03",
     "ECONNREFUSED",
     "ECONNRESET",
     "ETIMEDOUT",
@@ -156,11 +172,15 @@ export interface PublicVaultKey {
   last4: string;
   status: KeyVaultStatus;
   statusReason: string | null;
+  baseUrl: string | null;
+  compatibilityMode: ProviderCompatibilityMode;
+  availableModels: ProviderAvailableModelMetadata[];
   cooldowns: Record<string, { until: number; count: number }>;
   position: number;
   createdAt: string;
   lastValidatedAt: string | null;
   lastUsedAt: string | null;
+  revokedAt: string | null;
   dailyUsage: {
     date: string;
     requests: number;
@@ -193,8 +213,34 @@ export interface BulkAddLineOutcome {
   key?: PublicVaultKey;
 }
 
+export interface ProviderHealthSummaryItem {
+  provider: KeyVaultProvider;
+  displayName: string;
+  defaultBaseUrl: string;
+  supportedCompatibilityModes: ProviderCompatibilityMode[];
+  activeKeyCount: number;
+  healthyKeyCount: number;
+  revokedKeyCount: number;
+  hasPlatformKey: boolean;
+  circuitState: ProviderCircuitState;
+  failureCount: number;
+  consecutiveRateLimits: number;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  lastCheckedAt: string | null;
+  lastSuccessAt: string | null;
+  openUntil: string | null;
+  availableModels: ProviderAvailableModelMetadata[];
+}
+
 export function getUtcDateString(now = new Date()): string {
   return now.toISOString().slice(0, 10);
+}
+
+function defaultKeyLabelPrefix(provider: KeyVaultProvider): string {
+  if (provider === "gemini") return "Gemini";
+  if (provider === "groq") return "Groq";
+  return PROVIDER_DISPLAY_NAMES[provider];
 }
 
 function toPublicVaultKey(
@@ -229,6 +275,12 @@ function toPublicVaultKey(
     last4: row.last4,
     status: row.status as KeyVaultStatus,
     statusReason: row.statusReason ? redactSecrets(row.statusReason) : null,
+    baseUrl: row.baseUrl ? redactSecrets(row.baseUrl) : null,
+    compatibilityMode: normalizeProviderCompatibilityMode(
+      row.provider as KeyVaultProvider,
+      row.compatibilityMode as ProviderCompatibilityMode | undefined,
+    ),
+    availableModels: Array.isArray(row.availableModels) ? row.availableModels : [],
     cooldowns,
     position: row.position,
     createdAt:
@@ -244,6 +296,11 @@ function toPublicVaultKey(
       ? row.lastUsedAt instanceof Date
         ? row.lastUsedAt.toISOString()
         : String(row.lastUsedAt)
+      : null,
+    revokedAt: row.revokedAt
+      ? row.revokedAt instanceof Date
+        ? row.revokedAt.toISOString()
+        : String(row.revokedAt)
       : null,
     dailyUsage: {
       date: usage?.day ?? today,
@@ -264,6 +321,8 @@ export async function recordVaultEvent(
       | "key.added"
       | "key.removed"
       | "key.disabled"
+      | "key.revoked"
+      | "key.edited"
       | "key.validated"
       | "key.failed";
     fingerprint: string;
@@ -323,13 +382,91 @@ export async function listOwnerKeys(ownerId: string): Promise<PublicVaultKey[]> 
   return rows.map((row) => toPublicVaultKey(row, usageByKey.get(row.id)));
 }
 
+export async function validateCandidateKey(input: {
+  provider: KeyVaultProvider;
+  apiKey: string;
+  baseUrl?: string | null;
+  compatibilityMode?: ProviderCompatibilityMode;
+  fetchImpl?: typeof fetch;
+  allowInsecureBaseUrlForTest?: boolean;
+}): Promise<{
+  provider: KeyVaultProvider;
+  compatibilityMode: ProviderCompatibilityMode;
+  baseUrl: string;
+  last4: string;
+  status: "healthy" | "invalid" | "valid-but-rate-limited" | "network-error";
+  reason?: string;
+  availableModels: ProviderAvailableModelMetadata[];
+}> {
+  const compatibilityMode = normalizeProviderCompatibilityMode(
+    input.provider,
+    input.compatibilityMode,
+  );
+  const baseUrlCheck = validateProviderBaseUrl(input.baseUrl, {
+    allowInsecureForTest: input.allowInsecureBaseUrlForTest,
+  });
+  const effectiveBaseUrl = baseUrlCheck.ok
+    ? baseUrlCheck.baseUrl ?? PROVIDER_DEFAULT_BASE_URLS[input.provider]
+    : PROVIDER_DEFAULT_BASE_URLS[input.provider];
+
+  if (!baseUrlCheck.ok) {
+    return {
+      provider: input.provider,
+      compatibilityMode,
+      baseUrl: effectiveBaseUrl,
+      last4: extractKeyLast4(input.apiKey),
+      status: "invalid",
+      reason: baseUrlCheck.reason,
+      availableModels: [],
+    };
+  }
+
+  const formatCheck = validateProviderKeyFormat(input.provider, input.apiKey, {
+    compatibilityMode,
+    hasCustomBaseUrl: Boolean(baseUrlCheck.baseUrl),
+  });
+  if (!formatCheck.ok) {
+    return {
+      provider: input.provider,
+      compatibilityMode,
+      baseUrl: effectiveBaseUrl,
+      last4: extractKeyLast4(input.apiKey),
+      status: "invalid",
+      reason: formatCheck.reason,
+      availableModels: [],
+    };
+  }
+
+  const last4 = extractKeyLast4(formatCheck.key);
+  return runWithRedactedSecrets([formatCheck.key], async () => {
+    const res = await validateProviderKeyLive(input.provider, formatCheck.key, {
+      fetchImpl: input.fetchImpl,
+      baseUrl: baseUrlCheck.baseUrl,
+      compatibilityMode,
+      allowInsecureBaseUrlForTest: input.allowInsecureBaseUrlForTest,
+    });
+    return {
+      provider: input.provider,
+      compatibilityMode: res.compatibilityMode ?? compatibilityMode,
+      baseUrl: res.baseUrl ?? effectiveBaseUrl,
+      last4,
+      status: res.status,
+      ...(res.reason ? { reason: redactSecrets(res.reason, [formatCheck.key]) } : {}),
+      availableModels: res.availableModels ?? [],
+    };
+  });
+}
+
 export async function addOwnerKeysBulk(
   ownerId: string,
   input: {
     provider: KeyVaultProvider;
     lines: string[];
     label?: string;
+    baseUrl?: string | null;
+    compatibilityMode?: ProviderCompatibilityMode;
     fetchImpl?: typeof fetch;
+    allowInsecureBaseUrlForTest?: boolean;
   },
 ): Promise<{
   results: BulkAddLineOutcome[];
@@ -342,6 +479,18 @@ export async function addOwnerKeysBulk(
   };
 }> {
   assertKeyVaultConfigured();
+  const baseUrlCheck = validateProviderBaseUrl(input.baseUrl, {
+    allowInsecureForTest: input.allowInsecureBaseUrlForTest,
+  });
+  if (!baseUrlCheck.ok) {
+    throw new Error(baseUrlCheck.reason);
+  }
+  const compatibilityMode = normalizeProviderCompatibilityMode(
+    input.provider,
+    input.compatibilityMode,
+  );
+  const customBaseUrl = baseUrlCheck.baseUrl;
+
   const cleanedLines = input.lines.slice(0, KEY_VAULT_MAX_KEYS_PER_OWNER);
   if (cleanedLines.length === 0) {
     throw new Error("Provide at least one API key.");
@@ -384,7 +533,10 @@ export async function addOwnerKeysBulk(
   for (let i = 0; i < cleanedLines.length; i += 1) {
     const rawLine = cleanedLines[i] ?? "";
     const trimmed = rawLine.trim();
-    const formatCheck = validateProviderKeyFormat(input.provider, trimmed);
+    const formatCheck = validateProviderKeyFormat(input.provider, trimmed, {
+      compatibilityMode,
+      hasCustomBaseUrl: Boolean(customBaseUrl),
+    });
     if (!formatCheck.ok) {
       outcomes[i] = {
         line: i + 1,
@@ -417,7 +569,7 @@ export async function addOwnerKeysBulk(
 
     const baseLabel = input.label?.trim()
       ? redactSecrets(input.label.trim()).slice(0, 64)
-      : `${input.provider === "gemini" ? "Gemini" : "Groq"} ••••${last4}`;
+      : `${defaultKeyLabelPrefix(input.provider)} ••••${last4}`;
     const label =
       cleanedLines.length > 1 && input.label?.trim()
         ? `${baseLabel} #${i + 1}`.slice(0, 80)
@@ -439,6 +591,9 @@ export async function addOwnerKeysBulk(
       async (candidate) =>
         validateProviderKeyLive(input.provider, candidate.rawKey, {
           fetchImpl: input.fetchImpl,
+          baseUrl: customBaseUrl,
+          compatibilityMode,
+          allowInsecureBaseUrlForTest: input.allowInsecureBaseUrlForTest,
         }),
     );
 
@@ -446,6 +601,7 @@ export async function addOwnerKeysBulk(
       candidate: Candidate;
       validationStatus: "healthy" | "valid-but-rate-limited";
       retryAfterMs?: number;
+      availableModels: ProviderAvailableModelMetadata[];
     }> = [];
 
     for (let j = 0; j < candidates.length; j += 1) {
@@ -472,6 +628,7 @@ export async function addOwnerKeysBulk(
           candidate,
           validationStatus: result.status,
           retryAfterMs: result.retryAfterMs,
+          availableModels: result.availableModels ?? [],
         });
       }
     }
@@ -499,7 +656,7 @@ export async function addOwnerKeysBulk(
 
         const now = new Date();
         for (const item of toStore) {
-          const { candidate, validationStatus, retryAfterMs } = item;
+          const { candidate, validationStatus, retryAfterMs, availableModels } = item;
           if (txFingerprints.has(candidate.fingerprint)) {
             outcomes[candidate.index] = {
               line: candidate.index + 1,
@@ -555,8 +712,12 @@ export async function addOwnerKeysBulk(
                 validationStatus === "valid-but-rate-limited"
                   ? "Valid key (currently rate-limited during validation)"
                   : null,
+              baseUrl: customBaseUrl,
+              compatibilityMode,
+              availableModels,
               cooldowns,
               lastValidatedAt: now,
+              revokedAt: null,
               position: nextPos,
             })
             .returning();
@@ -568,6 +729,10 @@ export async function addOwnerKeysBulk(
           txFingerprints.add(candidate.fingerprint);
           remainingSlots -= 1;
           nextPos += 1;
+
+          recordProviderSuccess(ownerId, input.provider, {
+            availableModels,
+          });
 
           await recordVaultEvent(tx as typeof db, {
             ownerId,
@@ -619,9 +784,135 @@ export async function addOwnerKeysBulk(
 export async function updateOwnerKey(
   ownerId: string,
   keyId: string,
-  patch: { label?: string; enabled?: boolean },
+  patch: {
+    label?: string;
+    enabled?: boolean;
+    apiKey?: string;
+    baseUrl?: string | null;
+    compatibilityMode?: ProviderCompatibilityMode;
+    validateAfterUpdate?: boolean;
+    fetchImpl?: typeof fetch;
+    allowInsecureBaseUrlForTest?: boolean;
+  },
 ): Promise<PublicVaultKey | null> {
   assertKeyVaultConfigured();
+  const [existingBefore] = await db
+    .select()
+    .from(userApiKeysTable)
+    .where(
+      and(
+        eq(userApiKeysTable.id, keyId),
+        eq(userApiKeysTable.ownerId, ownerId),
+      ),
+    )
+    .limit(1);
+
+  if (!existingBefore) return null;
+
+  const provider = existingBefore.provider as KeyVaultProvider;
+  const nextCompatibilityMode =
+    patch.compatibilityMode !== undefined
+      ? normalizeProviderCompatibilityMode(provider, patch.compatibilityMode)
+      : normalizeProviderCompatibilityMode(
+          provider,
+          existingBefore.compatibilityMode as ProviderCompatibilityMode | undefined,
+        );
+
+  let nextBaseUrl = existingBefore.baseUrl ?? null;
+  if (patch.baseUrl !== undefined) {
+    const baseCheck = validateProviderBaseUrl(patch.baseUrl, {
+      allowInsecureForTest: patch.allowInsecureBaseUrlForTest,
+    });
+    if (!baseCheck.ok) {
+      throw new Error(baseCheck.reason);
+    }
+    nextBaseUrl = baseCheck.baseUrl;
+  }
+
+  let rotatedSecretData:
+    | {
+        rawKey: string;
+        fingerprint: string;
+        last4: string;
+        ciphertext: string;
+        iv: string;
+        keyVersion: number;
+        status: KeyVaultStatus;
+        statusReason: string | null;
+        lastValidatedAt: Date | null;
+        availableModels: ProviderAvailableModelMetadata[];
+      }
+    | undefined;
+
+  if (typeof patch.apiKey === "string") {
+    const formatCheck = validateProviderKeyFormat(provider, patch.apiKey, {
+      compatibilityMode: nextCompatibilityMode,
+      hasCustomBaseUrl: Boolean(nextBaseUrl),
+    });
+    if (!formatCheck.ok) {
+      throw new Error(formatCheck.reason);
+    }
+
+    const rawKey = formatCheck.key;
+    const fingerprint = fingerprintApiKey(provider, rawKey);
+    const last4 = extractKeyLast4(rawKey);
+    const encrypted = encryptApiKey({
+      ownerId,
+      keyId,
+      provider,
+      plaintext: rawKey,
+    });
+
+    let status: KeyVaultStatus = "unchecked";
+    let statusReason: string | null = null;
+    let lastValidatedAt: Date | null = null;
+    let availableModels = Array.isArray(existingBefore.availableModels)
+      ? existingBefore.availableModels
+      : [];
+
+    if (patch.validateAfterUpdate !== false) {
+      const live = await runWithRedactedSecrets([rawKey], () =>
+        validateProviderKeyLive(provider, rawKey, {
+          fetchImpl: patch.fetchImpl,
+          baseUrl: nextBaseUrl,
+          compatibilityMode: nextCompatibilityMode,
+          allowInsecureBaseUrlForTest: patch.allowInsecureBaseUrlForTest,
+        }),
+      );
+      if (live.status === "invalid") {
+        throw new Error(live.reason ?? "Provider rejected updated API key.");
+      }
+      if (live.status === "healthy" || live.status === "valid-but-rate-limited") {
+        status = "healthy";
+        statusReason =
+          live.status === "valid-but-rate-limited"
+            ? "Valid key (currently rate-limited during validation)"
+            : null;
+        lastValidatedAt = new Date();
+        if (live.availableModels) {
+          availableModels = live.availableModels;
+        }
+        recordProviderSuccess(ownerId, provider, { availableModels });
+      } else {
+        status = "unchecked";
+        statusReason = live.reason ? redactSecrets(live.reason, [rawKey]) : null;
+      }
+    }
+
+    rotatedSecretData = {
+      rawKey,
+      fingerprint,
+      last4,
+      ciphertext: encrypted.ciphertext,
+      iv: encrypted.iv,
+      keyVersion: encrypted.keyVersion,
+      status,
+      statusReason,
+      lastValidatedAt,
+      availableModels,
+    };
+  }
+
   return db.transaction(async (tx) => {
     const [existing] = await tx
       .select()
@@ -637,27 +928,88 @@ export async function updateOwnerKey(
     if (!existing) return null;
 
     const updates: Partial<typeof userApiKeysTable.$inferInsert> = {};
+    const editNotes: string[] = [];
+
     if (typeof patch.label === "string") {
       const cleanLabel = redactSecrets(patch.label.trim()).slice(0, 80);
       if (!cleanLabel) {
         throw new Error("Key label cannot be empty.");
       }
       updates.label = cleanLabel;
+      if (cleanLabel !== existing.label) {
+        editNotes.push("renamed label");
+      }
     }
 
-    let eventType: "key.disabled" | "key.validated" | undefined;
-    let reenabled = false;
+    if (patch.baseUrl !== undefined) {
+      updates.baseUrl = nextBaseUrl;
+      if (nextBaseUrl !== (existing.baseUrl ?? null)) {
+        editNotes.push("updated endpoint URL");
+      }
+    }
+
+    if (patch.compatibilityMode !== undefined) {
+      updates.compatibilityMode = nextCompatibilityMode;
+      if (nextCompatibilityMode !== existing.compatibilityMode) {
+        editNotes.push(`set compatibility mode to ${nextCompatibilityMode}`);
+      }
+    }
+
+    if (rotatedSecretData) {
+      if (rotatedSecretData.fingerprint !== existing.fingerprint) {
+        const dup = await tx
+          .select({ id: userApiKeysTable.id })
+          .from(userApiKeysTable)
+          .where(
+            and(
+              eq(userApiKeysTable.ownerId, ownerId),
+              eq(userApiKeysTable.provider, provider),
+              eq(userApiKeysTable.fingerprint, rotatedSecretData.fingerprint),
+            ),
+          )
+          .limit(1);
+        if (dup[0] && dup[0].id !== keyId) {
+          throw new Error("Another stored key for this provider already matches that secret.");
+        }
+      }
+      updates.ciphertext = rotatedSecretData.ciphertext;
+      updates.iv = rotatedSecretData.iv;
+      updates.keyVersion = rotatedSecretData.keyVersion;
+      updates.fingerprint = rotatedSecretData.fingerprint;
+      updates.last4 = rotatedSecretData.last4;
+      updates.status = rotatedSecretData.status;
+      updates.statusReason = rotatedSecretData.statusReason;
+      updates.lastValidatedAt = rotatedSecretData.lastValidatedAt;
+      updates.availableModels = rotatedSecretData.availableModels;
+      updates.cooldowns = {};
+      updates.revokedAt = null;
+      editNotes.push(`rotated credential (••••${rotatedSecretData.last4})`);
+    }
+
+    let eventType: "key.disabled" | "key.validated" | "key.edited" | undefined;
+    let eventDetails = editNotes.join(", ");
+
     if (typeof patch.enabled === "boolean") {
-      if (!patch.enabled && existing.status !== "disabled") {
+      if (!patch.enabled && existing.status !== "disabled" && existing.status !== "revoked") {
         updates.status = "disabled";
         updates.statusReason = "Disabled by owner.";
         eventType = "key.disabled";
-      } else if (patch.enabled && existing.status === "disabled") {
-        updates.status = "unchecked";
-        updates.statusReason = null;
-        eventType = "key.validated";
-        reenabled = true;
+        eventDetails = "Key disabled by owner";
+      } else if (patch.enabled) {
+        if (existing.status === "revoked" && !rotatedSecretData) {
+          throw new Error("Revoked keys cannot be re-enabled without rotating the API key.");
+        }
+        if (existing.status === "disabled") {
+          updates.status = "unchecked";
+          updates.statusReason = null;
+          eventType = "key.validated";
+          eventDetails = "Key re-enabled by owner";
+        }
       }
+    }
+
+    if (!eventType && editNotes.length > 0) {
+      eventType = "key.edited";
     }
 
     const [updated] =
@@ -681,9 +1033,60 @@ export async function updateOwnerKey(
         provider: updated.provider as KeyVaultProvider,
         eventType,
         fingerprint: updated.fingerprint,
-        details: reenabled
-          ? "Key re-enabled by owner"
-          : "Key disabled by owner",
+        details: eventDetails || "Key updated by owner",
+      });
+    }
+
+    return updated ? toPublicVaultKey(updated) : null;
+  });
+}
+
+export async function revokeOwnerKey(
+  ownerId: string,
+  keyId: string,
+): Promise<PublicVaultKey | null> {
+  assertKeyVaultConfigured();
+  return db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(userApiKeysTable)
+      .where(
+        and(
+          eq(userApiKeysTable.id, keyId),
+          eq(userApiKeysTable.ownerId, ownerId),
+        ),
+      )
+      .limit(1);
+
+    if (!existing) return null;
+    if (existing.status === "revoked") {
+      return toPublicVaultKey(existing);
+    }
+
+    const now = new Date();
+    const [updated] = await tx
+      .update(userApiKeysTable)
+      .set({
+        status: "revoked",
+        statusReason: "Revoked by owner.",
+        revokedAt: now,
+      })
+      .where(
+        and(
+          eq(userApiKeysTable.id, keyId),
+          eq(userApiKeysTable.ownerId, ownerId),
+        ),
+      )
+      .returning();
+
+    if (updated) {
+      await recordVaultEvent(tx as typeof db, {
+        ownerId,
+        keyId: updated.id,
+        provider: updated.provider as KeyVaultProvider,
+        eventType: "key.revoked",
+        fingerprint: updated.fingerprint,
+        details: "Key revoked by owner",
       });
     }
 
@@ -771,9 +1174,11 @@ export async function testOwnerKey(
   ownerId: string,
   keyId: string,
   fetchImpl?: typeof fetch,
+  allowInsecureBaseUrlForTest?: boolean,
 ): Promise<{
   status: "healthy" | "invalid" | "valid-but-rate-limited" | "network-error";
   reason?: string;
+  availableModels?: ProviderAvailableModelMetadata[];
   key: PublicVaultKey;
 } | null> {
   assertKeyVaultConfigured();
@@ -798,18 +1203,43 @@ export async function testOwnerKey(
     keyVersion: row.keyVersion,
   });
 
+  const provider = row.provider as KeyVaultProvider;
+  const compatibilityMode = normalizeProviderCompatibilityMode(
+    provider,
+    row.compatibilityMode as ProviderCompatibilityMode | undefined,
+  );
+
   return runWithRedactedSecrets([plaintext], async () => {
-    const result = await validateProviderKeyLive(
-      row.provider as KeyVaultProvider,
-      plaintext,
-      { fetchImpl },
-    );
+    const result = await validateProviderKeyLive(provider, plaintext, {
+      fetchImpl,
+      baseUrl: row.baseUrl,
+      compatibilityMode,
+      allowInsecureBaseUrlForTest,
+    });
     const now = new Date();
+
+    if (result.status === "healthy") {
+      recordProviderSuccess(ownerId, provider, {
+        availableModels: result.availableModels,
+      });
+    } else if (result.status === "network-error") {
+      recordProviderFailure(ownerId, provider, {
+        code: "network_error",
+        message: result.reason ?? "Validation network error",
+      });
+    } else if (result.status === "valid-but-rate-limited") {
+      recordProviderFailure(ownerId, provider, {
+        code: "rate_limited",
+        message: result.reason ?? "Provider rate limited",
+        rateLimited: true,
+        retryAfterMs: result.retryAfterMs,
+      });
+    }
 
     const updated = await db.transaction(async (tx) => {
       const nextStatus: KeyVaultStatus =
-        row.status === "disabled"
-          ? "disabled"
+        row.status === "disabled" || row.status === "revoked"
+          ? (row.status as KeyVaultStatus)
           : result.status === "invalid"
             ? "invalid"
             : result.status === "healthy" ||
@@ -832,11 +1262,17 @@ export async function testOwnerKey(
         .set({
           status: nextStatus,
           statusReason:
-            result.status === "healthy"
-              ? null
-              : result.reason
-                ? redactSecrets(result.reason).slice(0, 300)
-                : row.statusReason,
+            row.status === "revoked"
+              ? row.statusReason
+              : result.status === "healthy"
+                ? null
+                : result.reason
+                  ? redactSecrets(result.reason).slice(0, 300)
+                  : row.statusReason,
+          availableModels:
+            result.availableModels && result.availableModels.length > 0
+              ? result.availableModels
+              : row.availableModels,
           cooldowns: nextCooldowns,
           lastValidatedAt: now,
         })
@@ -851,7 +1287,7 @@ export async function testOwnerKey(
       await recordVaultEvent(tx as typeof db, {
         ownerId,
         keyId: row.id,
-        provider: row.provider as KeyVaultProvider,
+        provider,
         eventType: result.status === "invalid" ? "key.failed" : "key.validated",
         fingerprint: row.fingerprint,
         details: result.reason ?? `Live validation returned ${result.status}`,
@@ -863,6 +1299,7 @@ export async function testOwnerKey(
     return {
       status: result.status,
       reason: result.reason,
+      availableModels: result.availableModels ?? row.availableModels ?? [],
       key: toPublicVaultKey(updated ?? row),
     };
   });
@@ -961,6 +1398,67 @@ export async function listOwnerKeyActivity(
         ? row.createdAt.toISOString()
         : String(row.createdAt),
   }));
+}
+
+export async function getOwnerProviderSummary(
+  ownerId: string,
+  hasPlatformKeyCheck?: (provider: KeyVaultProvider) => boolean,
+): Promise<ProviderHealthSummaryItem[]> {
+  assertKeyVaultConfigured();
+  const [ownerKeys, persistedCircuits] = await Promise.all([
+    listOwnerKeys(ownerId),
+    loadProviderCircuitSnapshotsForOwner(ownerId),
+  ]);
+
+  return KEY_VAULT_PROVIDERS.map((provider) => {
+    const providerKeys = ownerKeys.filter((k) => k.provider === provider);
+    const activeKeys = providerKeys.filter(
+      (k) => k.status !== "disabled" && k.status !== "revoked",
+    );
+    const healthyKeys = activeKeys.filter(
+      (k) => k.status === "healthy" || k.status === "unchecked",
+    );
+    const revokedKeys = providerKeys.filter((k) => k.status === "revoked");
+    const circuit =
+      persistedCircuits.get(provider) ??
+      getProviderCircuitSnapshot(ownerId, provider);
+
+    const discoveredFromKeys = activeKeys.flatMap((k) => k.availableModels ?? []);
+    const modelMap = new Map<string, ProviderAvailableModelMetadata>();
+    for (const model of [
+      ...getCuratedModelsForProvider(provider),
+      ...circuit.availableModels,
+      ...discoveredFromKeys,
+    ]) {
+      modelMap.set(model.id, model);
+    }
+
+    return {
+      provider,
+      displayName: PROVIDER_DISPLAY_NAMES[provider],
+      defaultBaseUrl: PROVIDER_DEFAULT_BASE_URLS[provider],
+      supportedCompatibilityModes: [...PROVIDER_SUPPORTED_COMPATIBILITY_MODES[provider]],
+      activeKeyCount: activeKeys.length,
+      healthyKeyCount: healthyKeys.length,
+      revokedKeyCount: revokedKeys.length,
+      hasPlatformKey: hasPlatformKeyCheck ? hasPlatformKeyCheck(provider) : false,
+      circuitState: circuit.circuitState,
+      failureCount: circuit.failureCount,
+      consecutiveRateLimits: circuit.consecutiveRateLimits,
+      lastErrorCode: circuit.lastErrorCode,
+      lastErrorMessage: circuit.lastErrorMessage,
+      lastCheckedAt: circuit.lastCheckedAt
+        ? new Date(circuit.lastCheckedAt).toISOString()
+        : null,
+      lastSuccessAt: circuit.lastSuccessAt
+        ? new Date(circuit.lastSuccessAt).toISOString()
+        : null,
+      openUntil: circuit.openUntil
+        ? new Date(circuit.openUntil).toISOString()
+        : null,
+      availableModels: Array.from(modelMap.values()),
+    };
+  });
 }
 
 export async function incrementKeyDailyUsage(

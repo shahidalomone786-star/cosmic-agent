@@ -9,6 +9,8 @@ import {
   getKeyVaultLimits,
   getKeyVaultStatus,
   getOwnerKeySettings,
+  getOwnerProviderSummary,
+  hasPlatformKeysForProvider,
   isDatabaseUnavailableError,
   KEY_VAULT_MAX_KEYS_PER_OWNER,
   KEY_VAULT_PROVIDERS,
@@ -16,9 +18,12 @@ import {
   KeyVaultDisabledError,
   listOwnerKeyActivity,
   listOwnerKeys,
+  PROVIDER_COMPATIBILITY_MODES,
+  revokeOwnerKey,
   testOwnerKey,
   updateOwnerKey,
   updateOwnerKeySettings,
+  validateCandidateKey,
   type KeyVaultStatusInfo,
 } from "../keys";
 import { SESSION_COOKIE } from "../lib/auth";
@@ -324,6 +329,17 @@ const AddKeysBodySchema = z
       z.array(z.string().max(500)).min(1).max(KEY_VAULT_MAX_KEYS_PER_OWNER),
     ]),
     label: z.string().trim().min(1).max(80).optional(),
+    baseUrl: z.string().trim().max(500).nullable().optional(),
+    compatibilityMode: z.enum(PROVIDER_COMPATIBILITY_MODES).optional(),
+  })
+  .strict();
+
+const ValidateCandidateBodySchema = z
+  .object({
+    provider: z.enum(KEY_VAULT_PROVIDERS),
+    apiKey: z.string().min(1).max(500),
+    baseUrl: z.string().trim().max(500).nullable().optional(),
+    compatibilityMode: z.enum(PROVIDER_COMPATIBILITY_MODES).optional(),
   })
   .strict();
 
@@ -331,11 +347,20 @@ const PatchKeyBodySchema = z
   .object({
     label: z.string().trim().min(1).max(80).optional(),
     enabled: z.boolean().optional(),
+    apiKey: z.string().min(1).max(500).optional(),
+    baseUrl: z.string().trim().max(500).nullable().optional(),
+    compatibilityMode: z.enum(PROVIDER_COMPATIBILITY_MODES).optional(),
+    validateAfterUpdate: z.boolean().optional(),
   })
   .strict()
   .refine(
-    (v) => v.label !== undefined || v.enabled !== undefined,
-    { message: "Provide label or enabled." },
+    (v) =>
+      v.label !== undefined ||
+      v.enabled !== undefined ||
+      v.apiKey !== undefined ||
+      v.baseUrl !== undefined ||
+      v.compatibilityMode !== undefined,
+    { message: "Provide at least one field to update." },
   );
 
 const UpdateSettingsBodySchema = z
@@ -425,6 +450,8 @@ router.post("/keys", async (req, res) => {
       provider: parsed.data.provider,
       lines: rawLines,
       label: parsed.data.label,
+      baseUrl: parsed.data.baseUrl,
+      compatibilityMode: parsed.data.compatibilityMode,
     });
     res
       .status(
@@ -436,6 +463,27 @@ router.post("/keys", async (req, res) => {
         vault: getKeyVaultStatus(),
         ...outcome,
       });
+  } catch (error) {
+    handleVaultMutationError(res, error);
+  }
+});
+
+router.post("/keys/validate", async (req, res) => {
+  if (!handleRateLimit(req, res, "keys_test")) return;
+  const parsed = ValidateCandidateBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: redactSecrets(parsed.error.issues[0]?.message ?? "Invalid validation payload."),
+      code: "validation_error",
+    });
+    return;
+  }
+  try {
+    const result = await validateCandidateKey(parsed.data);
+    res.json({
+      vault: getKeyVaultStatus(),
+      ...result,
+    });
   } catch (error) {
     handleVaultMutationError(res, error);
   }
@@ -535,6 +583,31 @@ router.get("/keys/activity", async (req, res) => {
   }
 });
 
+router.get("/keys/providers", async (req, res) => {
+  if (!handleRateLimit(req, res, "keys_read")) return;
+  const vault = getKeyVaultStatus();
+  if (!vault.enabled) {
+    res.status(503).json({
+      vault,
+      providers: [],
+      error:
+        vault.reason ??
+        "KEY_VAULT_MASTER_KEY is not configured on this server.",
+      code: "key_vault_disabled",
+    });
+    return;
+  }
+  try {
+    const providers = await getOwnerProviderSummary(
+      req.authUser!.id,
+      hasPlatformKeysForProvider,
+    );
+    res.json({ vault, providers });
+  } catch (error) {
+    handleVaultReadError(res, "vault", error);
+  }
+});
+
 router.patch("/keys/:id", async (req, res) => {
   if (!handleRateLimit(req, res, "keys_mutate")) return;
   if (!KEY_ID_PARAM_RE.test(req.params.id)) {
@@ -544,7 +617,7 @@ router.patch("/keys/:id", async (req, res) => {
   const parsed = PatchKeyBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
-      error: parsed.error.issues[0]?.message ?? "Invalid update payload.",
+      error: redactSecrets(parsed.error.issues[0]?.message ?? "Invalid update payload."),
       code: "validation_error",
     });
     return;
@@ -556,6 +629,24 @@ router.patch("/keys/:id", async (req, res) => {
       return;
     }
     res.json({ vault: getKeyVaultStatus(), key: updated });
+  } catch (error) {
+    handleVaultMutationError(res, error);
+  }
+});
+
+router.post("/keys/:id/revoke", async (req, res) => {
+  if (!handleRateLimit(req, res, "keys_mutate")) return;
+  if (!KEY_ID_PARAM_RE.test(req.params.id)) {
+    res.status(404).json({ error: "Key not found.", code: "not_found" });
+    return;
+  }
+  try {
+    const revoked = await revokeOwnerKey(req.authUser!.id, req.params.id);
+    if (!revoked) {
+      res.status(404).json({ error: "Key not found.", code: "not_found" });
+      return;
+    }
+    res.json({ vault: getKeyVaultStatus(), revoked: true, key: revoked });
   } catch (error) {
     handleVaultMutationError(res, error);
   }

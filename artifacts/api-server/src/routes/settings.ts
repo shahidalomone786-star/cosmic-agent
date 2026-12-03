@@ -186,4 +186,129 @@ router.get("/settings/control-center", async (req, res): Promise<void> => {
   }));
 });
 
+router.get("/settings/model-preference", async (req, res): Promise<void> => {
+  const user = requireAuthenticatedUser(req, res);
+  if (!user) return;
+  const { db, userModelPreferencesTable } = await import("@workspace/db");
+  const { eq } = await import("drizzle-orm");
+  const { DEFAULT_WORKHORSE_MODEL_ID } = await import("@workspace/api-zod");
+
+  const rows = await db
+    .select()
+    .from(userModelPreferencesTable)
+    .where(eq(userModelPreferencesTable.userId, user.id))
+    .limit(1);
+  const row = rows[0];
+  res.json({
+    selectedModelId: row?.selectedModelId ?? DEFAULT_WORKHORSE_MODEL_ID,
+    allowModelFallback: row ? Boolean(row.allowModelFallback) : true,
+    preferredProviderFilter: row?.preferredProviderFilter ?? "all",
+    preferredCapabilities: Array.isArray(row?.preferredCapabilities) ? row.preferredCapabilities : [],
+    updatedAt: row?.updatedAt ? new Date(row.updatedAt).toISOString() : null,
+  });
+});
+
+router.put("/settings/model-preference", async (req, res): Promise<void> => {
+  const user = requireAuthenticatedUser(req, res);
+  if (!user) return;
+
+  const body = (req.body ?? {}) as {
+    selectedModelId?: unknown;
+    allowModelFallback?: unknown;
+    preferredProviderFilter?: unknown;
+    preferredCapabilities?: unknown;
+  };
+  const selectedModelId =
+    typeof body.selectedModelId === "string" ? body.selectedModelId.trim() : "";
+  if (!selectedModelId || selectedModelId.length > 160) {
+    res.status(400).json({ error: "A valid verified model ID is required.", code: "invalid_model" });
+    return;
+  }
+
+  const { getApprovedModel } = await import("../ai/model-registry");
+  const { parseProviderPrefixedModelId } = await import("../ai/provider-manager");
+  const { listOwnerKeys } = await import("../keys/key-vault-service");
+
+  const approved = getApprovedModel(selectedModelId);
+  let valid = Boolean(approved);
+  if (!valid) {
+    const prefixed = parseProviderPrefixedModelId(selectedModelId);
+    const ownerKeys = await listOwnerKeys(user.id).catch(() => []);
+    for (const key of ownerKeys) {
+      if (key.status === "disabled" || key.status === "revoked") continue;
+      if (
+        (prefixed &&
+          key.provider === prefixed.provider &&
+          key.availableModels?.some((m) => m.id === prefixed.rawModelId)) ||
+        key.availableModels?.some((m) => m.id === selectedModelId)
+      ) {
+        valid = true;
+        break;
+      }
+    }
+  }
+
+  if (!valid) {
+    res.status(400).json({
+      error: `Model '${selectedModelId}' is not a verified selectable production model or active discovered user model.`,
+      code: "unverified_model",
+    });
+    return;
+  }
+
+  const allowModelFallback = body.allowModelFallback === false ? 0 : 1;
+  const preferredProviderFilter =
+    typeof body.preferredProviderFilter === "string" &&
+    ["all", "gemini", "nvidia", "openai", "anthropic", "groq"].includes(
+      body.preferredProviderFilter.trim(),
+    )
+      ? body.preferredProviderFilter.trim()
+      : "all";
+  const preferredCapabilities = Array.isArray(body.preferredCapabilities)
+    ? body.preferredCapabilities
+        .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+        .map((c) => c.trim())
+        .slice(0, 12)
+    : [];
+
+  const { db, userModelPreferencesTable } = await import("@workspace/db");
+  const { eq } = await import("drizzle-orm");
+  const now = new Date();
+  const existing = await db
+    .select({ userId: userModelPreferencesTable.userId })
+    .from(userModelPreferencesTable)
+    .where(eq(userModelPreferencesTable.userId, user.id))
+    .limit(1);
+
+  if (existing[0]) {
+    await db
+      .update(userModelPreferencesTable)
+      .set({
+        selectedModelId,
+        allowModelFallback,
+        preferredProviderFilter,
+        preferredCapabilities,
+        updatedAt: now,
+      })
+      .where(eq(userModelPreferencesTable.userId, user.id));
+  } else {
+    await db.insert(userModelPreferencesTable).values({
+      userId: user.id,
+      selectedModelId,
+      allowModelFallback,
+      preferredProviderFilter,
+      preferredCapabilities,
+      updatedAt: now,
+    });
+  }
+
+  res.json({
+    selectedModelId,
+    allowModelFallback: Boolean(allowModelFallback),
+    preferredProviderFilter,
+    preferredCapabilities,
+    updatedAt: now.toISOString(),
+  });
+});
+
 export default router;
